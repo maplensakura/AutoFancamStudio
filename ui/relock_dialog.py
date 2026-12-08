@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (
 )
 
 from core.sampler import PersonDetection, YOLOPersonDetector
+from ui.i18n import tip, tr
 from ui.workers import SingleFrameDetectWorker
 
 
@@ -109,51 +110,64 @@ class ReLockDialog(QDialog):
         parent=None,
     ) -> None:
         super().__init__(parent)
-        self.setWindowTitle(f"Quick Re-Lock Target — Frame #{frame_index} ({pts:.2f}s)")
+        self._frame_index = int(frame_index)
+        self._pts = float(pts)
         self._worker: SingleFrameDetectWorker | None = None
 
         root = QVBoxLayout(self)
         root.setContentsMargins(12, 12, 12, 12)
         root.setSpacing(8)
 
-        info = QLabel(
-            f"Click the correct target person on Frame #{frame_index} ({pts:.2f}s), "
-            "or click anywhere for an exact manual anchor. Surrounding frames will smoothly re-bridge."
-        )
-        info.setObjectName("MutedLabel")
-        root.addWidget(info)
+        self.lbl_info = QLabel()
+        self.lbl_info.setObjectName("MutedLabel")
+        self.lbl_info.setWordWrap(True)
+        root.addWidget(self.lbl_info)
 
         self.canvas = _ReLockCanvas(frame_bgr)
         root.addWidget(self.canvas, 0, Qt.AlignmentFlag.AlignCenter)
 
         bottom = QHBoxLayout()
-        self.lbl_status = QLabel("Detecting people on source frame...")
+        self.lbl_status = QLabel()
         self.lbl_status.setObjectName("MutedLabel")
         bottom.addWidget(self.lbl_status, 1)
 
-        btn_cancel = QPushButton("Cancel")
-        btn_cancel.clicked.connect(self.reject)
-        bottom.addWidget(btn_cancel)
+        self.btn_cancel = QPushButton()
+        self.btn_cancel.clicked.connect(self.reject)
+        bottom.addWidget(self.btn_cancel)
 
-        self.btn_apply = QPushButton("Apply Re-Lock")
+        self.btn_apply = QPushButton()
         self.btn_apply.setObjectName("SuccessButton")
         self.btn_apply.clicked.connect(self._on_apply)
         bottom.addWidget(self.btn_apply)
         root.addLayout(bottom)
 
+        self.retranslate_ui()
+        self.lbl_status.setText(tr("relock.detecting"))
+
         self._worker = SingleFrameDetectWorker(frame_bgr, detector=detector, parent=self)
         self._worker.finished_ok.connect(self._on_dets_ready)
-        self._worker.failed.connect(lambda err: self.lbl_status.setText(f"YOLO unavailable (manual click still works): {err}"))
+        self._worker.failed.connect(
+            lambda err: self.lbl_status.setText(tr("relock.yolo_unavailable", err=err))
+        )
         self._worker.start()
+
+    def retranslate_ui(self) -> None:
+        self.setWindowTitle(
+            tr("relock.window_title", frame=self._frame_index, pts=self._pts)
+        )
+        self.lbl_info.setText(tr("relock.info", frame=self._frame_index, pts=self._pts))
+        self.btn_cancel.setText(tr("relock.cancel"))
+        self.btn_apply.setText(tr("relock.apply"))
+        self.btn_apply.setToolTip(tip("relock.apply"))
 
     def _on_dets_ready(self, dets: list[PersonDetection]) -> None:
         self._worker = None
         self.canvas.set_detections(dets)
-        self.lbl_status.setText(f"Detected {len(dets)} people — click a box or any point.")
+        self.lbl_status.setText(tr("relock.detected", n=len(dets)))
 
     def _on_apply(self) -> None:
         if self.canvas.manual_center is None:
-            self.lbl_status.setText("Click on the frame first to pick the target position.")
+            self.lbl_status.setText(tr("relock.click_first"))
             return
         self.accept()
 

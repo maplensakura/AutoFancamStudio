@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (
 )
 
 from core.tracker import TrackResult, WarningMarker
+from ui.i18n import tip, tr
 
 
 def _fmt_timecode(sec: float) -> str:
@@ -127,8 +128,11 @@ class TimelineBar(QFrame):
         self._total_frames = 0
         self._fps = 30.0
         self._current_frame = 0
+        self._last_pts: float | None = None
         self._is_playing = False
+        self._has_track_data = False
         self._build_ui()
+        self.retranslate_ui()
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
@@ -195,11 +199,12 @@ class TimelineBar(QFrame):
 
     def set_playing(self, playing: bool) -> None:
         self._is_playing = playing
-        self.btn_play.setText("Pause" if playing else "Play")
+        self.btn_play.setText(tr("timeline.pause") if playing else tr("timeline.play"))
 
     def set_track_result(self, track_result: TrackResult | None, total_frames: int, fps: float) -> None:
         self._total_frames = max(0, int(total_frames))
         self._fps = float(fps or 30.0)
+        self._has_track_data = True
         if track_result is not None:
             self._warnings = list(track_result.warnings)
             manual = [f.frame_index for f in track_result.frames if f.state == "locked_manual"]
@@ -208,7 +213,7 @@ class TimelineBar(QFrame):
             manual = []
         self.scrubber.set_track_data(self._total_frames, self._warnings, manual)
         n_warn = len(self._warnings)
-        self.lbl_issues.setText(f"Red Markers: {n_warn}")
+        self.lbl_issues.setText(tr("timeline.red_markers", n=n_warn))
         self.lbl_issues.setStyleSheet(
             "color: #EF4444; font-weight: 700;" if n_warn > 0 else "color: #22C55E; font-weight: 600;"
         )
@@ -219,13 +224,41 @@ class TimelineBar(QFrame):
 
     def set_current_frame(self, idx: int, pts: float | None = None) -> None:
         self._current_frame = max(0, min(max(0, self._total_frames - 1), int(idx)))
+        self._last_pts = pts
         self.scrubber.set_current_frame(self._current_frame)
         cur_sec = pts if pts is not None else (self._current_frame / max(1e-3, self._fps))
         tot_sec = (max(0, self._total_frames - 1)) / max(1e-3, self._fps)
         self.lbl_timecode.setText(
-            f"{_fmt_timecode(cur_sec)} / {_fmt_timecode(tot_sec)}  |  "
-            f"Frame {self._current_frame + (1 if self._total_frames else 0)} / {self._total_frames}"
+            tr(
+                "timeline.timecode",
+                cur=_fmt_timecode(cur_sec),
+                tot=_fmt_timecode(tot_sec),
+                f_cur=self._current_frame + (1 if self._total_frames else 0),
+                f_tot=self._total_frames,
+            )
         )
+
+    def retranslate_ui(self) -> None:
+        """Refresh all timeline labels, buttons, and hover tooltips live."""
+        self.btn_prev_frame.setText(tr("timeline.prev_frame"))
+        self.btn_play.setText(tr("timeline.pause") if self._is_playing else tr("timeline.play"))
+        self.btn_next_frame.setText(tr("timeline.next_frame"))
+        self.btn_prev_issue.setText(tr("timeline.prev_issue"))
+        self.btn_next_issue.setText(tr("timeline.next_issue"))
+        self.btn_relock.setText(tr("timeline.relock"))
+
+        self.scrubber.setToolTip(tip("timeline.scrubber"))
+        self.lbl_issues.setToolTip(tip("timeline.issues"))
+        jump_tip = tip("timeline.jump_issue")
+        self.btn_prev_issue.setToolTip(jump_tip)
+        self.btn_next_issue.setToolTip(jump_tip)
+        self.btn_relock.setToolTip(tip("timeline.relock"))
+
+        if self._has_track_data:
+            self.lbl_issues.setText(tr("timeline.red_markers", n=len(self._warnings)))
+        else:
+            self.lbl_issues.setText(tr("timeline.issues_zero"))
+        self.set_current_frame(self._current_frame, pts=self._last_pts)
 
     def _jump_prev_issue(self) -> None:
         if not self._warnings:

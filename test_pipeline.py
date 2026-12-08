@@ -869,6 +869,136 @@ def run_phase2_export_tests() -> None:
     )
 
 
+def run_i18n_tests() -> None:
+    """Verify 4-language dictionary parity, tooltips, and language-invariant internal keys."""
+    print("\n[i18n] Verifying 4-language dictionaries, tooltips, and UI key invariance...", flush=True)
+    from ui.i18n import (
+        DEFAULT_LANGUAGE,
+        LANG_EN,
+        LANG_JA,
+        LANG_KO,
+        LANG_ZH_TW,
+        STRINGS,
+        SUPPORTED_LANGUAGES,
+        TOOLTIPS,
+        get_language,
+        set_language,
+        tip,
+        tr,
+    )
+
+    expected_langs = {LANG_ZH_TW, LANG_EN, LANG_JA, LANG_KO}
+    assert {code for code, _ in SUPPORTED_LANGUAGES} == expected_langs
+    assert set(STRINGS.keys()) == expected_langs
+    assert set(TOOLTIPS.keys()) == expected_langs
+
+    # 1) Dictionary key parity across all 4 languages (zero missing/extra/empty keys)
+    base_str_keys = set(STRINGS[LANG_EN].keys())
+    base_tip_keys = set(TOOLTIPS[LANG_EN].keys())
+    assert len(base_str_keys) >= 100, f"Unexpectedly few string keys: {len(base_str_keys)}"
+    assert len(base_tip_keys) >= 40, f"Unexpectedly few tooltip keys: {len(base_tip_keys)}"
+
+    for lang in expected_langs:
+        s_keys = set(STRINGS[lang].keys())
+        t_keys = set(TOOLTIPS[lang].keys())
+        assert s_keys == base_str_keys, (
+            f"STRINGS key mismatch for {lang}: missing={base_str_keys - s_keys}, extra={s_keys - base_str_keys}"
+        )
+        assert t_keys == base_tip_keys, (
+            f"TOOLTIPS key mismatch for {lang}: missing={base_tip_keys - t_keys}, extra={t_keys - base_tip_keys}"
+        )
+        for k, v in STRINGS[lang].items():
+            assert isinstance(v, str) and v.strip(), f"Empty STRINGS[{lang}][{k}]"
+        for k, v in TOOLTIPS[lang].items():
+            assert isinstance(v, str) and v.strip(), f"Empty TOOLTIPS[{lang}][{k}]"
+
+    # 2) Fallback & rich-text formatting check
+    prev_lang = get_language()
+    try:
+        set_language(LANG_ZH_TW, persist=False)
+        assert tr("__nonexistent_key__") == "__nonexistent_key__"
+        assert tip("export.codec_hevc_10bit").startswith("<qt>")
+        assert tip("framing.stationary_lock").startswith("<qt>")
+
+        # 3) PySide6 UI language switching must NEVER alter internal keys / preset values
+        import os
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtWidgets import QApplication
+        from ui.main_window import MainWindow
+
+        app = QApplication.instance() or QApplication([])
+        win = MainWindow()
+        try:
+            win.set_language_code(DEFAULT_LANGUAGE, persist=False)
+            baseline_preset = win.get_current_preset().to_dict()
+            baseline_export = win.inspector.get_export_config()
+            baseline_stab = win.inspector.get_stabilization_config()
+
+            seen_open_texts: set[str] = set()
+            seen_tab_texts: set[str] = set()
+            for lang in (LANG_ZH_TW, LANG_EN, LANG_JA, LANG_KO):
+                win.set_language_code(lang, persist=False)
+                app.processEvents()
+
+                # Verify UI text actually updated
+                seen_open_texts.add(win.btn_open.text())
+                seen_tab_texts.add(win.inspector.tabs.tabText(0))
+
+                # Verify internal keys & StudioPreset output are 100% language-invariant
+                assert win.get_current_preset().to_dict() == baseline_preset, (
+                    f"StudioPreset mutated after switching language to {lang}"
+                )
+                exp = win.inspector.get_export_config()
+                assert exp.effective_codec() == baseline_export.effective_codec()
+                assert exp.rate_control == baseline_export.rate_control
+                assert exp.auto_match_strategy == baseline_export.auto_match_strategy
+                assert exp.effective_cq() == baseline_export.effective_cq()
+                assert exp.copy_audio == baseline_export.copy_audio
+                assert exp.preserve_color_metadata == baseline_export.preserve_color_metadata
+
+                stab = win.inspector.get_stabilization_config()
+                assert stab.stationary_lock == baseline_stab.stationary_lock
+                assert stab.vertical_lock == baseline_stab.vertical_lock
+                assert stab.anchor_mode == baseline_stab.anchor_mode
+                assert abs(stab.deadzone_width_ratio - baseline_stab.deadzone_width_ratio) < 1e-9
+
+                # Verify hover tooltips attached to both labels & controls
+                for widget in (
+                    win.lbl_language,
+                    win.combo_language,
+                    win.inspector.sl_zoom.lbl,
+                    win.inspector.sl_zoom.slider,
+                    win.inspector.chk_stationary_lock,
+                    win.inspector.sl_lock_deadzone.lbl,
+                    win.inspector.sl_lock_deadzone.slider,
+                    win.inspector.lbl_anchor_mode,
+                    win.inspector.combo_anchor_mode,
+                    win.inspector.chk_vertical_lock,
+                    win.inspector.combo_codec,
+                    win.inspector.combo_rate_control,
+                    win.inspector.lbl_cq_value,
+                    win.inspector.spin_cq_custom,
+                    win.inspector.chk_copy_audio,
+                    win.timeline.btn_relock,
+                ):
+                    assert widget.toolTip().strip(), f"Missing tooltip on {widget} in {lang}"
+
+            assert len(seen_open_texts) == 4, f"Expected 4 distinct Open Video labels, got {seen_open_texts}"
+            assert len(seen_tab_texts) == 4, f"Expected 4 distinct Framing tab labels, got {seen_tab_texts}"
+        finally:
+            if win._probe_worker is not None:
+                win._probe_worker.wait(5000)
+            win.close()
+            app.processEvents()
+    finally:
+        set_language(prev_lang, persist=False)
+
+    print(
+        f"    OK [i18n]: 4 languages verified ({len(base_str_keys)} strings, "
+        f"{len(base_tip_keys)} tooltips), live switching keeps all internal keys & presets identical."
+    )
+
+
 def run_self_test() -> int:
     print("\n[1/7] Checking environment & core imports...")
     rep = print_environment_report(get_environment_report(probe_hw=True))
@@ -1373,6 +1503,7 @@ def run_self_test() -> int:
     # ------------------------------------------------------------------
     print("\n[7/7] Running FFmpeg pipe export (HEVC near-lossless + ProRes 422) with 8.5 deg rotation...")
     run_phase2_export_tests()
+    run_i18n_tests()
     exporter = VideoExporter(ffmpeg_path=ffmpeg_path)
     export_transform = TransformParams.from_aspect(
         "9:16", zoom=1.10, rotation_deg=8.5, headroom_y=0.08
@@ -1731,6 +1862,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Run Phase 2 Advanced Codec, Bitrate/CQ, Color & Audio tests only",
     )
+    p.add_argument(
+        "--test-i18n",
+        action="store_true",
+        help="Run 4-language i18n dictionary, tooltips, and UI key invariance tests only",
+    )
     p.add_argument("--video", type=str, help="Input video path")
     p.add_argument("--output", type=str, help="Output video path")
     p.add_argument("--samples", type=int, default=12, help="Number of keyframes (5-20, default 12)")
@@ -1790,6 +1926,10 @@ def main() -> int:
     if args.test_phase2:
         run_phase2_export_tests()
         print("\nPHASE 2 EXPORT TESTS PASSED.")
+        return 0
+    if args.test_i18n:
+        run_i18n_tests()
+        print("\nI18N TESTS PASSED.")
         return 0
     if args.self_test:
         return run_self_test()

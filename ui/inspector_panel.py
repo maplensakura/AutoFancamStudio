@@ -49,6 +49,28 @@ from core.transform import (
 )
 from core.video_io import VideoMetadata
 from core.watermark import WatermarkConfig
+from ui.i18n import format_rich_tooltip, tip, tr
+
+
+_CODEC_TIP_KEYS: dict[ExportCodec, str] = {
+    ExportCodec.H264_8BIT: "export.codec_h264_8bit",
+    ExportCodec.HEVC_8BIT: "export.codec_hevc_8bit",
+    ExportCodec.HEVC_10BIT: "export.codec_hevc_10bit",
+    ExportCodec.PRORES_422_PROXY: "export.codec_prores_422_proxy",
+    ExportCodec.PRORES_422_LT: "export.codec_prores_422_lt",
+    ExportCodec.PRORES_422_STANDARD: "export.codec_prores_422_standard",
+    ExportCodec.DNXHR_SQ: "export.codec_dnxhr_sq",
+    ExportCodec.DNXHR_HQ: "export.codec_dnxhr_hq",
+    ExportCodec.DNXHR_HQX: "export.codec_dnxhr_hqx",
+    ExportCodec.AV1: "export.codec_av1",
+}
+
+_WM_CORNER_TR_KEYS: dict[str, str] = {
+    "top-left": "wm.pos_top_left",
+    "top-right": "wm.pos_top_right",
+    "bottom-left": "wm.pos_bottom_left",
+    "bottom-right": "wm.pos_bottom_right",
+}
 
 
 class PrecisionSliderRow(QWidget):
@@ -81,7 +103,7 @@ class PrecisionSliderRow(QWidget):
         top = QHBoxLayout()
         top.setContentsMargins(0, 0, 0, 0)
         self.lbl = QLabel(title)
-        self.lbl.setToolTip("Double-click to reset to default")
+        self.lbl.setToolTip(format_rich_tooltip(tr("slider.double_click_reset")))
         self.lbl.mouseDoubleClickEvent = lambda _e: self.set_value(self.default, emit=True)  # type: ignore[method-assign]
         top.addWidget(self.lbl, 1)
 
@@ -119,6 +141,20 @@ class PrecisionSliderRow(QWidget):
         self.slider.setValue(int(round(val * self._scale)))
         self.slider.blockSignals(False)
         self.value_changed.emit(float(val))
+
+    def set_title(self, title: str) -> None:
+        self.lbl.setText(title)
+
+    def set_tooltip_key(self, tooltip_key: str) -> None:
+        """Attach localized explanation tooltip to both label and input controls."""
+        ctrl_tip = tip(tooltip_key)
+        lbl_tip = tip(tooltip_key, footnote_key="slider.double_click_reset")
+        if not lbl_tip:
+            lbl_tip = format_rich_tooltip(tr("slider.double_click_reset"))
+        self.setToolTip(ctrl_tip)
+        self.lbl.setToolTip(lbl_tip)
+        self.slider.setToolTip(ctrl_tip)
+        self.spin.setToolTip(ctrl_tip)
 
     def value(self) -> float:
         return float(self.spin.value())
@@ -160,8 +196,11 @@ class InspectorPanel(QFrame):
         self._export_out_w: int = 1080
         self._export_out_h: int = 1920
         self._encoder_caps: dict[str, bool] | None = None
+        self._wm_corner_buttons: dict[str, QPushButton] = {}
+        self._quick_preset_buttons: dict[str, QPushButton] = {}
 
         self._build_ui()
+        self.retranslate_ui()
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
@@ -169,10 +208,10 @@ class InspectorPanel(QFrame):
         self.tabs = QTabWidget()
         root.addWidget(self.tabs)
 
-        self.tabs.addTab(self._wrap_scroll(self._build_framing_tab()), "Framing")
-        self.tabs.addTab(self._wrap_scroll(self._build_color_tab()), "Color")
-        self.tabs.addTab(self._wrap_scroll(self._build_watermark_tab()), "Watermark")
-        self.tabs.addTab(self._wrap_scroll(self._build_export_tab()), "Export")
+        self.tabs.addTab(self._wrap_scroll(self._build_framing_tab()), "")
+        self.tabs.addTab(self._wrap_scroll(self._build_color_tab()), "")
+        self.tabs.addTab(self._wrap_scroll(self._build_watermark_tab()), "")
+        self.tabs.addTab(self._wrap_scroll(self._build_export_tab()), "")
 
     @staticmethod
     def _wrap_scroll(widget: QWidget) -> QScrollArea:
@@ -187,53 +226,40 @@ class InspectorPanel(QFrame):
         lay.setContentsMargins(10, 10, 10, 10)
         lay.setSpacing(8)
 
-        gb_cam = QGroupBox("Reframe & Composition")
-        cl = QVBoxLayout(gb_cam)
-        self.sl_zoom = PrecisionSliderRow("Zoom", 1.00, 3.00, 1.00, step=0.01, decimals=2, suffix="x")
-        self.sl_rotate = PrecisionSliderRow("Rotation", -15.0, 15.0, 0.0, step=0.1, decimals=1, suffix="°")
-        self.sl_headroom_y = PrecisionSliderRow("Headroom / Vertical", -0.40, 0.40, 0.08, step=0.01, decimals=2)
-        self.sl_headroom_y.setToolTip(
-            "Vertical framing offset. When Vertical Lock is ON, default 0.08 keeps head near top 20% (15%-25%)."
-        )
-        self.sl_headroom_x = PrecisionSliderRow("Horizontal Offset", -0.40, 0.40, 0.00, step=0.01, decimals=2)
+        self.gb_cam = QGroupBox()
+        cl = QVBoxLayout(self.gb_cam)
+        self.sl_zoom = PrecisionSliderRow("", 1.00, 3.00, 1.00, step=0.01, decimals=2, suffix="x")
+        self.sl_rotate = PrecisionSliderRow("", -15.0, 15.0, 0.0, step=0.1, decimals=1, suffix="°")
+        self.sl_headroom_y = PrecisionSliderRow("", -0.40, 0.40, 0.08, step=0.01, decimals=2)
+        self.sl_headroom_x = PrecisionSliderRow("", -0.40, 0.40, 0.00, step=0.01, decimals=2)
         for s in (self.sl_zoom, self.sl_rotate, self.sl_headroom_y, self.sl_headroom_x):
             s.value_changed.connect(lambda _v: self.framing_changed.emit())
             cl.addWidget(s)
-        lay.addWidget(gb_cam)
+        lay.addWidget(self.gb_cam)
 
-        gb_sm = QGroupBox("Camera Smoothing (One-Euro + Micro-Deadzone)")
-        sl = QVBoxLayout(gb_sm)
+        self.gb_sm = QGroupBox()
+        sl = QVBoxLayout(self.gb_sm)
         self.sl_smooth_cutoff = PrecisionSliderRow(
-            "Smoothness (Cutoff Hz)", 0.10, 3.00, 0.45, step=0.05, decimals=2, suffix=" Hz"
+            "", 0.10, 3.00, 0.45, step=0.05, decimals=2, suffix=" Hz"
         )
         self.sl_deadzone = PrecisionSliderRow(
-            "One-Euro Micro-Deadzone (%)", 0.0, 8.0, 1.8, step=0.1, decimals=1, suffix="%"
-        )
-        self.sl_deadzone.setToolTip(
-            "v1 per-frame micro-deadzone for One-Euro filter (separate from Stationary Lock Deadzone Width below)."
+            "", 0.0, 8.0, 1.8, step=0.1, decimals=1, suffix="%"
         )
         self.sl_smooth_cutoff.value_changed.connect(lambda _v: self.smoothing_changed.emit())
         self.sl_deadzone.value_changed.connect(lambda _v: self.smoothing_changed.emit())
         sl.addWidget(self.sl_smooth_cutoff)
         sl.addWidget(self.sl_deadzone)
-        lay.addWidget(gb_sm)
+        lay.addWidget(self.gb_sm)
 
-        gb_lock = QGroupBox("Stationary Lock & Y-Damping")
-        ll = QVBoxLayout(gb_lock)
-        self.chk_stationary_lock = QCheckBox("Stationary Lock (Anti-Sway / Tripod Mode)")
+        self.gb_lock = QGroupBox()
+        ll = QVBoxLayout(self.gb_lock)
+        self.chk_stationary_lock = QCheckBox()
         self.chk_stationary_lock.setChecked(False)
-        self.chk_stationary_lock.setToolTip(
-            "Offline dual-state lookahead lock: holds camera rock-steady during in-place movement "
-            "and smoothly transitions with an S-curve when the subject moves."
-        )
         self.chk_stationary_lock.toggled.connect(self._on_stabilization_toggled)
         ll.addWidget(self.chk_stationary_lock)
 
         self.sl_lock_deadzone = PrecisionSliderRow(
-            "Lock Deadzone Width (% Crop)", 4.0, 20.0, 10.0, step=0.5, decimals=1, suffix="%"
-        )
-        self.sl_lock_deadzone.setToolTip(
-            "Horizontal deadzone width (% of crop width) for Stationary Lock: Tight (4-8%), Normal (9-13%), Tripod (14-20%)."
+            "", 4.0, 20.0, 10.0, step=0.5, decimals=1, suffix="%"
         )
         self.sl_lock_deadzone.value_changed.connect(self._on_lock_deadzone_changed)
         ll.addWidget(self.sl_lock_deadzone)
@@ -245,39 +271,32 @@ class InspectorPanel(QFrame):
 
         anchor_row = QHBoxLayout()
         anchor_row.setContentsMargins(0, 2, 0, 2)
-        self.lbl_anchor_mode = QLabel("Anchor Mode:")
+        self.lbl_anchor_mode = QLabel()
         self.combo_anchor_mode = QComboBox()
-        self.combo_anchor_mode.addItem("Smart Core (Anti-Arm-Sway)", ANCHOR_SMART_CORE)
-        self.combo_anchor_mode.addItem("Standard BBox Center", ANCHOR_BBOX_CENTER)
-        self.combo_anchor_mode.setToolTip(
-            "Smart Core uses width-clamped rolling-median torso anchoring so waving arms do not pull the camera."
-        )
+        self.combo_anchor_mode.addItem("", ANCHOR_SMART_CORE)
+        self.combo_anchor_mode.addItem("", ANCHOR_BBOX_CENTER)
         self.combo_anchor_mode.currentIndexChanged.connect(lambda _i: self.smoothing_changed.emit())
         anchor_row.addWidget(self.lbl_anchor_mode)
         anchor_row.addWidget(self.combo_anchor_mode, 1)
         ll.addLayout(anchor_row)
 
-        self.chk_vertical_lock = QCheckBox("Vertical Lock / Heavy Y-Damping")
+        self.chk_vertical_lock = QCheckBox()
         self.chk_vertical_lock.setChecked(False)
-        self.chk_vertical_lock.setToolTip(
-            "Heavily damps vertical bounce/jump jitter and anchors head near top 15%-25%. "
-            "Adjust vertical framing using the Headroom / Vertical slider above."
-        )
         self.chk_vertical_lock.toggled.connect(self._on_stabilization_toggled)
         ll.addWidget(self.chk_vertical_lock)
 
-        self.lbl_vlock_hint = QLabel("Headroom uses 'Headroom / Vertical' above (0.08 ≈ 20% top).")
+        self.lbl_vlock_hint = QLabel()
         self.lbl_vlock_hint.setObjectName("MutedLabel")
         self.lbl_vlock_hint.setWordWrap(True)
         ll.addWidget(self.lbl_vlock_hint)
 
         self._update_lock_deadzone_tag(10.0)
         self._sync_stabilization_enabled()
-        lay.addWidget(gb_lock)
+        lay.addWidget(self.gb_lock)
 
-        btn_reset = QPushButton("Reset Framing")
-        btn_reset.clicked.connect(self.reset_framing)
-        lay.addWidget(btn_reset)
+        self.btn_reset_framing = QPushButton()
+        self.btn_reset_framing.clicked.connect(self.reset_framing)
+        lay.addWidget(self.btn_reset_framing)
         lay.addStretch(1)
         return w
 
@@ -287,28 +306,28 @@ class InspectorPanel(QFrame):
         lay.setContentsMargins(10, 10, 10, 10)
         lay.setSpacing(8)
 
-        self.btn_wb_eyedropper = QPushButton("White Balance Eyedropper (Click Neutral)")
+        self.btn_wb_eyedropper = QPushButton()
         self.btn_wb_eyedropper.setCheckable(True)
         self.btn_wb_eyedropper.toggled.connect(self.eyedropper_toggled)
         lay.addWidget(self.btn_wb_eyedropper)
 
-        gb_wb = QGroupBox("White Balance")
-        wbl = QVBoxLayout(gb_wb)
-        self.sl_temp = PrecisionSliderRow("Temperature", -100.0, 100.0, 0.0, step=0.5, decimals=1)
-        self.sl_tint = PrecisionSliderRow("Tint", -100.0, 100.0, 0.0, step=0.5, decimals=1)
+        self.gb_wb = QGroupBox()
+        wbl = QVBoxLayout(self.gb_wb)
+        self.sl_temp = PrecisionSliderRow("", -100.0, 100.0, 0.0, step=0.5, decimals=1)
+        self.sl_tint = PrecisionSliderRow("", -100.0, 100.0, 0.0, step=0.5, decimals=1)
         for s in (self.sl_temp, self.sl_tint):
             s.value_changed.connect(lambda _v: self.color_changed.emit())
             wbl.addWidget(s)
-        lay.addWidget(gb_wb)
+        lay.addWidget(self.gb_wb)
 
-        gb_tone = QGroupBox("Tone & Color")
-        tl = QVBoxLayout(gb_tone)
-        self.sl_exposure = PrecisionSliderRow("Exposure (EV)", -3.0, 3.0, 0.0, step=0.05, decimals=2, suffix=" EV")
-        self.sl_contrast = PrecisionSliderRow("Contrast", -100.0, 100.0, 0.0, step=1.0, decimals=0)
-        self.sl_highlights = PrecisionSliderRow("Highlights", -100.0, 100.0, 0.0, step=1.0, decimals=0)
-        self.sl_shadows = PrecisionSliderRow("Shadows", -100.0, 100.0, 0.0, step=1.0, decimals=0)
-        self.sl_saturation = PrecisionSliderRow("Saturation", -100.0, 100.0, 0.0, step=1.0, decimals=0)
-        self.sl_vibrance = PrecisionSliderRow("Vibrance", -100.0, 100.0, 0.0, step=1.0, decimals=0)
+        self.gb_tone = QGroupBox()
+        tl = QVBoxLayout(self.gb_tone)
+        self.sl_exposure = PrecisionSliderRow("", -3.0, 3.0, 0.0, step=0.05, decimals=2, suffix=" EV")
+        self.sl_contrast = PrecisionSliderRow("", -100.0, 100.0, 0.0, step=1.0, decimals=0)
+        self.sl_highlights = PrecisionSliderRow("", -100.0, 100.0, 0.0, step=1.0, decimals=0)
+        self.sl_shadows = PrecisionSliderRow("", -100.0, 100.0, 0.0, step=1.0, decimals=0)
+        self.sl_saturation = PrecisionSliderRow("", -100.0, 100.0, 0.0, step=1.0, decimals=0)
+        self.sl_vibrance = PrecisionSliderRow("", -100.0, 100.0, 0.0, step=1.0, decimals=0)
         for s in (
             self.sl_exposure,
             self.sl_contrast,
@@ -319,11 +338,11 @@ class InspectorPanel(QFrame):
         ):
             s.value_changed.connect(lambda _v: self.color_changed.emit())
             tl.addWidget(s)
-        lay.addWidget(gb_tone)
+        lay.addWidget(self.gb_tone)
 
-        btn_reset = QPushButton("Reset Color")
-        btn_reset.clicked.connect(self.reset_color)
-        lay.addWidget(btn_reset)
+        self.btn_reset_color = QPushButton()
+        self.btn_reset_color.clicked.connect(self.reset_color)
+        lay.addWidget(self.btn_reset_color)
         lay.addStretch(1)
         return w
 
@@ -333,75 +352,75 @@ class InspectorPanel(QFrame):
         lay.setContentsMargins(10, 10, 10, 10)
         lay.setSpacing(8)
 
-        self.chk_wm_enabled = QCheckBox("Enable Watermark Overlay")
+        self.chk_wm_enabled = QCheckBox()
         self.chk_wm_enabled.toggled.connect(lambda _c: self.watermark_changed.emit())
         lay.addWidget(self.chk_wm_enabled)
 
-        gb_logo = QGroupBox("PNG Logo (Alpha Supported)")
-        ll = QVBoxLayout(gb_logo)
+        self.gb_logo = QGroupBox()
+        ll = QVBoxLayout(self.gb_logo)
         btn_row = QHBoxLayout()
-        btn_load = QPushButton("Load PNG Logo...")
-        btn_load.clicked.connect(self._on_load_png)
-        btn_clear = QPushButton("Clear")
-        btn_clear.clicked.connect(self._on_clear_png)
-        btn_row.addWidget(btn_load, 1)
-        btn_row.addWidget(btn_clear)
+        self.btn_load_png = QPushButton()
+        self.btn_load_png.clicked.connect(self._on_load_png)
+        self.btn_clear_png = QPushButton()
+        self.btn_clear_png.clicked.connect(self._on_clear_png)
+        btn_row.addWidget(self.btn_load_png, 1)
+        btn_row.addWidget(self.btn_clear_png)
         ll.addLayout(btn_row)
-        self.lbl_png_path = QLabel("No PNG loaded")
+        self.lbl_png_path = QLabel()
         self.lbl_png_path.setObjectName("MutedLabel")
         self.lbl_png_path.setWordWrap(True)
         ll.addWidget(self.lbl_png_path)
-        self.sl_wm_scale = PrecisionSliderRow("Logo Scale", 0.03, 0.50, 0.15, step=0.01, decimals=2)
+        self.sl_wm_scale = PrecisionSliderRow("", 0.03, 0.50, 0.15, step=0.01, decimals=2)
         self.sl_wm_scale.value_changed.connect(lambda _v: self.watermark_changed.emit())
         ll.addWidget(self.sl_wm_scale)
-        lay.addWidget(gb_logo)
+        lay.addWidget(self.gb_logo)
 
-        gb_txt = QGroupBox("Custom Text")
-        txl = QVBoxLayout(gb_txt)
+        self.gb_txt = QGroupBox()
+        txl = QVBoxLayout(self.gb_txt)
         self.edit_wm_text = QLineEdit()
-        self.edit_wm_text.setPlaceholderText("e.g. @SakuraFancam")
         self.edit_wm_text.textChanged.connect(self._on_text_changed)
         txl.addWidget(self.edit_wm_text)
 
         color_row = QHBoxLayout()
-        self.btn_wm_color = QPushButton("Text Color")
+        self.btn_wm_color = QPushButton()
         self.btn_wm_color.clicked.connect(self._on_pick_text_color)
-        self.chk_wm_shadow = QCheckBox("Drop Shadow")
+        self.chk_wm_shadow = QCheckBox()
         self.chk_wm_shadow.setChecked(True)
         self.chk_wm_shadow.toggled.connect(lambda _c: self.watermark_changed.emit())
         color_row.addWidget(self.btn_wm_color)
         color_row.addWidget(self.chk_wm_shadow)
         txl.addLayout(color_row)
 
-        self.sl_wm_text_size = PrecisionSliderRow("Text Size", 0.015, 0.100, 0.035, step=0.005, decimals=3)
+        self.sl_wm_text_size = PrecisionSliderRow("", 0.015, 0.100, 0.035, step=0.005, decimals=3)
         self.sl_wm_text_size.value_changed.connect(lambda _v: self.watermark_changed.emit())
         txl.addWidget(self.sl_wm_text_size)
-        lay.addWidget(gb_txt)
+        lay.addWidget(self.gb_txt)
 
-        gb_pos = QGroupBox("Opacity & Quick Position")
-        pl = QVBoxLayout(gb_pos)
-        self.sl_wm_opacity = PrecisionSliderRow("Opacity", 0.0, 1.0, 0.85, step=0.05, decimals=2)
+        self.gb_pos = QGroupBox()
+        pl = QVBoxLayout(self.gb_pos)
+        self.sl_wm_opacity = PrecisionSliderRow("", 0.0, 1.0, 0.85, step=0.05, decimals=2)
         self.sl_wm_opacity.value_changed.connect(lambda _v: self.watermark_changed.emit())
         pl.addWidget(self.sl_wm_opacity)
 
         grid = QGridLayout()
         corners = [
-            ("Top-Left", "top-left", 0, 0),
-            ("Top-Right", "top-right", 0, 1),
-            ("Bottom-Left", "bottom-left", 1, 0),
-            ("Bottom-Right", "bottom-right", 1, 1),
+            ("top-left", 0, 0),
+            ("top-right", 0, 1),
+            ("bottom-left", 1, 0),
+            ("bottom-right", 1, 1),
         ]
-        for label, pos_key, r, c in corners:
-            btn = QPushButton(label)
+        for pos_key, r, c in corners:
+            btn = QPushButton()
             btn.clicked.connect(lambda _chk=False, k=pos_key: self._set_wm_corner(k))
+            self._wm_corner_buttons[pos_key] = btn
             grid.addWidget(btn, r, c)
         pl.addLayout(grid)
 
-        self.lbl_wm_pos = QLabel("Position: bottom-right (drag on preview for custom)")
+        self.lbl_wm_pos = QLabel()
         self.lbl_wm_pos.setObjectName("MutedLabel")
         self.lbl_wm_pos.setWordWrap(True)
         pl.addWidget(self.lbl_wm_pos)
-        lay.addWidget(gb_pos)
+        lay.addWidget(self.gb_pos)
 
         lay.addStretch(1)
         return w
@@ -453,20 +472,19 @@ class InspectorPanel(QFrame):
         lay.setSpacing(8)
 
         # 1) One-Click Export Presets
-        gb_quick = QGroupBox("One-Click Export Presets")
-        ql = QVBoxLayout(gb_quick)
+        self.gb_quick = QGroupBox()
+        ql = QVBoxLayout(self.gb_quick)
         ql.setSpacing(5)
         for key in ("youtube_4k60_master", "social_media", "editing_mezzanine"):
-            spec = QUICK_EXPORT_PRESETS[key]
-            btn = QPushButton(spec.label)
-            btn.setToolTip(spec.description)
+            btn = QPushButton()
             btn.clicked.connect(lambda _chk=False, k=key: self.apply_quick_export_preset(k))
+            self._quick_preset_buttons[key] = btn
             ql.addWidget(btn)
-        lay.addWidget(gb_quick)
+        lay.addWidget(self.gb_quick)
 
         # 2) Codec & Container
-        gb_codec = QGroupBox("Codec & Container")
-        cl = QVBoxLayout(gb_codec)
+        self.gb_codec = QGroupBox()
+        cl = QVBoxLayout(self.gb_codec)
         self.combo_codec = QComboBox()
         for codec in ExportCodec:
             self.combo_codec.addItem(self._codec_display_label(codec), codec.value)
@@ -477,34 +495,26 @@ class InspectorPanel(QFrame):
         self.combo_codec.currentIndexChanged.connect(self._on_export_control_changed)
         cl.addWidget(self.combo_codec)
 
-        self.lbl_codec_hw_note = QLabel("Probing hardware encoders...")
+        self.lbl_codec_hw_note = QLabel()
         self.lbl_codec_hw_note.setObjectName("MutedLabel")
         self.lbl_codec_hw_note.setWordWrap(True)
         cl.addWidget(self.lbl_codec_hw_note)
-        lay.addWidget(gb_codec)
+        lay.addWidget(self.gb_codec)
 
         # 3) Bitrate / Quality Control
-        gb_rc = QGroupBox("Bitrate / Quality Control")
-        rl = QVBoxLayout(gb_rc)
+        self.gb_rc = QGroupBox()
+        rl = QVBoxLayout(self.gb_rc)
 
-        self.lbl_mezzanine_note = QLabel(
-            "Bitrate is determined automatically by the selected ProRes / DNxHR profile, resolution, and FPS."
-        )
+        self.lbl_mezzanine_note = QLabel()
         self.lbl_mezzanine_note.setObjectName("MutedLabel")
         self.lbl_mezzanine_note.setWordWrap(True)
         self.lbl_mezzanine_note.hide()
         rl.addWidget(self.lbl_mezzanine_note)
 
         self.combo_rate_control = QComboBox()
-        self.combo_rate_control.addItem(
-            "Auto-Match Source", RateControlMode.AUTO_MATCH_SOURCE.value
-        )
-        self.combo_rate_control.addItem(
-            "Custom Target Bitrate (VBR)", RateControlMode.CUSTOM_VBR.value
-        )
-        self.combo_rate_control.addItem(
-            "Constant Quality (CQ / CRF)", RateControlMode.CONSTANT_QUALITY.value
-        )
+        self.combo_rate_control.addItem("", RateControlMode.AUTO_MATCH_SOURCE.value)
+        self.combo_rate_control.addItem("", RateControlMode.CUSTOM_VBR.value)
+        self.combo_rate_control.addItem("", RateControlMode.CONSTANT_QUALITY.value)
         # Default to Constant Quality (CQ 15) to match v1 default
         cq_mode_idx = self.combo_rate_control.findData(RateControlMode.CONSTANT_QUALITY.value)
         if cq_mode_idx >= 0:
@@ -518,15 +528,11 @@ class InspectorPanel(QFrame):
         al.setContentsMargins(0, 4, 0, 0)
         al.setSpacing(4)
         self.combo_auto_match = QComboBox()
-        self.combo_auto_match.addItem(
-            "Smart Crop-Scaled (Area + Floor)", AutoMatchStrategy.SMART_CROP_SCALED.value
-        )
-        self.combo_auto_match.addItem(
-            "Match Source (100%)", AutoMatchStrategy.MATCH_SOURCE.value
-        )
+        self.combo_auto_match.addItem("", AutoMatchStrategy.SMART_CROP_SCALED.value)
+        self.combo_auto_match.addItem("", AutoMatchStrategy.MATCH_SOURCE.value)
         self.combo_auto_match.currentIndexChanged.connect(self._on_export_control_changed)
         al.addWidget(self.combo_auto_match)
-        self.lbl_auto_match_detail = QLabel("Load a video to inspect source bitrate.")
+        self.lbl_auto_match_detail = QLabel()
         self.lbl_auto_match_detail.setObjectName("MutedLabel")
         self.lbl_auto_match_detail.setWordWrap(True)
         al.addWidget(self.lbl_auto_match_detail)
@@ -538,11 +544,11 @@ class InspectorPanel(QFrame):
         vl.setContentsMargins(0, 4, 0, 0)
         vl.setSpacing(4)
         self.sl_target_bitrate = PrecisionSliderRow(
-            "Target Bitrate", 10.0, 300.0, 50.0, step=1.0, decimals=0, suffix=" Mbps"
+            "", 10.0, 300.0, 50.0, step=1.0, decimals=0, suffix=" Mbps"
         )
         self.sl_target_bitrate.value_changed.connect(lambda _v: self._on_export_control_changed())
         vl.addWidget(self.sl_target_bitrate)
-        self.lbl_vbr_detail = QLabel("VBR: Maxrate 75 Mbps · Bufsize 100 Mbps")
+        self.lbl_vbr_detail = QLabel()
         self.lbl_vbr_detail.setObjectName("MutedLabel")
         self.lbl_vbr_detail.setWordWrap(True)
         vl.addWidget(self.lbl_vbr_detail)
@@ -554,16 +560,17 @@ class InspectorPanel(QFrame):
         cql.setContentsMargins(0, 4, 0, 0)
         cql.setSpacing(4)
         self.combo_cq_tier = QComboBox()
-        self.combo_cq_tier.addItem("Near-Lossless (15)", CQTier.NEAR_LOSSLESS.value)
-        self.combo_cq_tier.addItem("High (18)", CQTier.HIGH.value)
-        self.combo_cq_tier.addItem("Balanced (22)", CQTier.BALANCED.value)
-        self.combo_cq_tier.addItem("Custom", CQTier.CUSTOM.value)
+        self.combo_cq_tier.addItem("", CQTier.NEAR_LOSSLESS.value)
+        self.combo_cq_tier.addItem("", CQTier.HIGH.value)
+        self.combo_cq_tier.addItem("", CQTier.BALANCED.value)
+        self.combo_cq_tier.addItem("", CQTier.CUSTOM.value)
         self.combo_cq_tier.currentIndexChanged.connect(self._on_cq_tier_changed)
         cql.addWidget(self.combo_cq_tier)
 
         cq_row = QHBoxLayout()
         cq_row.setContentsMargins(0, 0, 0, 0)
-        cq_row.addWidget(QLabel("CQ / CRF Value:"))
+        self.lbl_cq_value = QLabel()
+        cq_row.addWidget(self.lbl_cq_value)
         self.spin_cq_custom = QSpinBox()
         self.spin_cq_custom.setRange(1, 51)
         self.spin_cq_custom.setValue(15)
@@ -572,46 +579,43 @@ class InspectorPanel(QFrame):
         cq_row.addWidget(self.spin_cq_custom)
         cql.addLayout(cq_row)
 
-        self.lbl_cq_note = QLabel("NVENC uses -rc vbr -cq Q -b:v 0 (unthrottled peak).")
+        self.lbl_cq_note = QLabel()
         self.lbl_cq_note.setObjectName("MutedLabel")
         self.lbl_cq_note.setWordWrap(True)
         cql.addWidget(self.lbl_cq_note)
         rl.addWidget(self.w_mode_cq)
 
-        lay.addWidget(gb_rc)
+        lay.addWidget(self.gb_rc)
 
         # 4) Color Metadata & Audio Passthrough
-        gb_fid = QGroupBox("Color Metadata & Audio")
-        fl = QVBoxLayout(gb_fid)
-        self.chk_preserve_color = QCheckBox("Preserve Source Color Metadata")
+        self.gb_fid = QGroupBox()
+        fl = QVBoxLayout(self.gb_fid)
+        self.chk_preserve_color = QCheckBox()
         self.chk_preserve_color.setChecked(True)
         self.chk_preserve_color.toggled.connect(lambda _c: self._on_export_control_changed())
         fl.addWidget(self.chk_preserve_color)
-        self.lbl_color_meta = QLabel("Color: Rec.709 default (load video to inspect)")
+        self.lbl_color_meta = QLabel()
         self.lbl_color_meta.setObjectName("MutedLabel")
         self.lbl_color_meta.setWordWrap(True)
         fl.addWidget(self.lbl_color_meta)
 
-        self.chk_copy_audio = QCheckBox("Audio Passthrough (-c:a copy when compatible)")
+        self.chk_copy_audio = QCheckBox()
         self.chk_copy_audio.setChecked(True)
-        self.chk_copy_audio.setToolTip(
-            "Copies source audio losslessly when container-compatible; falls back to AAC 320k otherwise."
-        )
         self.chk_copy_audio.toggled.connect(lambda _c: self._on_export_control_changed())
         fl.addWidget(self.chk_copy_audio)
-        self.lbl_audio_meta = QLabel("Audio: No video loaded")
+        self.lbl_audio_meta = QLabel()
         self.lbl_audio_meta.setObjectName("MutedLabel")
         self.lbl_audio_meta.setWordWrap(True)
         fl.addWidget(self.lbl_audio_meta)
-        lay.addWidget(gb_fid)
+        lay.addWidget(self.gb_fid)
 
         # 5) Realtime Bitrate & File Size Estimate
-        gb_est = QGroupBox("Estimated Output")
-        el = QVBoxLayout(gb_est)
-        self.lbl_est_encoder = QLabel("Format: MP4")
+        self.gb_est = QGroupBox()
+        el = QVBoxLayout(self.gb_est)
+        self.lbl_est_encoder = QLabel()
         self.lbl_est_encoder.setWordWrap(True)
-        self.lbl_est_bitrate = QLabel("Est. Bitrate: -- Mbps")
-        self.lbl_est_filesize = QLabel("Est. File Size: -- MB")
+        self.lbl_est_bitrate = QLabel()
+        self.lbl_est_filesize = QLabel()
         self.lbl_est_note = QLabel("")
         self.lbl_est_note.setObjectName("MutedLabel")
         self.lbl_est_note.setWordWrap(True)
@@ -619,7 +623,7 @@ class InspectorPanel(QFrame):
         el.addWidget(self.lbl_est_bitrate)
         el.addWidget(self.lbl_est_filesize)
         el.addWidget(self.lbl_est_note)
-        lay.addWidget(gb_est)
+        lay.addWidget(self.gb_est)
 
         self._refresh_export_ui()
         lay.addStretch(1)
@@ -634,7 +638,7 @@ class InspectorPanel(QFrame):
 
     def _on_load_png(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
-            self, "Select Watermark PNG", "", "PNG Images (*.png);;All Images (*.png *.webp)"
+            self, tr("wm.dialog_png_title"), "", tr("wm.dialog_png_filter")
         )
         if not path:
             return
@@ -645,28 +649,36 @@ class InspectorPanel(QFrame):
 
     def _on_clear_png(self) -> None:
         self._image_path = None
-        self.lbl_png_path.setText("No PNG loaded")
+        self.lbl_png_path.setText(tr("wm.no_png"))
         self.watermark_changed.emit()
 
     def _on_pick_text_color(self) -> None:
         r, g, b = self._text_color
-        col = QColorDialog.getColor(QColor(r, g, b), self, "Select Watermark Text Color")
+        col = QColorDialog.getColor(QColor(r, g, b), self, tr("wm.dialog_color_title"))
         if col.isValid():
             self._text_color = (col.red(), col.green(), col.blue())
             self.watermark_changed.emit()
 
+    def _update_wm_pos_label(self) -> None:
+        if self._wm_position == "custom":
+            self.lbl_wm_pos.setText(
+                tr("wm.pos_label_custom", x=self._wm_custom_x, y=self._wm_custom_y)
+            )
+        else:
+            pos_tr_key = _WM_CORNER_TR_KEYS.get(self._wm_position)
+            pos_disp = tr(pos_tr_key) if pos_tr_key else self._wm_position
+            self.lbl_wm_pos.setText(tr("wm.pos_label_corner", pos=pos_disp))
+
     def _set_wm_corner(self, corner: str) -> None:
         self._wm_position = corner
-        self.lbl_wm_pos.setText(f"Position: {corner} (drag on preview for custom)")
+        self._update_wm_pos_label()
         self.watermark_changed.emit()
 
     def set_custom_watermark_pos(self, nx: float, ny: float) -> None:
         self._wm_position = "custom"
         self._wm_custom_x = max(0.0, min(1.0, float(nx)))
         self._wm_custom_y = max(0.0, min(1.0, float(ny)))
-        self.lbl_wm_pos.setText(
-            f"Position: custom ({self._wm_custom_x:.2f}, {self._wm_custom_y:.2f})"
-        )
+        self._update_wm_pos_label()
         self.watermark_changed.emit()
 
     def set_eyedropper_checked(self, active: bool) -> None:
@@ -677,13 +689,20 @@ class InspectorPanel(QFrame):
 
     def _update_lock_deadzone_tag(self, pct: float) -> None:
         if pct <= 8.0:
-            zone = "Tight"
+            zone = tr("framing.zone_tight")
         elif pct <= 13.5:
-            zone = "Normal"
+            zone = tr("framing.zone_normal")
         else:
-            zone = "Tripod"
+            zone = tr("framing.zone_tripod")
         self.lbl_lock_deadzone_tag.setText(
-            f"Mode: {zone} ({pct:.1f}%)  [Tight 4–8% · Normal 9–13% · Tripod 14–20%]"
+            tr(
+                "framing.deadzone_tag",
+                zone=zone,
+                pct=pct,
+                tight=tr("framing.zone_tight"),
+                normal=tr("framing.zone_normal"),
+                tripod=tr("framing.zone_tripod"),
+            )
         )
 
     def _sync_stabilization_enabled(self) -> None:
@@ -821,7 +840,7 @@ class InspectorPanel(QFrame):
 
         self.chk_wm_enabled.setChecked(cfg.enabled)
         self._image_path = cfg.image_path
-        self.lbl_png_path.setText(Path(cfg.image_path).name if cfg.image_path else "No PNG loaded")
+        self.lbl_png_path.setText(Path(cfg.image_path).name if cfg.image_path else tr("wm.no_png"))
         self.sl_wm_scale.set_value(cfg.image_scale, emit=False)
         self.edit_wm_text.setText(cfg.text)
         self.sl_wm_text_size.set_value(cfg.font_size_ratio, emit=False)
@@ -831,10 +850,7 @@ class InspectorPanel(QFrame):
         self._wm_position = cfg.position
         self._wm_custom_x = cfg.custom_x
         self._wm_custom_y = cfg.custom_y
-        if cfg.position == "custom":
-            self.lbl_wm_pos.setText(f"Position: custom ({cfg.custom_x:.2f}, {cfg.custom_y:.2f})")
-        else:
-            self.lbl_wm_pos.setText(f"Position: {cfg.position} (drag on preview for custom)")
+        self._update_wm_pos_label()
 
         self.chk_wm_enabled.blockSignals(False)
         self.edit_wm_text.blockSignals(False)
@@ -1010,40 +1026,42 @@ class InspectorPanel(QFrame):
         # Hardware / backend guidance note
         if codec == ExportCodec.AV1:
             if caps and caps.get("av1_nvenc"):
-                hw_note = "Hardware AV1 NVENC confirmed by runtime probe."
+                hw_note = tr("export.hw_av1_nvenc")
             else:
-                hw_note = "AV1 defaults to CPU libsvtav1 (AV1 NVENC unavailable on this GPU)."
+                hw_note = tr("export.hw_av1_cpu")
         elif codec == ExportCodec.HEVC_10BIT:
             if caps is None:
-                hw_note = "10-bit main10: prefers hevc_nvenc (p010le) with libx265 fallback."
+                hw_note = tr("export.hw_hevc10_probe")
             elif caps.get("hevc_nvenc_10bit"):
-                hw_note = "Active encoder: hevc_nvenc (-profile:v main10 -pix_fmt p010le)."
+                hw_note = tr("export.hw_hevc10_nvenc")
             else:
-                hw_note = "Active encoder: CPU libx265 (-profile:v main10 -pix_fmt yuv420p10le)."
+                hw_note = tr("export.hw_hevc10_cpu")
         elif codec == ExportCodec.HEVC_8BIT:
             if caps is None:
-                hw_note = "8-bit HEVC: prefers hevc_nvenc with libx265 fallback."
+                hw_note = tr("export.hw_hevc8_probe")
             elif caps.get("hevc_nvenc"):
-                hw_note = "Active encoder: hevc_nvenc (GPU hardware accelerated)."
+                hw_note = tr("export.hw_hevc8_nvenc")
             else:
-                hw_note = "Active encoder: CPU libx265."
+                hw_note = tr("export.hw_hevc8_cpu")
         elif codec == ExportCodec.H264_8BIT:
             if caps is None:
-                hw_note = "8-bit H.264: prefers h264_nvenc with libx264 fallback."
+                hw_note = tr("export.hw_h264_probe")
             elif caps.get("h264_nvenc"):
-                hw_note = "Active encoder: h264_nvenc (GPU hardware accelerated)."
+                hw_note = tr("export.hw_h264_nvenc")
             else:
-                hw_note = "Active encoder: CPU libx264."
+                hw_note = tr("export.hw_h264_cpu")
         elif codec in (
             ExportCodec.PRORES_422_PROXY,
             ExportCodec.PRORES_422_LT,
             ExportCodec.PRORES_422_STANDARD,
         ):
-            hw_note = "Active encoder: prores_ks (CPU, 10-bit 4:2:2 MOV)."
+            hw_note = tr("export.hw_prores")
         else:
             pix = "10-bit 4:2:2" if codec == ExportCodec.DNXHR_HQX else "8-bit 4:2:2"
-            hw_note = f"Active encoder: dnxhd / DNxHR (CPU, {pix} MOV)."
+            hw_note = tr("export.hw_dnxhr", pix=pix)
         self.lbl_codec_hw_note.setText(hw_note)
+        codec_tip_key = _CODEC_TIP_KEYS.get(codec, "export.codec")
+        self.lbl_codec_hw_note.setToolTip(tip(codec_tip_key))
 
         # Toggle mezzanine vs bitrate/CQ controls
         self.lbl_mezzanine_note.setVisible(mezzanine)
@@ -1061,7 +1079,12 @@ class InspectorPanel(QFrame):
 
         vbr_mbps = float(self.sl_target_bitrate.value())
         self.lbl_vbr_detail.setText(
-            f"VBR: Target {vbr_mbps:.0f}M · Maxrate {vbr_mbps * 1.5:.1f}M · Bufsize {vbr_mbps * 2.0:.0f}M"
+            tr(
+                "export.vbr_detail",
+                target=vbr_mbps,
+                maxr=vbr_mbps * 1.5,
+                buf=vbr_mbps * 2.0,
+            )
         )
 
         # Color metadata status
@@ -1069,28 +1092,31 @@ class InspectorPanel(QFrame):
         if meta is not None:
             c = meta.color
             self.lbl_color_meta.setText(
-                f"Detected: {c.colorspace or 'bt709*'} / {c.trc or 'bt709*'} / "
-                f"{c.primaries or 'bt709*'} / {c.color_range or 'tv*'}"
+                tr(
+                    "export.color_meta_detected",
+                    cs=c.colorspace or "bt709*",
+                    trc=c.trc or "bt709*",
+                    prim=c.primaries or "bt709*",
+                    rng=c.color_range or "tv*",
+                )
             )
         else:
-            self.lbl_color_meta.setText("Color: Rec.709 default (load video to inspect)")
+            self.lbl_color_meta.setText(tr("export.color_meta_default"))
 
         # Audio passthrough status
         ext = codec_container_extension(codec)
         if meta is None:
-            self.lbl_audio_meta.setText("Audio: No video loaded")
+            self.lbl_audio_meta.setText(tr("export.audio_none_loaded"))
         elif not meta.has_audio:
-            self.lbl_audio_meta.setText("Audio: Source has no audio stream")
+            self.lbl_audio_meta.setText(tr("export.audio_no_stream"))
         elif not cfg.copy_audio:
-            self.lbl_audio_meta.setText("Audio: Disabled (video only)")
+            self.lbl_audio_meta.setText(tr("export.audio_disabled"))
         else:
             ac = meta.audio_codec or "unknown"
             if is_audio_copy_compatible(meta.audio_codec, ext):
-                self.lbl_audio_meta.setText(f"Audio: {ac} -> Stream Copy (-c:a copy) into {ext}")
+                self.lbl_audio_meta.setText(tr("export.audio_copy_ok", codec=ac, ext=ext))
             else:
-                self.lbl_audio_meta.setText(
-                    f"Audio: {ac} incompatible with {ext} -> Fallback AAC 320k"
-                )
+                self.lbl_audio_meta.setText(tr("export.audio_fallback", codec=ac, ext=ext))
 
         # Live bitrate & file size estimate
         fps = (meta.fps if meta and meta.fps > 1e-3 else 30.0)
@@ -1104,16 +1130,239 @@ class InspectorPanel(QFrame):
             src_meta=meta,
         )
         if rc == RateControlMode.AUTO_MATCH_SOURCE and not mezzanine:
-            self.lbl_auto_match_detail.setText(est.note)
+            self.lbl_auto_match_detail.setText(
+                est.note if meta is not None else tr("export.am_load_video")
+            )
         prefix = "~" if est.is_approximate else ""
         self.lbl_est_encoder.setText(
-            f"Output: {ext.upper().lstrip('.')} · {self._export_out_w}×{self._export_out_h} @ {fps:.2f}fps"
+            tr(
+                "export.est_output",
+                fmt=ext.upper().lstrip("."),
+                w=self._export_out_w,
+                h=self._export_out_h,
+                fps=fps,
+            )
         )
-        self.lbl_est_bitrate.setText(f"Est. Bitrate: {prefix}{est.video_mbps:.1f} Mbps (video)")
+        self.lbl_est_bitrate.setText(
+            tr("export.est_bitrate", prefix=prefix, mbps=est.video_mbps)
+        )
         if dur > 0.0:
             self.lbl_est_filesize.setText(
-                f"Est. File Size: {prefix}{est.format_size()} ({dur:.1f}s)"
+                tr("export.est_filesize_dur", prefix=prefix, size=est.format_size(), dur=dur)
             )
         else:
-            self.lbl_est_filesize.setText("Est. File Size: -- (load video to calculate)")
+            self.lbl_est_filesize.setText(tr("export.est_filesize_none"))
         self.lbl_est_note.setText(est.note)
+
+    def retranslate_ui(self) -> None:
+        """Refresh all localized labels, combo box display texts, and hover tooltips live."""
+        # Tab titles
+        self.tabs.setTabText(0, tr("tab.framing"))
+        self.tabs.setTabText(1, tr("tab.color"))
+        self.tabs.setTabText(2, tr("tab.watermark"))
+        self.tabs.setTabText(3, tr("tab.export"))
+
+        # --- Framing Tab ---
+        self.gb_cam.setTitle(tr("framing.group_reframe"))
+        self.sl_zoom.set_title(tr("framing.zoom"))
+        self.sl_zoom.set_tooltip_key("framing.zoom")
+        self.sl_rotate.set_title(tr("framing.rotation"))
+        self.sl_rotate.set_tooltip_key("framing.rotation")
+        self.sl_headroom_y.set_title(tr("framing.headroom_y"))
+        self.sl_headroom_y.set_tooltip_key("framing.headroom_y")
+        self.sl_headroom_x.set_title(tr("framing.headroom_x"))
+        self.sl_headroom_x.set_tooltip_key("framing.headroom_x")
+
+        self.gb_sm.setTitle(tr("framing.group_smoothing"))
+        self.sl_smooth_cutoff.set_title(tr("framing.smooth_cutoff"))
+        self.sl_smooth_cutoff.set_tooltip_key("framing.smooth_cutoff")
+        self.sl_deadzone.set_title(tr("framing.micro_deadzone"))
+        self.sl_deadzone.set_tooltip_key("framing.micro_deadzone")
+
+        self.gb_lock.setTitle(tr("framing.group_lock"))
+        self.chk_stationary_lock.setText(tr("framing.stationary_lock"))
+        self.chk_stationary_lock.setToolTip(tip("framing.stationary_lock"))
+        self.sl_lock_deadzone.set_title(tr("framing.lock_deadzone"))
+        self.sl_lock_deadzone.set_tooltip_key("framing.lock_deadzone")
+        self.lbl_lock_deadzone_tag.setToolTip(tip("framing.lock_deadzone"))
+        self._update_lock_deadzone_tag(self.sl_lock_deadzone.value())
+
+        self.lbl_anchor_mode.setText(tr("framing.anchor_mode"))
+        self.lbl_anchor_mode.setToolTip(tip("framing.anchor_mode"))
+        self.combo_anchor_mode.setToolTip(tip("framing.anchor_mode"))
+        self.combo_anchor_mode.blockSignals(True)
+        for i in range(self.combo_anchor_mode.count()):
+            data = self.combo_anchor_mode.itemData(i)
+            if data == ANCHOR_SMART_CORE:
+                self.combo_anchor_mode.setItemText(i, tr("framing.anchor_smart_core"))
+                self.combo_anchor_mode.setItemData(
+                    i, tip("framing.anchor_smart_core"), Qt.ItemDataRole.ToolTipRole
+                )
+            elif data == ANCHOR_BBOX_CENTER:
+                self.combo_anchor_mode.setItemText(i, tr("framing.anchor_bbox_center"))
+                self.combo_anchor_mode.setItemData(
+                    i, tip("framing.anchor_bbox_center"), Qt.ItemDataRole.ToolTipRole
+                )
+        self.combo_anchor_mode.blockSignals(False)
+
+        self.chk_vertical_lock.setText(tr("framing.vertical_lock"))
+        self.chk_vertical_lock.setToolTip(tip("framing.vertical_lock"))
+        self.lbl_vlock_hint.setText(tr("framing.vlock_hint"))
+        self.lbl_vlock_hint.setToolTip(tip("framing.vertical_lock"))
+        self.btn_reset_framing.setText(tr("framing.reset"))
+
+        # --- Color Tab ---
+        self.btn_wb_eyedropper.setText(tr("color.wb_eyedropper"))
+        self.btn_wb_eyedropper.setToolTip(tip("color.wb_eyedropper"))
+        self.gb_wb.setTitle(tr("color.group_wb"))
+        self.sl_temp.set_title(tr("color.temp"))
+        self.sl_temp.set_tooltip_key("color.temp")
+        self.sl_tint.set_title(tr("color.tint"))
+        self.sl_tint.set_tooltip_key("color.tint")
+
+        self.gb_tone.setTitle(tr("color.group_tone"))
+        self.sl_exposure.set_title(tr("color.exposure"))
+        self.sl_exposure.set_tooltip_key("color.exposure")
+        self.sl_contrast.set_title(tr("color.contrast"))
+        self.sl_contrast.set_tooltip_key("color.contrast")
+        self.sl_highlights.set_title(tr("color.highlights"))
+        self.sl_highlights.set_tooltip_key("color.highlights")
+        self.sl_shadows.set_title(tr("color.shadows"))
+        self.sl_shadows.set_tooltip_key("color.shadows")
+        self.sl_saturation.set_title(tr("color.saturation"))
+        self.sl_saturation.set_tooltip_key("color.saturation")
+        self.sl_vibrance.set_title(tr("color.vibrance"))
+        self.sl_vibrance.set_tooltip_key("color.vibrance")
+        self.btn_reset_color.setText(tr("color.reset"))
+
+        # --- Watermark Tab ---
+        self.chk_wm_enabled.setText(tr("wm.enable"))
+        self.chk_wm_enabled.setToolTip(tip("wm.enable"))
+        self.gb_logo.setTitle(tr("wm.group_logo"))
+        self.btn_load_png.setText(tr("wm.load_png"))
+        self.btn_load_png.setToolTip(tip("wm.logo"))
+        self.btn_clear_png.setText(tr("wm.clear"))
+        if not self._image_path:
+            self.lbl_png_path.setText(tr("wm.no_png"))
+        self.lbl_png_path.setToolTip(tip("wm.logo"))
+        self.sl_wm_scale.set_title(tr("wm.logo_scale"))
+        self.sl_wm_scale.set_tooltip_key("wm.logo_scale")
+
+        self.gb_txt.setTitle(tr("wm.group_text"))
+        self.edit_wm_text.setPlaceholderText(tr("wm.text_placeholder"))
+        self.edit_wm_text.setToolTip(tip("wm.text"))
+        self.btn_wm_color.setText(tr("wm.text_color"))
+        self.btn_wm_color.setToolTip(tip("wm.text_color"))
+        self.chk_wm_shadow.setText(tr("wm.drop_shadow"))
+        self.chk_wm_shadow.setToolTip(tip("wm.drop_shadow"))
+        self.sl_wm_text_size.set_title(tr("wm.text_size"))
+        self.sl_wm_text_size.set_tooltip_key("wm.text_size")
+
+        self.gb_pos.setTitle(tr("wm.group_pos"))
+        self.sl_wm_opacity.set_title(tr("wm.opacity"))
+        self.sl_wm_opacity.set_tooltip_key("wm.opacity")
+        pos_tip = tip("wm.position")
+        for pos_key, btn in self._wm_corner_buttons.items():
+            btn.setText(tr(_WM_CORNER_TR_KEYS[pos_key]))
+            btn.setToolTip(pos_tip)
+        self.lbl_wm_pos.setToolTip(pos_tip)
+        self._update_wm_pos_label()
+
+        # --- Export Tab ---
+        self.gb_quick.setTitle(tr("export.group_quick"))
+        for key, btn in self._quick_preset_buttons.items():
+            btn.setText(tr(f"export.preset_{key}"))
+            btn.setToolTip(tip(f"export.preset_{key}"))
+
+        self.gb_codec.setTitle(tr("export.group_codec"))
+        self.gb_codec.setToolTip(tip("export.codec"))
+        self.combo_codec.setToolTip(tip("export.codec"))
+        self.combo_codec.blockSignals(True)
+        for i in range(self.combo_codec.count()):
+            raw = self.combo_codec.itemData(i)
+            try:
+                codec = ExportCodec(str(raw))
+                self.combo_codec.setItemText(i, self._codec_display_label(codec))
+                self.combo_codec.setItemData(
+                    i, tip(_CODEC_TIP_KEYS.get(codec, "export.codec")), Qt.ItemDataRole.ToolTipRole
+                )
+            except Exception:
+                pass
+        self.combo_codec.blockSignals(False)
+
+        self.gb_rc.setTitle(tr("export.group_rc"))
+        self.lbl_mezzanine_note.setText(tr("export.mezzanine_note"))
+        self.combo_rate_control.setToolTip(tip("export.rate_control"))
+        rc_labels = {
+            RateControlMode.AUTO_MATCH_SOURCE.value: ("export.rc_auto_match", "export.rc_auto_match"),
+            RateControlMode.CUSTOM_VBR.value: ("export.rc_custom_vbr", "export.rc_custom_vbr"),
+            RateControlMode.CONSTANT_QUALITY.value: (
+                "export.rc_constant_quality",
+                "export.rc_constant_quality",
+            ),
+        }
+        self.combo_rate_control.blockSignals(True)
+        for i in range(self.combo_rate_control.count()):
+            val = str(self.combo_rate_control.itemData(i))
+            if val in rc_labels:
+                lbl_k, tip_k = rc_labels[val]
+                self.combo_rate_control.setItemText(i, tr(lbl_k))
+                self.combo_rate_control.setItemData(i, tip(tip_k), Qt.ItemDataRole.ToolTipRole)
+        self.combo_rate_control.blockSignals(False)
+
+        self.combo_auto_match.setToolTip(tip("export.auto_match_strategy"))
+        self.lbl_auto_match_detail.setToolTip(tip("export.auto_match_strategy"))
+        am_labels = {
+            AutoMatchStrategy.SMART_CROP_SCALED.value: (
+                "export.am_smart_crop",
+                "export.am_smart_crop",
+            ),
+            AutoMatchStrategy.MATCH_SOURCE.value: (
+                "export.am_match_source",
+                "export.am_match_source",
+            ),
+        }
+        self.combo_auto_match.blockSignals(True)
+        for i in range(self.combo_auto_match.count()):
+            val = str(self.combo_auto_match.itemData(i))
+            if val in am_labels:
+                lbl_k, tip_k = am_labels[val]
+                self.combo_auto_match.setItemText(i, tr(lbl_k))
+                self.combo_auto_match.setItemData(i, tip(tip_k), Qt.ItemDataRole.ToolTipRole)
+        self.combo_auto_match.blockSignals(False)
+
+        self.sl_target_bitrate.set_title(tr("export.target_bitrate"))
+        self.sl_target_bitrate.set_tooltip_key("export.target_bitrate")
+        self.lbl_vbr_detail.setToolTip(tip("export.target_bitrate"))
+
+        cq_tip = tip("export.cq_value")
+        self.combo_cq_tier.setToolTip(cq_tip)
+        cq_labels = {
+            CQTier.NEAR_LOSSLESS.value: "export.cq_near_lossless",
+            CQTier.HIGH.value: "export.cq_high",
+            CQTier.BALANCED.value: "export.cq_balanced",
+            CQTier.CUSTOM.value: "export.cq_custom",
+        }
+        self.combo_cq_tier.blockSignals(True)
+        for i in range(self.combo_cq_tier.count()):
+            val = str(self.combo_cq_tier.itemData(i))
+            if val in cq_labels:
+                self.combo_cq_tier.setItemText(i, tr(cq_labels[val]))
+                self.combo_cq_tier.setItemData(i, cq_tip, Qt.ItemDataRole.ToolTipRole)
+        self.combo_cq_tier.blockSignals(False)
+        self.lbl_cq_value.setText(tr("export.cq_value_label"))
+        self.lbl_cq_value.setToolTip(cq_tip)
+        self.spin_cq_custom.setToolTip(cq_tip)
+        self.lbl_cq_note.setText(tr("export.cq_note"))
+        self.lbl_cq_note.setToolTip(cq_tip)
+
+        self.gb_fid.setTitle(tr("export.group_fidelity"))
+        self.chk_preserve_color.setText(tr("export.preserve_color"))
+        self.chk_preserve_color.setToolTip(tip("export.preserve_color"))
+        self.lbl_color_meta.setToolTip(tip("export.preserve_color"))
+        self.chk_copy_audio.setText(tr("export.copy_audio"))
+        self.chk_copy_audio.setToolTip(tip("export.copy_audio"))
+        self.lbl_audio_meta.setToolTip(tip("export.copy_audio"))
+
+        self.gb_est.setTitle(tr("export.group_est"))
+        self._refresh_export_ui()

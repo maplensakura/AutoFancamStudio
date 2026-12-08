@@ -1,0 +1,1763 @@
+"""Embedded 4-language i18n dictionary (zh_TW, en, ja, ko) & rich-text tooltips.
+
+All strings and tooltips are compiled directly into Python dicts so PyInstaller
+builds never miss external translation assets.
+"""
+
+from __future__ import annotations
+
+import html
+from typing import Any
+
+from PySide6.QtCore import QSettings
+
+LANG_ZH_TW = "zh_TW"
+LANG_EN = "en"
+LANG_JA = "ja"
+LANG_KO = "ko"
+
+DEFAULT_LANGUAGE = LANG_ZH_TW
+
+SUPPORTED_LANGUAGES: tuple[tuple[str, str], ...] = (
+    (LANG_ZH_TW, "繁體中文"),
+    (LANG_EN, "English"),
+    (LANG_JA, "日本語"),
+    (LANG_KO, "한국어"),
+)
+
+_VALID_LANG_CODES = frozenset(code for code, _ in SUPPORTED_LANGUAGES)
+_SETTINGS_ORG = "AutoFancamStudio"
+_SETTINGS_APP = "AutoFancamStudio"
+_SETTINGS_KEY = "ui/language"
+
+_current_language: str = DEFAULT_LANGUAGE
+
+
+def _get_settings() -> QSettings:
+    return QSettings(_SETTINGS_ORG, _SETTINGS_APP)
+
+
+def get_language() -> str:
+    """Return the active language code."""
+    return _current_language
+
+
+def load_saved_language() -> str:
+    """Load persisted language preference from QSettings (defaults to zh_TW)."""
+    global _current_language
+    try:
+        saved = str(_get_settings().value(_SETTINGS_KEY, DEFAULT_LANGUAGE) or DEFAULT_LANGUAGE)
+    except Exception:
+        saved = DEFAULT_LANGUAGE
+    if saved not in _VALID_LANG_CODES:
+        saved = DEFAULT_LANGUAGE
+    _current_language = saved
+    return _current_language
+
+
+def set_language(lang: str, persist: bool = True) -> str:
+    """Switch active language and optionally persist it via QSettings."""
+    global _current_language
+    code = lang if lang in _VALID_LANG_CODES else DEFAULT_LANGUAGE
+    _current_language = code
+    if persist:
+        try:
+            settings = _get_settings()
+            settings.setValue(_SETTINGS_KEY, code)
+            settings.sync()
+        except Exception:
+            pass
+    return _current_language
+
+
+def format_rich_tooltip(text: str, footnote: str | None = None) -> str:
+    """Wrap plain text in Qt rich-text HTML so QToolTip auto-wraps cleanly on HiDPI."""
+    escaped = html.escape(text).replace("\n", "<br>")
+    if footnote:
+        esc_note = html.escape(footnote).replace("\n", "<br>")
+        return (
+            f"<qt><div style='line-height: 1.4;'>{escaped}"
+            f"<br><span style='color:#A1A1AA; font-size:11px;'>{esc_note}</span></div></qt>"
+        )
+    return f"<qt><div style='line-height: 1.4;'>{escaped}</div></qt>"
+
+
+# =============================================================================
+# UI Translation Dictionaries (zh_TW, en, ja, ko)
+# =============================================================================
+
+STRINGS: dict[str, dict[str, str]] = {
+    LANG_EN: {
+        # Main window & Top bar
+        "app.title_with_video": "{app_name} — {filename} ({w}x{h} @ {fps:.2f}fps)",
+        "top.open_video": "Open Video",
+        "top.pick_target": "Pick Target",
+        "top.aspect": "Aspect:",
+        "top.res": "Res:",
+        "top.custom": "Custom",
+        "top.save_preset": "Save Preset",
+        "top.load_preset": "Load Preset",
+        "top.about": "About",
+        "top.language": "Lang:",
+        "top.cancel": "Cancel",
+        "top.export": "Export",
+        "status.mode": "Mode: {mode}",
+        "status.ready": "Ready — Open or drop a video file to begin.",
+        "status.starting_export": "Starting export...",
+        "status.cancelling": "Cancelling...",
+        "status.export_progress": "{pct}% | {fps:.1f} fps | ETA {m:02d}:{s:02d}",
+        "dialog.open_video_title": "Open Source Video",
+        "dialog.video_filter": "Video Files (*.mp4 *.mov *.mkv *.avi *.webm *.m4v);;All Files (*.*)",
+        "dialog.file_not_found_title": "File Not Found",
+        "dialog.file_not_found_body": "Video does not exist:\n{path}",
+        "dialog.video_open_error_title": "Video Open Error",
+        "dialog.video_open_error_body": "Failed to probe video:\n{err}",
+        "dialog.frame_read_error_title": "Frame Read Error",
+        "dialog.frame_read_error_body": "Could not read full-res frame for re-lock.",
+        "dialog.save_preset_title": "Save Studio Preset",
+        "dialog.load_preset_title": "Load Studio Preset",
+        "dialog.preset_filter": "JSON Presets (*.json)",
+        "dialog.preset_load_error_title": "Preset Load Error",
+        "dialog.about_title": "About {app_name}",
+        "dialog.about_body": (
+            "<b>{app_name} v{version}</b><br><br>"
+            "AI Dual-Lock Fancam Reframing, Color Grading &amp; Export Studio.<br><br>"
+            "<b>Hardware Mode:</b> {mode}<br>"
+            "<b>FFmpeg:</b> {ffmpeg}<br>"
+            "<b>FFprobe:</b> {ffprobe}<br>"
+            "<b>Presets Folder:</b> {presets}<br>"
+            "<b>Diagnostic Log:</b> {log}"
+        ),
+        "dialog.not_found": "Not found",
+        "dialog.export_title": "Export Fancam",
+        "dialog.mov_filter": "MOV Video (*.mov)",
+        "dialog.mp4_filter": "MP4 Video (*.mp4)",
+        "dialog.export_complete_title": "Export Complete",
+        "dialog.export_complete_body": (
+            "Saved: {path}\n"
+            "Encoder: {encoder}  |  {w}x{h} @ {fps:.2f}fps\n"
+            "Frames: {frames}  |  Audio: {audio}  |  Time: {elapsed:.1f}s"
+        ),
+        "dialog.export_error_title": "Export Error",
+        "toast.preset_saved": "Preset saved: {name}",
+        "toast.export_cancelled": "Export cancelled.",
+        # Inspector tabs
+        "tab.framing": "Framing",
+        "tab.color": "Color",
+        "tab.watermark": "Watermark",
+        "tab.export": "Export",
+        "slider.double_click_reset": "Double-click label to reset to default",
+        # Framing tab
+        "framing.group_reframe": "Reframe & Composition",
+        "framing.zoom": "Zoom",
+        "framing.rotation": "Rotation",
+        "framing.headroom_y": "Headroom / Vertical",
+        "framing.headroom_x": "Horizontal Offset",
+        "framing.group_smoothing": "Camera Smoothing (One-Euro + Micro-Deadzone)",
+        "framing.smooth_cutoff": "Smoothness (Cutoff Hz)",
+        "framing.micro_deadzone": "One-Euro Micro-Deadzone (%)",
+        "framing.group_lock": "Stationary Lock & Y-Damping",
+        "framing.stationary_lock": "Stationary Lock (Anti-Sway / Tripod Mode)",
+        "framing.lock_deadzone": "Lock Deadzone Width (% Crop)",
+        "framing.zone_tight": "Tight",
+        "framing.zone_normal": "Normal",
+        "framing.zone_tripod": "Tripod",
+        "framing.deadzone_tag": "Mode: {zone} ({pct:.1f}%)  [{tight} 4–8% · {normal} 9–13% · {tripod} 14–20%]",
+        "framing.anchor_mode": "Anchor Mode:",
+        "framing.anchor_smart_core": "Smart Core (Anti-Arm-Sway)",
+        "framing.anchor_bbox_center": "Standard BBox Center",
+        "framing.vertical_lock": "Vertical Lock / Heavy Y-Damping",
+        "framing.vlock_hint": "Headroom uses 'Headroom / Vertical' above (0.08 ≈ 20% top).",
+        "framing.reset": "Reset Framing",
+        # Color tab
+        "color.wb_eyedropper": "White Balance Eyedropper (Click Neutral)",
+        "color.group_wb": "White Balance",
+        "color.temp": "Temperature",
+        "color.tint": "Tint",
+        "color.group_tone": "Tone & Color",
+        "color.exposure": "Exposure (EV)",
+        "color.contrast": "Contrast",
+        "color.highlights": "Highlights",
+        "color.shadows": "Shadows",
+        "color.saturation": "Saturation",
+        "color.vibrance": "Vibrance",
+        "color.reset": "Reset Color",
+        # Watermark tab
+        "wm.enable": "Enable Watermark Overlay",
+        "wm.group_logo": "PNG Logo (Alpha Supported)",
+        "wm.load_png": "Load PNG Logo...",
+        "wm.clear": "Clear",
+        "wm.no_png": "No PNG loaded",
+        "wm.logo_scale": "Logo Scale",
+        "wm.group_text": "Custom Text",
+        "wm.text_placeholder": "e.g. @SakuraFancam",
+        "wm.text_color": "Text Color",
+        "wm.drop_shadow": "Drop Shadow",
+        "wm.text_size": "Text Size",
+        "wm.group_pos": "Opacity & Quick Position",
+        "wm.opacity": "Opacity",
+        "wm.pos_top_left": "Top-Left",
+        "wm.pos_top_right": "Top-Right",
+        "wm.pos_bottom_left": "Bottom-Left",
+        "wm.pos_bottom_right": "Bottom-Right",
+        "wm.pos_label_corner": "Position: {pos} (drag on preview for custom)",
+        "wm.pos_label_custom": "Position: Custom ({x:.2f}, {y:.2f})",
+        "wm.dialog_png_title": "Select Watermark PNG",
+        "wm.dialog_png_filter": "PNG Images (*.png);;All Images (*.png *.webp)",
+        "wm.dialog_color_title": "Select Watermark Text Color",
+        # Export tab
+        "export.group_quick": "One-Click Export Presets",
+        "export.preset_youtube_4k60_master": "YouTube 4K60 Master (H.265 10-bit · 80M)",
+        "export.preset_social_media": "TikTok / Reels / Shorts (H.264 1080p · 25M)",
+        "export.preset_editing_mezzanine": "Editing Mezzanine (ProRes 422 LT · MOV)",
+        "export.group_codec": "Codec & Container",
+        "export.probing_hw": "Probing hardware encoders...",
+        "export.group_rc": "Bitrate / Quality Control",
+        "export.mezzanine_note": "Bitrate is determined automatically by the selected ProRes / DNxHR profile, resolution, and FPS.",
+        "export.rc_auto_match": "Auto-Match Source",
+        "export.rc_custom_vbr": "Custom Target Bitrate (VBR)",
+        "export.rc_constant_quality": "Constant Quality (CQ / CRF)",
+        "export.am_smart_crop": "Smart Crop-Scaled (Area + Floor)",
+        "export.am_match_source": "Match Source (100%)",
+        "export.am_load_video": "Load a video to inspect source bitrate.",
+        "export.target_bitrate": "Target Bitrate",
+        "export.vbr_detail": "VBR: Target {target:.0f}M · Maxrate {maxr:.1f}M · Bufsize {buf:.0f}M",
+        "export.cq_near_lossless": "Near-Lossless (15)",
+        "export.cq_high": "High (18)",
+        "export.cq_balanced": "Balanced (22)",
+        "export.cq_custom": "Custom",
+        "export.cq_value_label": "CQ / CRF Value:",
+        "export.cq_note": "NVENC uses -rc vbr -cq Q -b:v 0 (unthrottled peak). Lower = higher quality.",
+        "export.group_fidelity": "Color Metadata & Audio",
+        "export.preserve_color": "Preserve Source Color Metadata",
+        "export.color_meta_default": "Color: Rec.709 default (load video to inspect)",
+        "export.color_meta_detected": "Detected: {cs} / {trc} / {prim} / {rng}",
+        "export.copy_audio": "Audio Passthrough (-c:a copy when compatible)",
+        "export.audio_none_loaded": "Audio: No video loaded",
+        "export.audio_no_stream": "Audio: Source has no audio stream",
+        "export.audio_disabled": "Audio: Disabled (video only)",
+        "export.audio_copy_ok": "Audio: {codec} -> Stream Copy (-c:a copy) into {ext}",
+        "export.audio_fallback": "Audio: {codec} incompatible with {ext} -> Fallback AAC 320k",
+        "export.group_est": "Estimated Output",
+        "export.est_output": "Output: {fmt} · {w}×{h} @ {fps:.2f}fps",
+        "export.est_bitrate": "Est. Bitrate: {prefix}{mbps:.1f} Mbps (video)",
+        "export.est_filesize_dur": "Est. File Size: {prefix}{size} ({dur:.1f}s)",
+        "export.est_filesize_none": "Est. File Size: -- (load video to calculate)",
+        "export.hw_av1_nvenc": "Hardware AV1 NVENC confirmed by runtime probe.",
+        "export.hw_av1_cpu": "AV1 defaults to CPU libsvtav1 (AV1 NVENC unavailable on this GPU).",
+        "export.hw_hevc10_probe": "10-bit main10: prefers hevc_nvenc (p010le) with libx265 fallback.",
+        "export.hw_hevc10_nvenc": "Active encoder: hevc_nvenc (-profile:v main10 -pix_fmt p010le).",
+        "export.hw_hevc10_cpu": "Active encoder: CPU libx265 (-profile:v main10 -pix_fmt yuv420p10le).",
+        "export.hw_hevc8_probe": "8-bit HEVC: prefers hevc_nvenc with libx265 fallback.",
+        "export.hw_hevc8_nvenc": "Active encoder: hevc_nvenc (GPU hardware accelerated).",
+        "export.hw_hevc8_cpu": "Active encoder: CPU libx265.",
+        "export.hw_h264_probe": "8-bit H.264: prefers h264_nvenc with libx264 fallback.",
+        "export.hw_h264_nvenc": "Active encoder: h264_nvenc (GPU hardware accelerated).",
+        "export.hw_h264_cpu": "Active encoder: CPU libx264.",
+        "export.hw_prores": "Active encoder: prores_ks (CPU, 10-bit 4:2:2 MOV).",
+        "export.hw_dnxhr": "Active encoder: dnxhd / DNxHR (CPU, {pix} MOV).",
+        # Timeline bar
+        "timeline.prev_frame": "< Frame",
+        "timeline.play": "Play",
+        "timeline.pause": "Pause",
+        "timeline.next_frame": "Frame >",
+        "timeline.timecode": "{cur} / {tot}  |  Frame {f_cur} / {f_tot}",
+        "timeline.issues_zero": "Issues: 0",
+        "timeline.red_markers": "Red Markers: {n}",
+        "timeline.prev_issue": "Prev Issue",
+        "timeline.next_issue": "Next Issue",
+        "timeline.relock": "Re-Lock Target Here",
+        # Target Picker dialog
+        "picker.window_title": "Multi-Frame Target Picker & Auto-Tracker",
+        "picker.step_title": "Step 1: Select Target Subject Across Multiple Angles",
+        "picker.step_sub": (
+            "Click the target person on 4-8 frames (front, side, back). "
+            "Other non-overlapping people in selected frames are automatically added as negative faces."
+        ),
+        "picker.keyframes": "Keyframes:",
+        "picker.resample": "Re-Sample",
+        "picker.stride": "Stride:",
+        "picker.stride_auto": "Auto",
+        "picker.stride_1": "1 (Every Frame)",
+        "picker.stride_n": "{n} ({n}x Faster)",
+        "picker.face": "Face:",
+        "picker.face_auto": "Auto (CUDA->CPU)",
+        "picker.face_cuda": "CUDA",
+        "picker.face_cpu": "CPU",
+        "picker.face_off": "Off (Body Re-ID Only)",
+        "picker.selected_badge": "SELECTED",
+        "picker.sel_zero": "Selected: 0 samples (click 4-8 frames)",
+        "picker.sel_few": "Selected: {n} samples (pick {need}+ more angles)",
+        "picker.sel_ready": "Selected: {n} samples (ready to track)",
+        "picker.clear": "Clear Selection",
+        "picker.ready": "Ready",
+        "picker.cancel": "Cancel",
+        "picker.start": "Start Auto-Tracking",
+        "picker.extracting": "Extracting keyframes...",
+        "picker.extracted": "Extracted {n} keyframes ({w}x{h} @ {fps:.1f}fps)",
+        "picker.extract_failed": "Extraction failed",
+        "picker.extract_error_title": "Keyframe Extraction Error",
+        "picker.init_trackers": "Initializing AI trackers...",
+        "picker.track_progress": "{done}/{total} ({pct}%) | {fps:.1f} fps | ETA {m:02d}:{s:02d}",
+        "picker.track_done": "Done ({frames} frames, {warnings} warnings)",
+        "picker.track_cancelled": "Tracking cancelled",
+        "picker.track_failed": "Tracking failed",
+        "picker.track_error_title": "Tracking Error",
+        "picker.cancelling": "Cancelling tracking...",
+        # Re-Lock dialog
+        "relock.window_title": "Quick Re-Lock Target — Frame #{frame} ({pts:.2f}s)",
+        "relock.info": (
+            "Click the correct target person on Frame #{frame} ({pts:.2f}s), "
+            "or click anywhere for an exact manual anchor. Surrounding frames will smoothly re-bridge."
+        ),
+        "relock.detecting": "Detecting people on source frame...",
+        "relock.yolo_unavailable": "YOLO unavailable (manual click still works): {err}",
+        "relock.detected": "Detected {n} people — click a box or any point.",
+        "relock.click_first": "Click on the frame first to pick the target position.",
+        "relock.cancel": "Cancel",
+        "relock.apply": "Apply Re-Lock",
+    },
+    LANG_ZH_TW: {
+        # Main window & Top bar
+        "app.title_with_video": "{app_name} — {filename} ({w}x{h} @ {fps:.2f}fps)",
+        "top.open_video": "開啟影片",
+        "top.pick_target": "選取目標",
+        "top.aspect": "比例:",
+        "top.res": "解析度:",
+        "top.custom": "自訂",
+        "top.save_preset": "儲存預設",
+        "top.load_preset": "載入預設",
+        "top.about": "關於",
+        "top.language": "語言:",
+        "top.cancel": "取消",
+        "top.export": "匯出影片",
+        "status.mode": "運算模式: {mode}",
+        "status.ready": "就緒 — 點擊「開啟影片」或拖放影片檔開始製作直拍。",
+        "status.starting_export": "正在啟動匯出...",
+        "status.cancelling": "正在取消...",
+        "status.export_progress": "{pct}% | {fps:.1f} fps | 剩餘 {m:02d}:{s:02d}",
+        "dialog.open_video_title": "開啟原始影片",
+        "dialog.video_filter": "影片檔案 (*.mp4 *.mov *.mkv *.avi *.webm *.m4v);;所有檔案 (*.*)",
+        "dialog.file_not_found_title": "找不到檔案",
+        "dialog.file_not_found_body": "影片檔案不存在：\n{path}",
+        "dialog.video_open_error_title": "影片開啟失敗",
+        "dialog.video_open_error_body": "無法讀取影片資訊：\n{err}",
+        "dialog.frame_read_error_title": "影格讀取失敗",
+        "dialog.frame_read_error_body": "無法讀取該時間點的原始解析度影格以進行重鎖。",
+        "dialog.save_preset_title": "儲存 Studio 預設檔",
+        "dialog.load_preset_title": "載入 Studio 預設檔",
+        "dialog.preset_filter": "JSON 預設檔 (*.json)",
+        "dialog.preset_load_error_title": "預設檔載入失敗",
+        "dialog.about_title": "關於 {app_name}",
+        "dialog.about_body": (
+            "<b>{app_name} v{version}</b><br><br>"
+            "AI 雙鎖定直拍構圖、專業調色與高畫質匯出工作站。<br><br>"
+            "<b>硬體加速模式：</b> {mode}<br>"
+            "<b>FFmpeg：</b> {ffmpeg}<br>"
+            "<b>FFprobe：</b> {ffprobe}<br>"
+            "<b>預設檔資料夾：</b> {presets}<br>"
+            "<b>診斷日誌：</b> {log}"
+        ),
+        "dialog.not_found": "未偵測到",
+        "dialog.export_title": "匯出直拍影片",
+        "dialog.mov_filter": "MOV 影片 (*.mov)",
+        "dialog.mp4_filter": "MP4 影片 (*.mp4)",
+        "dialog.export_complete_title": "匯出完成",
+        "dialog.export_complete_body": (
+            "已儲存：{path}\n"
+            "編碼器：{encoder}  |  {w}x{h} @ {fps:.2f}fps\n"
+            "總影格：{frames}  |  音訊：{audio}  |  耗時：{elapsed:.1f}秒"
+        ),
+        "dialog.export_error_title": "匯出錯誤",
+        "toast.preset_saved": "已儲存預設：{name}",
+        "toast.export_cancelled": "已取消匯出。",
+        # Inspector tabs
+        "tab.framing": "構圖與穩定",
+        "tab.color": "調色",
+        "tab.watermark": "浮水印",
+        "tab.export": "匯出設定",
+        "slider.double_click_reset": "雙擊參數名稱可重設為預設值",
+        # Framing tab
+        "framing.group_reframe": "構圖與裁切",
+        "framing.zoom": "縮放倍率 (Zoom)",
+        "framing.rotation": "畫面旋轉 (Rotation)",
+        "framing.headroom_y": "頭頂留白 / 垂直偏移",
+        "framing.headroom_x": "水平偏移",
+        "framing.group_smoothing": "運鏡平滑 (One-Euro + 微死區)",
+        "framing.smooth_cutoff": "平滑度 (截止頻率 Hz)",
+        "framing.micro_deadzone": "One-Euro 微死區 (%)",
+        "framing.group_lock": "定點鎖定與 Y 軸阻尼",
+        "framing.stationary_lock": "定點鎖定 (Stationary Lock / 腳架防晃模式)",
+        "framing.lock_deadzone": "鎖定死區寬度 (% 裁切寬度)",
+        "framing.zone_tight": "緊密 Tight",
+        "framing.zone_normal": "標準 Normal",
+        "framing.zone_tripod": "腳架 Tripod",
+        "framing.deadzone_tag": "目前區間：{zone} ({pct:.1f}%)  [{tight} 4–8% · {normal} 9–13% · {tripod} 14–20%]",
+        "framing.anchor_mode": "鎖定錨點模式:",
+        "framing.anchor_smart_core": "智慧軀幹核心 (Smart Core 抗揮手晃動)",
+        "framing.anchor_bbox_center": "標準人物框中心 (Standard BBox)",
+        "framing.vertical_lock": "垂直鎖定 / 重度 Y 軸阻尼 (防跳動上下震盪)",
+        "framing.vlock_hint": "垂直高度沿用上方「頭頂留白 / 垂直偏移」（預設 0.08 ≈ 頭頂留白 20%）。",
+        "framing.reset": "重設構圖與穩定",
+        # Color tab
+        "color.wb_eyedropper": "白平衡滴管（點選畫面中白色／中性灰）",
+        "color.group_wb": "白平衡 (White Balance)",
+        "color.temp": "色溫 (Temperature)",
+        "color.tint": "色調 (Tint)",
+        "color.group_tone": "影調與色彩",
+        "color.exposure": "曝光 (EV)",
+        "color.contrast": "對比度 (Contrast)",
+        "color.highlights": "亮部 (Highlights)",
+        "color.shadows": "陰影 (Shadows)",
+        "color.saturation": "飽和度 (Saturation)",
+        "color.vibrance": "自然飽和度 (Vibrance)",
+        "color.reset": "重設調色",
+        # Watermark tab
+        "wm.enable": "啟用浮水印疊加",
+        "wm.group_logo": "PNG Logo（支援透明底）",
+        "wm.load_png": "載入 PNG Logo...",
+        "wm.clear": "清除",
+        "wm.no_png": "尚未載入 PNG",
+        "wm.logo_scale": "Logo 縮放大小",
+        "wm.group_text": "自訂文字浮水印",
+        "wm.text_placeholder": "例如：@SakuraFancam",
+        "wm.text_color": "文字顏色",
+        "wm.drop_shadow": "文字陰影",
+        "wm.text_size": "文字大小",
+        "wm.group_pos": "透明度與快速定位",
+        "wm.opacity": "不透明度",
+        "wm.pos_top_left": "左上",
+        "wm.pos_top_right": "右上",
+        "wm.pos_bottom_left": "左下",
+        "wm.pos_bottom_right": "右下",
+        "wm.pos_label_corner": "位置：{pos}（可於預覽畫面自由拖曳）",
+        "wm.pos_label_custom": "位置：自訂 ({x:.2f}, {y:.2f})",
+        "wm.dialog_png_title": "選擇浮水印 PNG 圖檔",
+        "wm.dialog_png_filter": "PNG 圖片 (*.png);;所有圖片 (*.png *.webp)",
+        "wm.dialog_color_title": "選擇浮水印文字顏色",
+        # Export tab
+        "export.group_quick": "一鍵匯出預設 (Export Presets)",
+        "export.preset_youtube_4k60_master": "YouTube 4K60 母帶級 (H.265 10-bit · 80M)",
+        "export.preset_social_media": "短影音社群 (TikTok/Reels/Shorts · H.264 1080p)",
+        "export.preset_editing_mezzanine": "剪輯後期中間檔 (ProRes 422 LT · MOV)",
+        "export.group_codec": "編碼器與封裝格式 (Codec)",
+        "export.probing_hw": "正在探測硬體編碼器能力...",
+        "export.group_rc": "碼率與畫質控制",
+        "export.mezzanine_note": "ProRes / DNxHR 屬於專業剪輯中間格式，碼率會依所選檔位、解析度與幀率自動決定。",
+        "export.rc_auto_match": "自動對齊原始影片 (Auto-Match Source)",
+        "export.rc_custom_vbr": "自訂目標碼率 (Custom VBR)",
+        "export.rc_constant_quality": "恆定畫質模式 (CQ / CRF)",
+        "export.am_smart_crop": "智慧裁切比例縮放 (Smart Crop-Scaled)",
+        "export.am_match_source": "完全比照原始碼率 (100%)",
+        "export.am_load_video": "載入影片後即可檢視來源碼率。",
+        "export.target_bitrate": "目標碼率",
+        "export.vbr_detail": "VBR：目標 {target:.0f}M · 峰值上限 {maxr:.1f}M · 緩衝 {buf:.0f}M",
+        "export.cq_near_lossless": "近乎無損 (15)",
+        "export.cq_high": "高畫質 (18)",
+        "export.cq_balanced": "均衡體積 (22)",
+        "export.cq_custom": "自訂數值",
+        "export.cq_value_label": "CQ / CRF 數值:",
+        "export.cq_note": "NVENC 採用 -rc vbr -cq Q -b:v 0（不限峰值）。數值越小畫質越高、檔案越大。",
+        "export.group_fidelity": "色彩中繼資料與音訊",
+        "export.preserve_color": "保留原始色彩中繼資料 (Color Metadata)",
+        "export.color_meta_default": "色彩：預設 Rec.709（載入影片以自動偵測）",
+        "export.color_meta_detected": "已偵測：{cs} / {trc} / {prim} / {rng}",
+        "export.copy_audio": "無損音訊直通 (Audio Passthrough, -c:a copy)",
+        "export.audio_none_loaded": "音訊：尚未載入影片",
+        "export.audio_no_stream": "音訊：來源影片不含音軌",
+        "export.audio_disabled": "音訊：已停用（僅匯出畫面）",
+        "export.audio_copy_ok": "音訊：{codec} -> 無損串流複製 (-c:a copy) 至 {ext}",
+        "export.audio_fallback": "音訊：{codec} 與 {ext} 不相容 -> 自動轉碼 AAC 320k",
+        "export.group_est": "預估輸出資訊",
+        "export.est_output": "輸出格式：{fmt} · {w}×{h} @ {fps:.2f}fps",
+        "export.est_bitrate": "預估碼率：{prefix}{mbps:.1f} Mbps（視訊）",
+        "export.est_filesize_dur": "預估檔案大小：{prefix}{size}（{dur:.1f} 秒）",
+        "export.est_filesize_none": "預估檔案大小：--（載入影片後計算）",
+        "export.hw_av1_nvenc": "已確認本機支援硬體 AV1 NVENC 加速。",
+        "export.hw_av1_cpu": "AV1 預設使用 CPU libsvtav1（此顯示卡不支援硬體 AV1 NVENC）。",
+        "export.hw_hevc10_probe": "10-bit main10：優先使用 hevc_nvenc (p010le)，不支援時自動回退 libx265。",
+        "export.hw_hevc10_nvenc": "使用中編碼器：hevc_nvenc（GPU 10-bit 硬體加速，main10 / p010le）。",
+        "export.hw_hevc10_cpu": "使用中編碼器：CPU libx265（10-bit main10 / yuv420p10le）。",
+        "export.hw_hevc8_probe": "8-bit HEVC：優先使用 hevc_nvenc，不支援時回退 libx265。",
+        "export.hw_hevc8_nvenc": "使用中編碼器：hevc_nvenc（GPU 硬體加速）。",
+        "export.hw_hevc8_cpu": "使用中編碼器：CPU libx265。",
+        "export.hw_h264_probe": "8-bit H.264：優先使用 h264_nvenc，不支援時回退 libx264。",
+        "export.hw_h264_nvenc": "使用中編碼器：h264_nvenc（GPU 硬體加速）。",
+        "export.hw_h264_cpu": "使用中編碼器：CPU libx264。",
+        "export.hw_prores": "使用中編碼器：prores_ks（CPU，10-bit 4:2:2 MOV）。",
+        "export.hw_dnxhr": "使用中編碼器：dnxhd / DNxHR（CPU，{pix} MOV）。",
+        # Timeline bar
+        "timeline.prev_frame": "< 上一格",
+        "timeline.play": "播放",
+        "timeline.pause": "暫停",
+        "timeline.next_frame": "下一格 >",
+        "timeline.timecode": "{cur} / {tot}  |  第 {f_cur} / {f_tot} 格",
+        "timeline.issues_zero": "遮擋警示: 0",
+        "timeline.red_markers": "紅色警示區段: {n}",
+        "timeline.prev_issue": "上個警示",
+        "timeline.next_issue": "下個警示",
+        "timeline.relock": "在此格重鎖目標",
+        # Target Picker dialog
+        "picker.window_title": "多影格目標選取與 AI 自動追蹤",
+        "picker.step_title": "步驟 1：跨多角度點選目標人物",
+        "picker.step_sub": (
+            "請在 4～8 張不同角度（正面、側面、背面）的關鍵影格中點選目標人物。"
+            "同張畫面中其他未重疊的人物會自動納入負樣本，防止追蹤跳錯人。"
+        ),
+        "picker.keyframes": "抽樣張數:",
+        "picker.resample": "重新抽樣",
+        "picker.stride": "偵測間隔:",
+        "picker.stride_auto": "自動 (Auto)",
+        "picker.stride_1": "1 (逐格偵測)",
+        "picker.stride_n": "{n} ({n} 倍速)",
+        "picker.face": "人臉辨識:",
+        "picker.face_auto": "自動 (CUDA->CPU)",
+        "picker.face_cuda": "僅 CUDA",
+        "picker.face_cpu": "僅 CPU",
+        "picker.face_off": "關閉 (僅用人體 Re-ID)",
+        "picker.selected_badge": "已選取",
+        "picker.sel_zero": "已選取：0 張樣本（建議點選 4～8 張）",
+        "picker.sel_few": "已選取：{n} 張樣本（建議再多選 {need}+ 個角度）",
+        "picker.sel_ready": "已選取：{n} 張樣本（可開始追蹤）",
+        "picker.clear": "清除選取",
+        "picker.ready": "就緒",
+        "picker.cancel": "取消",
+        "picker.start": "開始 AI 自動追蹤",
+        "picker.extracting": "正在抽取關鍵影格...",
+        "picker.extracted": "已抽取 {n} 張關鍵影格（{w}x{h} @ {fps:.1f}fps）",
+        "picker.extract_failed": "抽樣失敗",
+        "picker.extract_error_title": "關鍵影格抽取錯誤",
+        "picker.init_trackers": "正在初始化 AI 追蹤模型...",
+        "picker.track_progress": "{done}/{total} ({pct}%) | {fps:.1f} fps | 剩餘 {m:02d}:{s:02d}",
+        "picker.track_done": "追蹤完成（共 {frames} 格，{warnings} 處警示）",
+        "picker.track_cancelled": "已取消追蹤",
+        "picker.track_failed": "追蹤失敗",
+        "picker.track_error_title": "AI 追蹤錯誤",
+        "picker.cancelling": "正在取消追蹤...",
+        # Re-Lock dialog
+        "relock.window_title": "快速重鎖目標 — 第 #{frame} 格 ({pts:.2f}s)",
+        "relock.info": (
+            "請在第 #{frame} 格 ({pts:.2f}s) 上點選正確的目標人物框，"
+            "或直接點擊任意位置手動指定中心點；前後影格將自動平滑銜接修復。"
+        ),
+        "relock.detecting": "正在偵測原始影格中的人物...",
+        "relock.yolo_unavailable": "YOLO 偵測暫不可用（仍可直接手動點擊畫面）：{err}",
+        "relock.detected": "已偵測到 {n} 位人物 — 請點擊人物框或任意位置。",
+        "relock.click_first": "請先在畫面上點擊目標位置。",
+        "relock.cancel": "取消",
+        "relock.apply": "套用重鎖修復",
+    },
+    LANG_JA: {
+        # Main window & Top bar
+        "app.title_with_video": "{app_name} — {filename} ({w}x{h} @ {fps:.2f}fps)",
+        "top.open_video": "動画を開く",
+        "top.pick_target": "対象を選択",
+        "top.aspect": "比率:",
+        "top.res": "解像度:",
+        "top.custom": "カスタム",
+        "top.save_preset": "プリセット保存",
+        "top.load_preset": "プリセット読込",
+        "top.about": "情報",
+        "top.language": "言語:",
+        "top.cancel": "キャンセル",
+        "top.export": "書き出し",
+        "status.mode": "モード: {mode}",
+        "status.ready": "準備完了 — 動画を開くかドラッグ＆ドロップして開始してください。",
+        "status.starting_export": "書き出しを開始中...",
+        "status.cancelling": "キャンセル中...",
+        "status.export_progress": "{pct}% | {fps:.1f} fps | 残り {m:02d}:{s:02d}",
+        "dialog.open_video_title": "ソース動画を開く",
+        "dialog.video_filter": "動画ファイル (*.mp4 *.mov *.mkv *.avi *.webm *.m4v);;すべてのファイル (*.*)",
+        "dialog.file_not_found_title": "ファイルが見つかりません",
+        "dialog.file_not_found_body": "動画ファイルが存在しません：\n{path}",
+        "dialog.video_open_error_title": "動画読み込みエラー",
+        "dialog.video_open_error_body": "動画の解析に失敗しました：\n{err}",
+        "dialog.frame_read_error_title": "フレーム読込エラー",
+        "dialog.frame_read_error_body": "再ロック用の原寸フレームを読み込めませんでした。",
+        "dialog.save_preset_title": "Studio プリセットを保存",
+        "dialog.load_preset_title": "Studio プリセットを読み込む",
+        "dialog.preset_filter": "JSON プリセット (*.json)",
+        "dialog.preset_load_error_title": "プリセット読込エラー",
+        "dialog.about_title": "{app_name} について",
+        "dialog.about_body": (
+            "<b>{app_name} v{version}</b><br><br>"
+            "AI デュアルロック・チッケム構図追尾／カラーグレーディング／高画質書き出しスタジオ。<br><br>"
+            "<b>ハードウェアモード：</b> {mode}<br>"
+            "<b>FFmpeg：</b> {ffmpeg}<br>"
+            "<b>FFprobe：</b> {ffprobe}<br>"
+            "<b>プリセットフォルダ：</b> {presets}<br>"
+            "<b>診断ログ：</b> {log}"
+        ),
+        "dialog.not_found": "未検出",
+        "dialog.export_title": "チッケム動画を書き出し",
+        "dialog.mov_filter": "MOV 動画 (*.mov)",
+        "dialog.mp4_filter": "MP4 動画 (*.mp4)",
+        "dialog.export_complete_title": "書き出し完了",
+        "dialog.export_complete_body": (
+            "保存先：{path}\n"
+            "エンコーダ：{encoder}  |  {w}x{h} @ {fps:.2f}fps\n"
+            "フレーム数：{frames}  |  音声：{audio}  |  所要時間：{elapsed:.1f}秒"
+        ),
+        "dialog.export_error_title": "書き出しエラー",
+        "toast.preset_saved": "プリセットを保存しました：{name}",
+        "toast.export_cancelled": "書き出しをキャンセルしました。",
+        # Inspector tabs
+        "tab.framing": "構図・安定化",
+        "tab.color": "カラー",
+        "tab.watermark": "透かし",
+        "tab.export": "書き出し",
+        "slider.double_click_reset": "ラベルをダブルクリックで初期値にリセット",
+        # Framing tab
+        "framing.group_reframe": "構図・トリミング",
+        "framing.zoom": "ズーム (Zoom)",
+        "framing.rotation": "回転 (Rotation)",
+        "framing.headroom_y": "ヘッドルーム / 縦位置",
+        "framing.headroom_x": "横オフセット",
+        "framing.group_smoothing": "カメラ平滑化 (One-Euro + 微小デッドゾーン)",
+        "framing.smooth_cutoff": "滑らかさ (Cutoff Hz)",
+        "framing.micro_deadzone": "One-Euro 微小デッドゾーン (%)",
+        "framing.group_lock": "定点ロック・Y軸ダンピング",
+        "framing.stationary_lock": "定点ロック (Stationary Lock / 三脚モード)",
+        "framing.lock_deadzone": "ロック・デッドゾーン幅 (% クロップ幅)",
+        "framing.zone_tight": "タイト Tight",
+        "framing.zone_normal": "標準 Normal",
+        "framing.zone_tripod": "三脚 Tripod",
+        "framing.deadzone_tag": "モード：{zone} ({pct:.1f}%)  [{tight} 4–8% · {normal} 9–13% · {tripod} 14–20%]",
+        "framing.anchor_mode": "アンカー基準:",
+        "framing.anchor_smart_core": "スマート体幹コア (腕振り揺れ防止)",
+        "framing.anchor_bbox_center": "標準バウンディングボックス中心",
+        "framing.vertical_lock": "縦ロック / 強Y軸ダンピング (上下揺れ抑制)",
+        "framing.vlock_hint": "頭上の余白は上の「ヘッドルーム / 縦位置」を使用します（初期値 0.08 ≈ 上端20%）。",
+        "framing.reset": "構図設定をリセット",
+        # Color tab
+        "color.wb_eyedropper": "ホワイトバランス スポイト（白/グレーをクリック）",
+        "color.group_wb": "ホワイトバランス",
+        "color.temp": "色温度 (Temperature)",
+        "color.tint": "色合い (Tint)",
+        "color.group_tone": "トーン・色彩",
+        "color.exposure": "露光量 (EV)",
+        "color.contrast": "コントラスト",
+        "color.highlights": "ハイライト",
+        "color.shadows": "シャドウ",
+        "color.saturation": "彩度 (Saturation)",
+        "color.vibrance": "自然な彩度 (Vibrance)",
+        "color.reset": "カラーをリセット",
+        # Watermark tab
+        "wm.enable": "透かし（ウォーターマーク）を有効化",
+        "wm.group_logo": "PNG ロゴ（透過対応）",
+        "wm.load_png": "PNG ロゴを読込...",
+        "wm.clear": "クリア",
+        "wm.no_png": "PNG 未読み込み",
+        "wm.logo_scale": "ロゴサイズ",
+        "wm.group_text": "カスタムテキスト",
+        "wm.text_placeholder": "例: @SakuraFancam",
+        "wm.text_color": "文字色",
+        "wm.drop_shadow": "ドロップシャドウ",
+        "wm.text_size": "文字サイズ",
+        "wm.group_pos": "不透明度・位置",
+        "wm.opacity": "不透明度",
+        "wm.pos_top_left": "左上",
+        "wm.pos_top_right": "右上",
+        "wm.pos_bottom_left": "左下",
+        "wm.pos_bottom_right": "右下",
+        "wm.pos_label_corner": "位置：{pos}（プレビュー上でドラッグ配置可）",
+        "wm.pos_label_custom": "位置：カスタム ({x:.2f}, {y:.2f})",
+        "wm.dialog_png_title": "透かし用 PNG 画像を選択",
+        "wm.dialog_png_filter": "PNG 画像 (*.png);;すべての画像 (*.png *.webp)",
+        "wm.dialog_color_title": "透かし文字の色を選択",
+        # Export tab
+        "export.group_quick": "ワンクリック書き出しプリセット",
+        "export.preset_youtube_4k60_master": "YouTube 4K60 マスター (H.265 10-bit · 80M)",
+        "export.preset_social_media": "SNS 縦動画 (TikTok/Reels/Shorts · H.264 1080p)",
+        "export.preset_editing_mezzanine": "編集用中間ファイル (ProRes 422 LT · MOV)",
+        "export.group_codec": "コーデック・コンテナ",
+        "export.probing_hw": "ハードウェアエンコーダを確認中...",
+        "export.group_rc": "ビットレート・品質制御",
+        "export.mezzanine_note": "ProRes / DNxHR は選択したプロファイル・解像度・FPS に応じてビットレートが自動決定されます。",
+        "export.rc_auto_match": "ソースに自動一致 (Auto-Match Source)",
+        "export.rc_custom_vbr": "カスタム目標ビットレート (VBR)",
+        "export.rc_constant_quality": "固定品質モード (CQ / CRF)",
+        "export.am_smart_crop": "スマートクロップ比率調整 (面積+下限)",
+        "export.am_match_source": "ソースそのまま (100%)",
+        "export.am_load_video": "動画を読み込むとソースビットレートが表示されます。",
+        "export.target_bitrate": "目標ビットレート",
+        "export.vbr_detail": "VBR：目標 {target:.0f}M · 最大 {maxr:.1f}M · バッファ {buf:.0f}M",
+        "export.cq_near_lossless": "ニアロスレス (15)",
+        "export.cq_high": "高画質 (18)",
+        "export.cq_balanced": "バランス (22)",
+        "export.cq_custom": "カスタム",
+        "export.cq_value_label": "CQ / CRF 値:",
+        "export.cq_note": "NVENC は -rc vbr -cq Q -b:v 0（ピーク無制限）を使用。値が小さいほど高画質です。",
+        "export.group_fidelity": "カラーメタデータ・音声",
+        "export.preserve_color": "ソースのカラーメタデータを保持",
+        "export.color_meta_default": "カラー：標準 Rec.709（動画読込で自動検出）",
+        "export.color_meta_detected": "検出結果：{cs} / {trc} / {prim} / {rng}",
+        "export.copy_audio": "音声パススルー (互換時 -c:a copy で無劣化コピー)",
+        "export.audio_none_loaded": "音声：動画未読み込み",
+        "export.audio_no_stream": "音声：ソースに音声トラックなし",
+        "export.audio_disabled": "音声：無効（映像のみ）",
+        "export.audio_copy_ok": "音声：{codec} -> 無劣化コピー (-c:a copy) → {ext}",
+        "export.audio_fallback": "音声：{codec} は {ext} 非互換 -> AAC 320k へ自動変換",
+        "export.group_est": "出力プレビュー見積り",
+        "export.est_output": "出力形式：{fmt} · {w}×{h} @ {fps:.2f}fps",
+        "export.est_bitrate": "推定ビットレート：{prefix}{mbps:.1f} Mbps（映像）",
+        "export.est_filesize_dur": "推定ファイルサイズ：{prefix}{size}（{dur:.1f}秒）",
+        "export.est_filesize_none": "推定ファイルサイズ：--（動画読込後に算出）",
+        "export.hw_av1_nvenc": "ハードウェア AV1 NVENC の動作を確認済みです。",
+        "export.hw_av1_cpu": "AV1 は標準で CPU libsvtav1 を使用します（この GPU は AV1 NVENC 非対応）。",
+        "export.hw_hevc10_probe": "10-bit main10：hevc_nvenc (p010le) を優先し、非対応時は libx265 にフォールバック。",
+        "export.hw_hevc10_nvenc": "使用エンコーダ：hevc_nvenc（GPU 10-bit 加速、main10 / p010le）。",
+        "export.hw_hevc10_cpu": "使用エンコーダ：CPU libx265（10-bit main10 / yuv420p10le）。",
+        "export.hw_hevc8_probe": "8-bit HEVC：hevc_nvenc を優先し、非対応時は libx265 にフォールバック。",
+        "export.hw_hevc8_nvenc": "使用エンコーダ：hevc_nvenc（GPU ハードウェア加速）。",
+        "export.hw_hevc8_cpu": "使用エンコーダ：CPU libx265。",
+        "export.hw_h264_probe": "8-bit H.264：h264_nvenc を優先し、非対応時は libx264 にフォールバック。",
+        "export.hw_h264_nvenc": "使用エンコーダ：h264_nvenc（GPU ハードウェア加速）。",
+        "export.hw_h264_cpu": "使用エンコーダ：CPU libx264。",
+        "export.hw_prores": "使用エンコーダ：prores_ks（CPU、10-bit 4:2:2 MOV）。",
+        "export.hw_dnxhr": "使用エンコーダ：dnxhd / DNxHR（CPU、{pix} MOV）。",
+        # Timeline bar
+        "timeline.prev_frame": "< 前フレーム",
+        "timeline.play": "再生",
+        "timeline.pause": "一時停止",
+        "timeline.next_frame": "次フレーム >",
+        "timeline.timecode": "{cur} / {tot}  |  フレーム {f_cur} / {f_tot}",
+        "timeline.issues_zero": "警告区間: 0",
+        "timeline.red_markers": "赤マーカー警告: {n}",
+        "timeline.prev_issue": "前の警告",
+        "timeline.next_issue": "次の警告",
+        "timeline.relock": "ここで対象を再ロック",
+        # Target Picker dialog
+        "picker.window_title": "マルチフレーム対象選択＆AI自動追尾",
+        "picker.step_title": "ステップ 1：複数アングルから追尾対象を選択",
+        "picker.step_sub": (
+            "正面・横向き・後ろ姿など 4〜8 枚のキーフレームで対象人物をクリックしてください。"
+            "選択フレーム内の重ならない他人物は自動でネガティブサンプルに登録されます。"
+        ),
+        "picker.keyframes": "抽出枚数:",
+        "picker.resample": "再抽出",
+        "picker.stride": "検出間隔:",
+        "picker.stride_auto": "自動 (Auto)",
+        "picker.stride_1": "1 (全フレーム)",
+        "picker.stride_n": "{n} ({n}倍速)",
+        "picker.face": "顔認識:",
+        "picker.face_auto": "自動 (CUDA->CPU)",
+        "picker.face_cuda": "CUDA",
+        "picker.face_cpu": "CPU",
+        "picker.face_off": "オフ (体型Re-IDのみ)",
+        "picker.selected_badge": "選択中",
+        "picker.sel_zero": "選択済み：0 枚（4〜8 枚クリック推奨）",
+        "picker.sel_few": "選択済み：{n} 枚（あと {need}+ アングル推奨）",
+        "picker.sel_ready": "選択済み：{n} 枚（追尾開始可能）",
+        "picker.clear": "選択をクリア",
+        "picker.ready": "準備完了",
+        "picker.cancel": "キャンセル",
+        "picker.start": "AI 自動追尾を開始",
+        "picker.extracting": "キーフレームを抽出中...",
+        "picker.extracted": "{n} 枚のキーフレームを抽出（{w}x{h} @ {fps:.1f}fps）",
+        "picker.extract_failed": "抽出に失敗しました",
+        "picker.extract_error_title": "キーフレーム抽出エラー",
+        "picker.init_trackers": "AI 追尾モデルを初期化中...",
+        "picker.track_progress": "{done}/{total} ({pct}%) | {fps:.1f} fps | 残り {m:02d}:{s:02d}",
+        "picker.track_done": "完了（{frames} フレーム、警告 {warnings} 件）",
+        "picker.track_cancelled": "追尾をキャンセルしました",
+        "picker.track_failed": "追尾に失敗しました",
+        "picker.track_error_title": "追尾エラー",
+        "picker.cancelling": "追尾をキャンセル中...",
+        # Re-Lock dialog
+        "relock.window_title": "クイック対象再ロック — フレーム #{frame} ({pts:.2f}s)",
+        "relock.info": (
+            "フレーム #{frame} ({pts:.2f}s) で正しい対象人物の枠をクリックするか、"
+            "任意の位置を手動クリックして中心を指定してください。前後フレームは自動で滑らかに補間されます。"
+        ),
+        "relock.detecting": "ソースフレーム上の人物を検出中...",
+        "relock.yolo_unavailable": "YOLO 検出不可（手動クリックは利用可能）：{err}",
+        "relock.detected": "{n} 人の人物を検出 — 枠または任意の位置をクリックしてください。",
+        "relock.click_first": "先にフレーム上をクリックして対象位置を指定してください。",
+        "relock.cancel": "キャンセル",
+        "relock.apply": "再ロックを適用",
+    },
+    LANG_KO: {
+        # Main window & Top bar
+        "app.title_with_video": "{app_name} — {filename} ({w}x{h} @ {fps:.2f}fps)",
+        "top.open_video": "영상 열기",
+        "top.pick_target": "대상 선택",
+        "top.aspect": "비율:",
+        "top.res": "해상도:",
+        "top.custom": "사용자 지정",
+        "top.save_preset": "프리셋 저장",
+        "top.load_preset": "프리셋 불러오기",
+        "top.about": "정보",
+        "top.language": "언어:",
+        "top.cancel": "취소",
+        "top.export": "내보내기",
+        "status.mode": "모드: {mode}",
+        "status.ready": "준비됨 — 영상을 열거나 드래그 앤 드롭하여 직캠 제작을 시작하세요.",
+        "status.starting_export": "내보내기 시작 중...",
+        "status.cancelling": "취소 중...",
+        "status.export_progress": "{pct}% | {fps:.1f} fps | 남은 시간 {m:02d}:{s:02d}",
+        "dialog.open_video_title": "원본 영상 열기",
+        "dialog.video_filter": "영상 파일 (*.mp4 *.mov *.mkv *.avi *.webm *.m4v);;모든 파일 (*.*)",
+        "dialog.file_not_found_title": "파일을 찾을 수 없음",
+        "dialog.file_not_found_body": "영상 파일이 존재하지 않습니다:\n{path}",
+        "dialog.video_open_error_title": "영상 열기 오류",
+        "dialog.video_open_error_body": "영상 정보를 읽지 못했습니다:\n{err}",
+        "dialog.frame_read_error_title": "프레임 읽기 오류",
+        "dialog.frame_read_error_body": "재잠금용 원본 해상도 프레임을 읽을 수 없습니다.",
+        "dialog.save_preset_title": "Studio 프리셋 저장",
+        "dialog.load_preset_title": "Studio 프리셋 불러오기",
+        "dialog.preset_filter": "JSON 프리셋 (*.json)",
+        "dialog.preset_load_error_title": "프리셋 불러오기 오류",
+        "dialog.about_title": "{app_name} 정보",
+        "dialog.about_body": (
+            "<b>{app_name} v{version}</b><br><br>"
+            "AI 듀얼 락 직캠 리프레이밍 · 색보정 · 고화질 내보내기 스튜디오.<br><br>"
+            "<b>하드웨어 모드:</b> {mode}<br>"
+            "<b>FFmpeg:</b> {ffmpeg}<br>"
+            "<b>FFprobe:</b> {ffprobe}<br>"
+            "<b>프리셋 폴더:</b> {presets}<br>"
+            "<b>진단 로그:</b> {log}"
+        ),
+        "dialog.not_found": "찾을 수 없음",
+        "dialog.export_title": "직캠 영상 내보내기",
+        "dialog.mov_filter": "MOV 영상 (*.mov)",
+        "dialog.mp4_filter": "MP4 영상 (*.mp4)",
+        "dialog.export_complete_title": "내보내기 완료",
+        "dialog.export_complete_body": (
+            "저장 경로: {path}\n"
+            "인코더: {encoder}  |  {w}x{h} @ {fps:.2f}fps\n"
+            "프레임: {frames}  |  오디오: {audio}  |  소요 시간: {elapsed:.1f}초"
+        ),
+        "dialog.export_error_title": "내보내기 오류",
+        "toast.preset_saved": "프리셋 저장됨: {name}",
+        "toast.export_cancelled": "내보내기가 취소되었습니다.",
+        # Inspector tabs
+        "tab.framing": "구도·안정화",
+        "tab.color": "색보정",
+        "tab.watermark": "워터마크",
+        "tab.export": "내보내기",
+        "slider.double_click_reset": "라벨을 더블클릭하면 기본값으로 초기화됩니다",
+        # Framing tab
+        "framing.group_reframe": "리프레임 및 구도",
+        "framing.zoom": "확대 (Zoom)",
+        "framing.rotation": "회전 (Rotation)",
+        "framing.headroom_y": "헤드룸 / 수직 오프셋",
+        "framing.headroom_x": "수평 오프셋",
+        "framing.group_smoothing": "카메라 스무딩 (One-Euro + 미세 데드존)",
+        "framing.smooth_cutoff": "부드러움 (Cutoff Hz)",
+        "framing.micro_deadzone": "One-Euro 미세 데드존 (%)",
+        "framing.group_lock": "고정 잠금 및 Y축 댐핑",
+        "framing.stationary_lock": "고정 잠금 (Stationary Lock / 삼각대 모드)",
+        "framing.lock_deadzone": "잠금 데드존 폭 (% 크롭 너비)",
+        "framing.zone_tight": "타이트 Tight",
+        "framing.zone_normal": "보통 Normal",
+        "framing.zone_tripod": "삼각대 Tripod",
+        "framing.deadzone_tag": "모드: {zone} ({pct:.1f}%)  [{tight} 4–8% · {normal} 9–13% · {tripod} 14–20%]",
+        "framing.anchor_mode": "앵커 모드:",
+        "framing.anchor_smart_core": "스마트 코어 (팔 흔들림 방지)",
+        "framing.anchor_bbox_center": "표준 바운딩 박스 중심",
+        "framing.vertical_lock": "수직 잠금 / 강한 Y축 댐핑 (상하 흔들림 억제)",
+        "framing.vlock_hint": "머리 위 여백은 위의 '헤드룸 / 수직 오프셋' 값을 사용합니다 (기본 0.08 ≈ 상단 20%).",
+        "framing.reset": "구도 설정 초기화",
+        # Color tab
+        "color.wb_eyedropper": "화이트밸런스 스포이드 (흰색/회색 영역 클릭)",
+        "color.group_wb": "화이트밸런스",
+        "color.temp": "색온도 (Temperature)",
+        "color.tint": "색조 (Tint)",
+        "color.group_tone": "톤 및 색상",
+        "color.exposure": "노출 (EV)",
+        "color.contrast": "대비 (Contrast)",
+        "color.highlights": "하이라이트",
+        "color.shadows": "섀도우",
+        "color.saturation": "채도 (Saturation)",
+        "color.vibrance": "생동감 (Vibrance)",
+        "color.reset": "색보정 초기화",
+        # Watermark tab
+        "wm.enable": "워터마크 오버레이 사용",
+        "wm.group_logo": "PNG 로고 (투명 배경 지원)",
+        "wm.load_png": "PNG 로고 불러오기...",
+        "wm.clear": "지우기",
+        "wm.no_png": "불러온 PNG 없음",
+        "wm.logo_scale": "로고 크기",
+        "wm.group_text": "사용자 지정 텍스트",
+        "wm.text_placeholder": "예: @SakuraFancam",
+        "wm.text_color": "글자 색상",
+        "wm.drop_shadow": "그림자 효과",
+        "wm.text_size": "글자 크기",
+        "wm.group_pos": "불투명도 및 빠른 위치",
+        "wm.opacity": "불투명도",
+        "wm.pos_top_left": "좌측 상단",
+        "wm.pos_top_right": "우측 상단",
+        "wm.pos_bottom_left": "좌측 하단",
+        "wm.pos_bottom_right": "우측 하단",
+        "wm.pos_label_corner": "위치: {pos} (미리보기에서 드래그하여 자유 배치)",
+        "wm.pos_label_custom": "위치: 사용자 지정 ({x:.2f}, {y:.2f})",
+        "wm.dialog_png_title": "워터마크 PNG 이미지 선택",
+        "wm.dialog_png_filter": "PNG 이미지 (*.png);;모든 이미지 (*.png *.webp)",
+        "wm.dialog_color_title": "워터마크 글자 색상 선택",
+        # Export tab
+        "export.group_quick": "원클릭 내보내기 프리셋",
+        "export.preset_youtube_4k60_master": "YouTube 4K60 마스터 (H.265 10-bit · 80M)",
+        "export.preset_social_media": "숏폼 SNS용 (TikTok/Reels/Shorts · H.264 1080p)",
+        "export.preset_editing_mezzanine": "편집용 중간 코덱 (ProRes 422 LT · MOV)",
+        "export.group_codec": "코덱 및 컨테이너",
+        "export.probing_hw": "하드웨어 인코더 감지 중...",
+        "export.group_rc": "비트레이트 / 화질 제어",
+        "export.mezzanine_note": "ProRes / DNxHR은 선택한 프로파일·해상도·FPS에 따라 비트레이트가 자동 결정됩니다.",
+        "export.rc_auto_match": "원본 자동 맞춤 (Auto-Match Source)",
+        "export.rc_custom_vbr": "사용자 지정 비트레이트 (VBR)",
+        "export.rc_constant_quality": "고정 화질 모드 (CQ / CRF)",
+        "export.am_smart_crop": "스마트 크롭 비율 조정 (면적 + 하한)",
+        "export.am_match_source": "원본 비트레이트 100% 유지",
+        "export.am_load_video": "영상을 불러오면 원본 비트레이트를 확인할 수 있습니다.",
+        "export.target_bitrate": "목표 비트레이트",
+        "export.vbr_detail": "VBR: 목표 {target:.0f}M · 최대 {maxr:.1f}M · 버퍼 {buf:.0f}M",
+        "export.cq_near_lossless": "무손실급 (15)",
+        "export.cq_high": "고화질 (18)",
+        "export.cq_balanced": "균형 (22)",
+        "export.cq_custom": "사용자 지정",
+        "export.cq_value_label": "CQ / CRF 값:",
+        "export.cq_note": "NVENC는 -rc vbr -cq Q -b:v 0(피크 제한 없음)을 사용합니다. 숫자가 작을수록 고화질입니다.",
+        "export.group_fidelity": "컬러 메타데이터 및 오디오",
+        "export.preserve_color": "원본 컬러 메타데이터 유지",
+        "export.color_meta_default": "컬러: 기본 Rec.709 (영상을 불러오면 자동 감지)",
+        "export.color_meta_detected": "감지됨: {cs} / {trc} / {prim} / {rng}",
+        "export.copy_audio": "오디오 패스스루 (호환 시 -c:a copy 무손실 복사)",
+        "export.audio_none_loaded": "오디오: 불러온 영상 없음",
+        "export.audio_no_stream": "오디오: 원본에 오디오 트랙 없음",
+        "export.audio_disabled": "오디오: 비활성화 (영상만 출력)",
+        "export.audio_copy_ok": "오디오: {codec} -> 무손실 복사 (-c:a copy) → {ext}",
+        "export.audio_fallback": "오디오: {codec}은(는) {ext}와 호환되지 않음 -> AAC 320k 자동 변환",
+        "export.group_est": "예상 출력 정보",
+        "export.est_output": "출력 형식: {fmt} · {w}×{h} @ {fps:.2f}fps",
+        "export.est_bitrate": "예상 비트레이트: {prefix}{mbps:.1f} Mbps (비디오)",
+        "export.est_filesize_dur": "예상 파일 크기: {prefix}{size} ({dur:.1f}초)",
+        "export.est_filesize_none": "예상 파일 크기: -- (영상을 불러오면 계산됩니다)",
+        "export.hw_av1_nvenc": "하드웨어 AV1 NVENC 가속이 확인되었습니다.",
+        "export.hw_av1_cpu": "AV1은 기본 CPU libsvtav1을 사용합니다 (이 GPU는 AV1 NVENC 미지원).",
+        "export.hw_hevc10_probe": "10-bit main10: hevc_nvenc (p010le) 우선, 미지원 시 libx265로 폴백.",
+        "export.hw_hevc10_nvenc": "활성 인코더: hevc_nvenc (GPU 10-bit 가속, main10 / p010le).",
+        "export.hw_hevc10_cpu": "활성 인코더: CPU libx265 (10-bit main10 / yuv420p10le).",
+        "export.hw_hevc8_probe": "8-bit HEVC: hevc_nvenc 우선, 미지원 시 libx265로 폴백.",
+        "export.hw_hevc8_nvenc": "활성 인코더: hevc_nvenc (GPU 하드웨어 가속).",
+        "export.hw_hevc8_cpu": "활성 인코더: CPU libx265.",
+        "export.hw_h264_probe": "8-bit H.264: h264_nvenc 우선, 미지원 시 libx264로 폴백.",
+        "export.hw_h264_nvenc": "활성 인코더: h264_nvenc (GPU 하드웨어 가속).",
+        "export.hw_h264_cpu": "활성 인코더: CPU libx264.",
+        "export.hw_prores": "활성 인코더: prores_ks (CPU, 10-bit 4:2:2 MOV).",
+        "export.hw_dnxhr": "활성 인코더: dnxhd / DNxHR (CPU, {pix} MOV).",
+        # Timeline bar
+        "timeline.prev_frame": "< 이전 프레임",
+        "timeline.play": "재생",
+        "timeline.pause": "일시정지",
+        "timeline.next_frame": "다음 프레임 >",
+        "timeline.timecode": "{cur} / {tot}  |  프레임 {f_cur} / {f_tot}",
+        "timeline.issues_zero": "가림 경고: 0",
+        "timeline.red_markers": "빨간 경고 구간: {n}",
+        "timeline.prev_issue": "이전 경고",
+        "timeline.next_issue": "다음 경고",
+        "timeline.relock": "현재 위치 재잠금",
+        # Target Picker dialog
+        "picker.window_title": "멀티 프레임 대상 선택 및 AI 자동 추적",
+        "picker.step_title": "1단계: 여러 각도에서 추적할 대상 선택",
+        "picker.step_sub": (
+            "정면·측면·뒷모습 등 4~8장의 키프레임에서 대상 인물을 클릭하세요. "
+            "같은 프레임의 겹치지 않는 다른 인물들은 오인식 방지를 위해 자동으로 네거티브 샘플로 등록됩니다."
+        ),
+        "picker.keyframes": "추출 장수:",
+        "picker.resample": "다시 추출",
+        "picker.stride": "감지 간격:",
+        "picker.stride_auto": "자동 (Auto)",
+        "picker.stride_1": "1 (모든 프레임)",
+        "picker.stride_n": "{n} ({n}배 빠름)",
+        "picker.face": "얼굴 인식:",
+        "picker.face_auto": "자동 (CUDA->CPU)",
+        "picker.face_cuda": "CUDA",
+        "picker.face_cpu": "CPU",
+        "picker.face_off": "끄기 (신체 Re-ID만 사용)",
+        "picker.selected_badge": "선택됨",
+        "picker.sel_zero": "선택됨: 0개 샘플 (4~8장 클릭 권장)",
+        "picker.sel_few": "선택됨: {n}개 샘플 ({need}+개 각도 추가 권장)",
+        "picker.sel_ready": "선택됨: {n}개 샘플 (추적 준비 완료)",
+        "picker.clear": "선택 초기화",
+        "picker.ready": "준비됨",
+        "picker.cancel": "취소",
+        "picker.start": "AI 자동 추적 시작",
+        "picker.extracting": "키프레임 추출 중...",
+        "picker.extracted": "키프레임 {n}장 추출 완료 ({w}x{h} @ {fps:.1f}fps)",
+        "picker.extract_failed": "추출 실패",
+        "picker.extract_error_title": "키프레임 추출 오류",
+        "picker.init_trackers": "AI 추적 모델 초기화 중...",
+        "picker.track_progress": "{done}/{total} ({pct}%) | {fps:.1f} fps | 남은 시간 {m:02d}:{s:02d}",
+        "picker.track_done": "완료 ({frames} 프레임, 경고 {warnings}건)",
+        "picker.track_cancelled": "추적이 취소되었습니다",
+        "picker.track_failed": "추적 실패",
+        "picker.track_error_title": "추적 오류",
+        "picker.cancelling": "추적 취소 중...",
+        # Re-Lock dialog
+        "relock.window_title": "빠른 대상 재잠금 — 프레임 #{frame} ({pts:.2f}s)",
+        "relock.info": (
+            "프레임 #{frame} ({pts:.2f}s)에서 올바른 대상 인물 박스를 클릭하거나, "
+            "원하는 지점을 직접 클릭해 수동 앵커를 지정하세요. 앞뒤 프레임이 부드럽게 자동 보간됩니다."
+        ),
+        "relock.detecting": "원본 프레임에서 인물 감지 중...",
+        "relock.yolo_unavailable": "YOLO 사용 불가 (수동 클릭은 정상 작동): {err}",
+        "relock.detected": "{n}명 감지됨 — 인물 박스 또는 원하는 지점을 클릭하세요.",
+        "relock.click_first": "먼저 프레임에서 대상 위치를 클릭해 주세요.",
+        "relock.cancel": "취소",
+        "relock.apply": "재잠금 적용",
+    },
+}
+
+
+# =============================================================================
+# Hover Tooltips (Plain-language explanations for beginners & pros)
+# =============================================================================
+
+TOOLTIPS: dict[str, dict[str, str]] = {
+    LANG_EN: {
+        # Top bar
+        "top.language": "Switch interface language immediately without restarting.",
+        "top.aspect": "Output aspect ratio (e.g., 9:16 for YouTube Shorts/TikTok/Reels, 4:5 for Instagram).",
+        "top.res": "Output pixel resolution. Higher resolution preserves more detail if the source footage is 4K.",
+        "top.quick_codec": "Quick codec switcher synced with the Export tab on the right.",
+        "top.save_preset": "Save current framing, stabilization, color, watermark, and export settings to a JSON file.",
+        "top.load_preset": "Load previously saved Studio settings from a JSON preset file.",
+        # Framing & Stabilization
+        "framing.zoom": (
+            "Zooms into the tracked subject (1.0x = full crop height). "
+            "Increase for closer upper-body shots; edges are automatically clamped to prevent black borders."
+        ),
+        "framing.rotation": (
+            "Levels tilted stage footage (-15° to +15°). "
+            "Automatically scales slightly inside the frame so no black corners ever appear."
+        ),
+        "framing.headroom_y": (
+            "Adjusts vertical framing offset (space above the head). "
+            "When Vertical Lock is enabled, default 0.08 keeps the head nicely around the top 15%–25%."
+        ),
+        "framing.headroom_x": (
+            "Shifts the subject slightly left or right inside the output frame for asymmetrical composition."
+        ),
+        "framing.smooth_cutoff": (
+            "One-Euro smoothing cutoff frequency (Hz). "
+            "Lower values = silkier, slower camera glide; higher values = snappier response for fast choreography."
+        ),
+        "framing.micro_deadzone": (
+            "v1 per-frame micro-deadzone (%) for the One-Euro filter. "
+            "Ignores tiny detection jitters smaller than this threshold (separate from Stationary Lock Deadzone below)."
+        ),
+        "framing.stationary_lock": (
+            "Offline lookahead dual-state tripod lock:\n"
+            "• Holds the camera rock-steady while the performer dances in place (no micro-sway).\n"
+            "• Smoothly transitions with an S-curve when they walk across the stage."
+        ),
+        "framing.lock_deadzone": (
+            "Horizontal deadzone width (% of crop width) before Stationary Lock unlocks and follows:\n"
+            "• Tight (4–8%): Keeps subject tightly centered, unlocks quickly.\n"
+            "• Normal (9–13%): Balanced for most K-pop / idol stage choreography.\n"
+            "• Tripod (14–20%): Maximum locked stillness like a real tripod camera."
+        ),
+        "framing.anchor_mode": (
+            "Chooses how the horizontal tracking center is computed:\n"
+            "• Smart Core: Uses a width-clamped torso median so waving arms or props won't pull the camera.\n"
+            "• Standard BBox Center: Uses the raw full bounding box center (more reactive to wide poses)."
+        ),
+        "framing.anchor_smart_core": (
+            "Smart Core (Recommended): Anchors to the stable torso core so outstretched arms don't drag the frame."
+        ),
+        "framing.anchor_bbox_center": (
+            "Standard BBox Center: Tracks the geometric center of the entire detected person box."
+        ),
+        "framing.vertical_lock": (
+            "Heavily damps vertical bounce and jump jitter so the horizon stays steady during energetic dances, "
+            "keeping headroom aligned with the 'Headroom / Vertical' slider above."
+        ),
+        # Color
+        "color.wb_eyedropper": (
+            "Click this button, then click a neutral white or gray area on the preview (e.g., white shirt or stage floor) "
+            "to auto-correct stage lighting color cast. Avoid blown-out highlights (>245)."
+        ),
+        "color.temp": "Shifts color warmth: negative = cooler/bluer, positive = warmer/yellower.",
+        "color.tint": "Balances green vs. magenta cast (useful under LED stage lighting).",
+        "color.exposure": "Overall brightness adjustment in photographic stops (EV).",
+        "color.contrast": "Expands or softens the difference between darks and brights.",
+        "color.highlights": "Recovers or boosts bright areas such as spotlights and illuminated skin.",
+        "color.shadows": "Lifts dark stage backgrounds and outfits, or deepens blacks.",
+        "color.saturation": "Adjusts intensity of all colors uniformly.",
+        "color.vibrance": "Smartly boosts muted colors while protecting already vivid colors and skin tones.",
+        # Watermark
+        "wm.enable": "Toggle PNG logo and/or custom text watermark overlay on preview and final export.",
+        "wm.logo": "Load a transparent PNG logo (alpha channel supported) to overlay on your fancam.",
+        "wm.logo_scale": "Logo width relative to the output frame width.",
+        "wm.text": "Optional credit text (e.g., your channel handle). Typing automatically enables the watermark.",
+        "wm.text_color": "Pick the color of the custom text watermark.",
+        "wm.drop_shadow": "Adds a soft dark shadow behind the text so it remains readable over bright stage lights.",
+        "wm.text_size": "Text height relative to the output frame width.",
+        "wm.opacity": "Transparency of both PNG logo and text (0.0 = invisible, 1.0 = fully solid).",
+        "wm.position": "Snap watermark to a corner, or drag it directly on the preview canvas for custom placement.",
+        # Export Presets
+        "export.preset_youtube_4k60_master": (
+            "Best for YouTube 4K60 archival uploads: 9:16 2160×3840, H.265 10-bit (prevents stage light banding), "
+            "80 Mbps VBR, lossless audio passthrough."
+        ),
+        "export.preset_social_media": (
+            "Best for TikTok / Instagram Reels / YouTube Shorts: 9:16 1080×1920, universally compatible H.264 8-bit, "
+            "25 Mbps VBR."
+        ),
+        "export.preset_editing_mezzanine": (
+            "Best for importing into DaVinci Resolve / Premiere / Final Cut: Apple ProRes 422 LT (.mov), "
+            "10-bit 4:2:2 intra-frame for butter-smooth timeline editing."
+        ),
+        # Export Codecs
+        "export.codec": (
+            "Video compression format and container:\n"
+            "• H.264 8-bit: Maximum device/SNS compatibility.\n"
+            "• H.265 8-bit: Smaller files than H.264 at similar quality.\n"
+            "• H.265 10-bit: Best for concert/stage lighting — prevents ugly color banding in gradients.\n"
+            "• ProRes 422 / DNxHR: Large, near-lossless editing intermediates (MOV).\n"
+            "• AV1: Highest compression efficiency (CPU libsvtav1 is slower; GPU av1_nvenc requires RTX 40+)."
+        ),
+        "export.codec_h264_8bit": (
+            "H.264 8-bit (.mp4): Most widely compatible format for phones, social apps, and older players."
+        ),
+        "export.codec_hevc_8bit": (
+            "H.265 / HEVC 8-bit (.mp4): Great quality-to-size ratio; hardware-accelerated on modern GPUs."
+        ),
+        "export.codec_hevc_10bit": (
+            "H.265 10-bit main10 (.mp4): Recommended for dark stages & colorful spotlights — "
+            "10-bit depth dramatically reduces color banding in fog and lighting gradients."
+        ),
+        "export.codec_prores_422_proxy": (
+            "ProRes 422 Proxy (.mov): Lightweight 10-bit 4:2:2 editing format for fast offline cuts."
+        ),
+        "export.codec_prores_422_lt": (
+            "ProRes 422 LT (.mov): Balanced 10-bit 4:2:2 editing intermediate; smaller than Standard with great quality."
+        ),
+        "export.codec_prores_422_standard": (
+            "ProRes 422 Standard (.mov): Broadcast-grade 10-bit 4:2:2 editing master (large file size)."
+        ),
+        "export.codec_dnxhr_sq": (
+            "DNxHR SQ (.mov, 8-bit 4:2:2): Avid/Resolve standard-quality editing intermediate."
+        ),
+        "export.codec_dnxhr_hq": (
+            "DNxHR HQ (.mov, 8-bit 4:2:2): High-quality editing intermediate for Windows/Resolve workflows."
+        ),
+        "export.codec_dnxhr_hqx": (
+            "DNxHR HQX (.mov, 10-bit 4:2:2): 10-bit mastering intermediate for heavy color grading without banding."
+        ),
+        "export.codec_av1": (
+            "AV1 (.mp4): Next-gen ultra-efficient codec.\n"
+            "• CPU (libsvtav1): Works on all PCs with great compression, but encodes slower.\n"
+            "• GPU (av1_nvenc): Much faster, automatically used only when verified on RTX 40-series+ GPUs."
+        ),
+        # Export Rate Control
+        "export.rate_control": (
+            "Controls how bitrate and quality are allocated:\n"
+            "• Auto-Match Source: Matches your source video's bitrate automatically.\n"
+            "• Custom VBR: Sets an exact target Mbps (great for platform upload limits).\n"
+            "• Constant Quality (CQ / CRF): Maintains consistent visual quality; lower number = higher quality."
+        ),
+        "export.rc_auto_match": (
+            "Auto-Match Source: Automatically calculates target bitrate from the input video's bitrate."
+        ),
+        "export.rc_custom_vbr": (
+            "Custom VBR: Variable bitrate centered around your chosen target Mbps (10–300 Mbps)."
+        ),
+        "export.rc_constant_quality": (
+            "Constant Quality (CQ / CRF): Allocates more data to complex stage motion and less to static scenes. "
+            "Lower number = higher quality and larger file."
+        ),
+        "export.auto_match_strategy": (
+            "How Auto-Match Source scales the source bitrate:\n"
+            "• Smart Crop-Scaled: Scales bitrate proportionally to the cropped pixel area (with a quality safety floor) to avoid bloated files.\n"
+            "• Match Source (100%): Keeps 100% of the source bitrate for maximum preservation."
+        ),
+        "export.am_smart_crop": (
+            "Smart Crop-Scaled: Adjusts bitrate by output-vs-source pixel ratio with a safe minimum floor."
+        ),
+        "export.am_match_source": (
+            "Match Source (100%): Targets the exact same video bitrate as your original uncropped file."
+        ),
+        "export.target_bitrate": (
+            "Average target video bitrate in Mbps (10–300 Mbps). Higher Mbps preserves fine confetti, LED screens, and fast motion."
+        ),
+        "export.cq_value": (
+            "Constant Quality (CQ / CRF) scale (1–51):\n"
+            "• Smaller number = HIGHER quality & larger file (e.g., 15 = near-lossless, 18 = high, 22 = balanced).\n"
+            "• Larger number = stronger compression & smaller file."
+        ),
+        "export.preserve_color": (
+            "Preserves source color space, transfer, primaries, and range (e.g., Rec.709) so colors don't look washed out after export."
+        ),
+        "export.copy_audio": (
+            "Copies the original audio stream bit-for-bit (-c:a copy) with zero re-encoding loss whenever the container supports it; "
+            "automatically falls back to high-quality AAC 320 kbps if incompatible (e.g., PCM into MP4)."
+        ),
+        # Timeline & Re-Lock & Picker
+        "timeline.scrubber": "Drag to scrub through the video. Red spans mark occlusion warnings; green ticks mark manual re-locks.",
+        "timeline.issues": "Number of segments where the performer was heavily occluded or had low tracking confidence.",
+        "timeline.jump_issue": "Jump straight to the previous/next red warning segment to inspect or fix with Re-Lock.",
+        "timeline.relock": (
+            "Opens the full-resolution source frame at the current timestamp so you can click the correct performer "
+            "and smoothly repair a tracking slip or occlusion."
+        ),
+        "picker.keyframes": "Number of evenly spaced frames sampled across the video for multi-angle identity building.",
+        "picker.stride": (
+            "Detection interval during AI tracking:\n"
+            "• 1 = detect every frame (most accurate).\n"
+            "• 2–5 = faster tracking with motion interpolation in between; Auto chooses based on FPS."
+        ),
+        "picker.face": (
+            "ArcFace facial recognition backend:\n"
+            "• Auto / CUDA: Fast & accurate identity lock.\n"
+            "• Off: Uses body appearance Re-ID only (faster if faces are tiny or always masked)."
+        ),
+        "relock.apply": "Locks the selected person or point at this frame and smoothly bridges neighboring frames.",
+    },
+    LANG_ZH_TW: {
+        # Top bar
+        "top.language": "即時切換介面語言，無須重新啟動程式。",
+        "top.aspect": "輸出畫面比例（例如 9:16 適合 YouTube Shorts／TikTok／Reels，4:5 適合 Instagram）。",
+        "top.res": "輸出解析度。若原始影片為 4K，選擇較高解析度可保留更多細節。",
+        "top.quick_codec": "快速切換輸出編碼格式（與右側「匯出設定」分頁即時同步）。",
+        "top.save_preset": "將目前的構圖、穩定化、調色、浮水印與匯出設定存成 JSON 預設檔。",
+        "top.load_preset": "從 JSON 預設檔快速套用先前儲存的工作站設定。",
+        # Framing & Stabilization
+        "framing.zoom": (
+            "放大裁切畫面（1.0x 為原始高度滿框）。\n"
+            "調大可拉近特寫；程式會自動保護邊界，絕不出現黑邊。"
+        ),
+        "framing.rotation": (
+            "修正舞台拍攝歪斜角度（-15° 至 +15°）。\n"
+            "系統會自動內縮裁切邊界，確保旋轉後完全沒有黑角。"
+        ),
+        "framing.headroom_y": (
+            "調整畫面垂直偏移（頭頂留白比例）。\n"
+            "開啟「垂直鎖定」時，預設 0.08 會將頭頂自然維持在畫面上方約 15%～25% 位置。"
+        ),
+        "framing.headroom_x": "微調人物在輸出畫面中的左右偏置，方便做出非對稱構圖。",
+        "framing.smooth_cutoff": (
+            "One-Euro 平滑濾波器的截止頻率 (Hz)：\n"
+            "• 數值越小：運鏡越滑順、緩慢（電影感）。\n"
+            "• 數值越大：跟隨反應越靈敏，適合高速走位舞步。"
+        ),
+        "framing.micro_deadzone": (
+            "v1 逐格微小死區 (%)，供 One-Euro 平滑濾波使用：\n"
+            "忽略小於此比例的 AI 偵測微震（與下方「鎖定死區寬度」分開獨立運作）。"
+        ),
+        "framing.stationary_lock": (
+            "離線前瞻雙狀態「腳架防晃模式」：\n"
+            "• 目標原地跳舞／小幅律動時，鏡頭完全鎖死不動，消除左右拉扯感。\n"
+            "• 目標真正走位移動時，以流暢 S 曲線平滑跟拍，不生硬卡頓。"
+        ),
+        "framing.lock_deadzone": (
+            "決定人物水平移動多少（佔裁切寬度 %）才解鎖跟拍：\n"
+            "• Tight (4–8%)：人物緊貼畫面中央，移動即快速解鎖跟隨。\n"
+            "• Normal (9–13%)：大多數偶像舞台直拍的最佳平衡點。\n"
+            "• Tripod (14–20%)：極致穩定，宛如真實腳架定鏡拍攝。"
+        ),
+        "framing.anchor_mode": (
+            "決定計算水平追蹤中心的基準方式：\n"
+            "• 智慧軀幹核心 (Smart Core)：以寬度夾限鎖定身體軀幹，揮手、舉道具不會把鏡頭拉歪。\n"
+            "• 標準人物框中心 (Standard BBox)：直接取整個人物框中心，對大動作展開較敏感。"
+        ),
+        "framing.anchor_smart_core": "智慧軀幹核心（推薦）：過濾大幅揮手與四肢外擴，避免鏡頭跟著手臂左右晃動。",
+        "framing.anchor_bbox_center": "標準人物框中心：直接使用偵測框幾何中心作為追蹤參考點。",
+        "framing.vertical_lock": (
+            "強力抑制上下跳躍與步伐造成的垂直震盪，讓畫面水平線保持穩定；\n"
+            "頭頂高度可直接透過上方「頭頂留白 / 垂直偏移」滑桿微調。"
+        ),
+        # Color
+        "color.wb_eyedropper": (
+            "點擊後在預覽畫面中點選「白色或中性灰」區域（如白襯衫、白色舞台線），\n"
+            "即可自動校正舞台偏色（請避開過曝死白區域 >245）。"
+        ),
+        "color.temp": "調整畫面冷暖色調：往左偏冷藍、往右偏暖黃。",
+        "color.tint": "調整綠／洋紅平衡，特別適合修正舞台 LED 燈光偏色。",
+        "color.exposure": "以攝影曝光級數 (EV) 調整整體明暗。",
+        "color.contrast": "增強或柔和畫面明暗反差。",
+        "color.highlights": "拉回過亮的聚光燈與臉部高光細節，或提亮亮部。",
+        "color.shadows": "提亮暗部服裝與舞台陰影細節，或加深黑色層次。",
+        "color.saturation": "均勻增減畫面所有色彩的濃淡。",
+        "color.vibrance": "智慧提升較淡色彩的鮮豔度，同時保護膚色與高飽和區域不溢色。",
+        # Watermark
+        "wm.enable": "開啟或關閉預覽與匯出影片上的 PNG Logo／文字浮水印。",
+        "wm.logo": "載入去背 PNG Logo（支援半透明 Alpha 通道）疊加於直拍畫面。",
+        "wm.logo_scale": "調整 Logo 佔輸出畫面寬度的比例。",
+        "wm.text": "輸入自訂署名文字（例如頻道帳號），輸入後會自動啟用浮水印。",
+        "wm.text_color": "選擇自訂文字浮水印的字體顏色。",
+        "wm.drop_shadow": "替文字加上深色陰影，避免在強烈舞台燈光下看不清楚。",
+        "wm.text_size": "調整文字佔輸出畫面寬度的大小比例。",
+        "wm.opacity": "控制 PNG Logo 與文字的不透明度（0.0 全透明 ～ 1.0 完全不透明）。",
+        "wm.position": "快速對齊至畫面四角，或直接於中央預覽畫布上用滑鼠自由拖曳位置。",
+        # Export Presets
+        "export.preset_youtube_4k60_master": (
+            "最適合上傳 YouTube 4K60 高畫質母帶：\n"
+            "9:16 2160×3840、H.265 10-bit（有效防止舞台燈光色帶）、80M VBR 與無損音訊直通。"
+        ),
+        "export.preset_social_media": (
+            "最適合 TikTok / Instagram Reels / YouTube Shorts：\n"
+            "9:16 1080×1920、相容性最高的 H.264 8-bit、25M VBR，手機播放零問題。"
+        ),
+        "export.preset_editing_mezzanine": (
+            "最適合匯入 DaVinci Resolve / Premiere / Final Cut 進階剪輯：\n"
+            "Apple ProRes 422 LT (.mov)，10-bit 4:2:2 幀內編碼，時間軸拖拉極度順暢。"
+        ),
+        # Export Codecs
+        "export.codec": (
+            "選擇影片壓縮編碼與檔案格式：\n"
+            "• H.264 8-bit：裝置與社群平台相容性最高。\n"
+            "• H.265 8-bit：同畫質下檔案比 H.264 更小。\n"
+            "• H.265 10-bit：舞台暗景與彩燈首選！可大幅減少漸層色帶（Banding）。\n"
+            "• ProRes 422 / DNxHR：專業剪輯用中間格式（MOV，檔案較大但剪輯極順）。\n"
+            "• AV1：壓縮率最高（CPU libsvtav1 較慢；GPU av1_nvenc 需 RTX 40 系列以上）。"
+        ),
+        "export.codec_h264_8bit": "H.264 8-bit (.mp4)：相容性最高，幾乎所有手機、瀏覽器與社群 App 皆可直接播放。",
+        "export.codec_hevc_8bit": "H.265 / HEVC 8-bit (.mp4)：壓縮效率比 H.264 更高，支援 GPU 硬體加速，畫質與體積均衡。",
+        "export.codec_hevc_10bit": (
+            "H.265 10-bit main10 (.mp4)：演唱會／舞台燈光首選！\n"
+            "10-bit 色深能有效防止煙霧、雷射與暗部漸層產生一圈圈的色帶斷層（Banding）。"
+        ),
+        "export.codec_prores_422_proxy": "ProRes 422 Proxy (.mov)：最輕量的 10-bit 4:2:2 剪輯代理檔，適合快速粗剪。",
+        "export.codec_prores_422_lt": "ProRes 422 LT (.mov)：體積與畫質最均衡的 10-bit 4:2:2 剪輯中間檔。",
+        "export.codec_prores_422_standard": "ProRes 422 Standard (.mov)：廣播級 10-bit 4:2:2 剪輯母帶（檔案體積較大）。",
+        "export.codec_dnxhr_sq": "DNxHR SQ (.mov, 8-bit 4:2:2)：Avid / Resolve 標準畫質剪輯中間檔。",
+        "export.codec_dnxhr_hq": "DNxHR HQ (.mov, 8-bit 4:2:2)：高畫質剪輯中間檔，Windows 剪輯流程相容度極佳。",
+        "export.codec_dnxhr_hqx": "DNxHR HQX (.mov, 10-bit 4:2:2)：10-bit 高階剪輯母帶，適合後續重度調色且不易出現色帶。",
+        "export.codec_av1": (
+            "AV1 (.mp4)：次世代超高壓縮率編碼。\n"
+            "• CPU (libsvtav1)：所有電腦皆可用、同碼率畫質極佳，但編碼耗時較長。\n"
+            "• GPU (av1_nvenc)：速度極快，僅在系統確認 RTX 40 系列以上硬體支援時自動啟用。"
+        ),
+        # Export Rate Control
+        "export.rate_control": (
+            "決定影片碼率與畫質的分配策略：\n"
+            "• 自動對齊原始影片：直接參考原片碼率估算，最省心。\n"
+            "• 自訂目標碼率 (VBR)：精準指定 Mbps，適合控制上傳檔案大小。\n"
+            "• 恆定畫質 (CQ / CRF)：依畫面複雜度自動給碼率；數值越小畫質越高。"
+        ),
+        "export.rc_auto_match": "自動對齊原始影片：依來源影片碼率自動換算合適的輸出碼率。",
+        "export.rc_custom_vbr": "自訂目標碼率 (VBR)：手動設定平均碼率（10–300 Mbps），兼顧動態峰值與檔案體積。",
+        "export.rc_constant_quality": (
+            "恆定畫質 (CQ / CRF)：動態劇烈（彩帶、閃光燈）時自動拉高碼率保畫質。\n"
+            "注意：數值越小＝畫質越高、檔案越大。"
+        ),
+        "export.auto_match_strategy": (
+            "選擇自動對齊原始碼率的換算方式：\n"
+            "• 智慧裁切比例縮放：依直拍裁切後的像素面積比例換算碼率（並設畫質下限），避免檔案無謂膨脹。\n"
+            "• 完全比照原始碼率 (100%)：直接沿用原片 100% 碼率，極致保留細節。"
+        ),
+        "export.am_smart_crop": "智慧裁切比例縮放：依輸出與原片像素面積比自動調整碼率，並保留解析度安全下限。",
+        "export.am_match_source": "完全比照原始碼率 (100%)：與未裁切的原始影片採用完全相同的視訊碼率。",
+        "export.target_bitrate": "設定目標視訊碼率（10–300 Mbps）。舞台彩帶、LED 背景牆或 4K60 建議設定較高碼率。",
+        "export.cq_value": (
+            "恆定畫質數值（1～51）：\n"
+            "• 數值越小＝畫質越高、檔案越大（15 近乎無損、18 高畫質、22 均衡）。\n"
+            "• 數值越大＝壓縮越強、檔案越小。"
+        ),
+        "export.preserve_color": (
+            "將原片的色彩空間、Gamma 與色域資訊（如 Rec.709）原封不動寫入輸出檔，\n"
+            "避免匯出後在不同播放器出現發灰或色偏。"
+        ),
+        "export.copy_audio": (
+            "當輸出容器相容時，直接以 -c:a copy 無損複製原片音軌（零重新壓縮失真）；\n"
+            "若不相容（如 PCM 寫入 MP4）則自動回退至高音質 AAC 320 kbps。"
+        ),
+        # Timeline & Re-Lock & Picker
+        "timeline.scrubber": "拖曳快速定位時間點。紅色區段代表遮擋／低信心警示；綠色刻度代表手動重鎖點。",
+        "timeline.issues": "追蹤過程中出現嚴重遮擋或信心度偏低的區段數量。",
+        "timeline.jump_issue": "快速跳至上一個／下一個紅色警示區段，方便檢查並進行局部重鎖修復。",
+        "timeline.relock": (
+            "開啟目前時間點的原始解析度畫面，手動點選正確人物或位置，\n"
+            "系統會自動平滑橋接前後影格，快速修復跟丟或錯認區段。"
+        ),
+        "picker.keyframes": "於整支影片等距抽取的關鍵影格數量，用於建立目標人物的多角度特徵庫。",
+        "picker.stride": (
+            "AI 追蹤時的偵測間隔：\n"
+            "• 1 = 逐格偵測（精準度最高）。\n"
+            "• 2–5 = 跳格偵測並自動內插補間，追蹤速度倍增；選「自動」將依影片 FPS 決定。"
+        ),
+        "picker.face": (
+            "ArcFace 人臉辨識運算裝置：\n"
+            "• 自動 / CUDA：速度快且最能防止多人交錯跳錯人。\n"
+            "• 關閉：僅使用人體外觀 Re-ID（當畫面中人物極小或全程戴口罩時可選用）。"
+        ),
+        "relock.apply": "將所選人物框或手動標點套用至目前影格，並自動平滑銜接前後軌跡。",
+    },
+    LANG_JA: {
+        # Top bar
+        "top.language": "再起動なしで表示言語を即座に切り替えます。",
+        "top.aspect": "出力アスペクト比（YouTube Shorts/TikTok/Reels は 9:16、Instagram は 4:5 が定番です）。",
+        "top.res": "出力解像度。ソースが 4K の場合、高解像度を選ぶと細部を保てます。",
+        "top.quick_codec": "右側の「書き出し」タブと連動するクイックコーデック選択です。",
+        "top.save_preset": "現在の構図・安定化・カラー・透かし・書き出し設定を JSON プリセットとして保存します。",
+        "top.load_preset": "保存済みの JSON プリセットから設定を一括復元します。",
+        # Framing & Stabilization
+        "framing.zoom": (
+            "追尾対象にズームインします（1.0x = 元フレーム縦幅いっぱい）。\n"
+            "アップ寄りの構図に調整でき、黒縁が出ないよう自動で境界保護されます。"
+        ),
+        "framing.rotation": (
+            "傾いたステージ映像を水平に補正します（-15°〜+15°）。\n"
+            "回転時の四隅の黒角が出ないよう自動で内側へ収めます。"
+        ),
+        "framing.headroom_y": (
+            "縦方向の構図オフセット（頭上の余白）を調整します。\n"
+            "「縦ロック」がオンの場合、初期値 0.08 で頭の位置を画面上端 15%〜25% 付近に保ちます。"
+        ),
+        "framing.headroom_x": "被写体を画面内で左右に少しずらしたいときに使用します。",
+        "framing.smooth_cutoff": (
+            "One-Euro 平滑化フィルタのカットオフ周波数 (Hz)：\n"
+            "• 値が小さいほど：映画のように滑らかでゆったりしたカメラワーク。\n"
+            "• 値が大きいほど：素早いフォーメーション移動に俊敏に追従。"
+        ),
+        "framing.micro_deadzone": (
+            "v1 のフレーム単位微小デッドゾーン (%)：\n"
+            "この範囲未満の微細な検出ブレを無視します（下の「ロック・デッドゾーン幅」とは別設定です）。"
+        ),
+        "framing.stationary_lock": (
+            "オフライン先読み・二状態「三脚ロックモード」：\n"
+            "• その場で踊っている間はカメラを完全に固定して細かい横揺れを防止。\n"
+            "• ステージを移動する瞬間だけ S カーブで滑らかに追従へ移行します。"
+        ),
+        "framing.lock_deadzone": (
+            "定点ロックが解除されて追従を始める横方向の許容幅（クロップ幅に対する %）：\n"
+            "• Tight (4–8%)：常に中央付近をキープし、素早く追従。\n"
+            "• Normal (9–13%)：多くのダンスステージ映像に最適なバランス。\n"
+            "• Tripod (14–20%)：本物の三脚で撮ったような最大限の静止感。"
+        ),
+        "framing.anchor_mode": (
+            "横方向の追尾中心の算出方式：\n"
+            "• スマート体幹コア (Smart Core)：胴体中心を基準にするため、腕振りやペンライトでカメラが引っ張られません。\n"
+            "• 標準バウンディングボックス中心：全身枠の中心を使用（大きなポーズ変化に敏感）。"
+        ),
+        "framing.anchor_smart_core": "スマート体幹コア（推奨）：腕の振りや衣装の広がりによる不要な横揺れを抑えます。",
+        "framing.anchor_bbox_center": "標準バウンディングボックス中心：検出された人物枠の幾何中心をそのまま追尾します。",
+        "framing.vertical_lock": (
+            "ジャンプやステップによる上下ブレを強力に抑え、水平線を安定させます。\n"
+            "頭上の余白は上の「ヘッドルーム / 縦位置」スライダーで調整できます。"
+        ),
+        # Color
+        "color.wb_eyedropper": (
+            "ボタンを押してからプレビュー上の白または無彩色グレー部分をクリックすると、\n"
+            "照明の色被りを自動補正します（白飛び >245 の部分は避けてください）。"
+        ),
+        "color.temp": "色温度を調整します（左＝クール/青み、右＝ウォーム/暖色）。",
+        "color.tint": "緑〜マゼンタのバランスを調整します（LED ステージ照明の補正に有効）。",
+        "color.exposure": "全体の明るさを露出段数 (EV) 単位で調整します。",
+        "color.contrast": "明暗差を強めたり柔らかくしたりします。",
+        "color.highlights": "スポットライトや明るい肌の白飛びを抑えたり強調したりします。",
+        "color.shadows": "暗い背景や衣装のディテールを持ち上げたり引き締めたりします。",
+        "color.saturation": "映像全体の色鮮やかさを均一に調整します。",
+        "color.vibrance": "肌色や既に鮮やかな色を守りつつ、淡い色だけを自然に引き上げます。",
+        # Watermark
+        "wm.enable": "プレビューおよび書き出し映像への透かし（ロゴ／テキスト）表示を切り替えます。",
+        "wm.logo": "透過 PNG ロゴ（アルファチャンネル対応）を読み込んで重ねます。",
+        "wm.logo_scale": "出力フレーム幅に対するロゴの表示サイズ比率です。",
+        "wm.text": "チャンネル名などのクレジット文字。入力すると自動で透かしが有効になります。",
+        "wm.text_color": "テキスト透かしの文字色を選択します。",
+        "wm.drop_shadow": "文字の背後に影を付け、強いステージ照明の上でも読みやすくします。",
+        "wm.text_size": "出力フレーム幅に対する文字サイズ比率です。",
+        "wm.opacity": "ロゴとテキスト全体の不透明度（0.0 透明 〜 1.0 不透明）。",
+        "wm.position": "四隅へワンクリック配置、またはプレビュー画面上でドラッグして自由配置できます。",
+        # Export Presets
+        "export.preset_youtube_4k60_master": (
+            "YouTube 4K60 高画質投稿に最適：\n"
+            "9:16 2160×3840、H.265 10-bit（照明のバンディング防止）、80M VBR、無劣化音声コピー。"
+        ),
+        "export.preset_social_media": (
+            "TikTok / Instagram Reels / YouTube Shorts に最適：\n"
+            "9:16 1080×1920、互換性最高の H.264 8-bit、25M VBR。"
+        ),
+        "export.preset_editing_mezzanine": (
+            "DaVinci Resolve / Premiere / Final Cut での再編集向け：\n"
+            "Apple ProRes 422 LT (.mov)、10-bit 4:2:2 でタイムライン編集が非常に軽快です。"
+        ),
+        # Export Codecs
+        "export.codec": (
+            "映像コーデックとコンテナ形式を選択します：\n"
+            "• H.264 8-bit：スマホ・SNS で最も高い互換性。\n"
+            "• H.265 8-bit：同画質で H.264 より軽量。\n"
+            "• H.265 10-bit：暗所・ステージ照明に最適！グラデーションの縞模様（バンディング）を防ぎます。\n"
+            "• ProRes 422 / DNxHR：編集用中間フォーマット（MOV）。\n"
+            "• AV1：最高効率（CPU libsvtav1 は低速、GPU av1_nvenc は RTX 40 以降が必要）。"
+        ),
+        "export.codec_h264_8bit": "H.264 8-bit (.mp4)：あらゆるスマホ・ブラウザ・SNS で確実に再生できる定番形式。",
+        "export.codec_hevc_8bit": "H.265 / HEVC 8-bit (.mp4)：高効率かつ GPU 加速対応で画質と容量のバランスが良好。",
+        "export.codec_hevc_10bit": (
+            "H.265 10-bit main10 (.mp4)：ライブ照明・スモーク映像に最適！\n"
+            "10-bit 階調により暗いグラデーションの段差（カラーバンディング）を劇的に軽減します。"
+        ),
+        "export.codec_prores_422_proxy": "ProRes 422 Proxy (.mov)：軽量な 10-bit 4:2:2 編集用プロキシ形式。",
+        "export.codec_prores_422_lt": "ProRes 422 LT (.mov)：容量と画質のバランスに優れた 10-bit 4:2:2 編集用中間形式。",
+        "export.codec_prores_422_standard": "ProRes 422 Standard (.mov)：放送・仕上げ品質の 10-bit 4:2:2 マスター形式（大容量）。",
+        "export.codec_dnxhr_sq": "DNxHR SQ (.mov, 8-bit 4:2:2)：Avid / Resolve 標準品質の編集用中間形式。",
+        "export.codec_dnxhr_hq": "DNxHR HQ (.mov, 8-bit 4:2:2)：高品質な編集用中間形式（Windows 環境と高相性）。",
+        "export.codec_dnxhr_hqx": "DNxHR HQX (.mov, 10-bit 4:2:2)：本格的なグレーディングに耐える 10-bit 編集マスター形式。",
+        "export.codec_av1": (
+            "AV1 (.mp4)：次世代の超高圧縮コーデック。\n"
+            "• CPU (libsvtav1)：全環境で動作し高効率ですがエンコードに時間がかかります。\n"
+            "• GPU (av1_nvenc)：超高速ですが RTX 40 シリーズ等の対応 GPU が検出された場合のみ使用されます。"
+        ),
+        # Export Rate Control
+        "export.rate_control": (
+            "ビットレート・画質の制御方式：\n"
+            "• ソースに自動一致：元動画のビットレートを基準に自動設定。\n"
+            "• カスタム VBR：目標 Mbps を直接指定。\n"
+            "• 固定品質 (CQ / CRF)：シーンの複雑さに応じて自動配分。値が小さいほど高画質です。"
+        ),
+        "export.rc_auto_match": "ソースに自動一致：元動画のビットレートから適正値を自動算出します。",
+        "export.rc_custom_vbr": "カスタム VBR：指定した目標ビットレート（10〜300 Mbps）を中心に可変制御します。",
+        "export.rc_constant_quality": (
+            "固定品質 (CQ / CRF)：激しい動きや紙吹雪には自動で高ビットレートを配分。\n"
+            "値が小さいほど高画質・大容量になります。"
+        ),
+        "export.auto_match_strategy": (
+            "ソース一致時のスケーリング方式：\n"
+            "• スマートクロップ比率調整：クロップ後の画素面積比に合わせて最適化（下限保護付き）し容量肥大を防ぎます。\n"
+            "• ソースそのまま (100%)：元動画のビットレートを 100% 維持します。"
+        ),
+        "export.am_smart_crop": "スマートクロップ比率調整：出力と元映像の面積比に応じて最適化し、最低品質下限を保証します。",
+        "export.am_match_source": "ソースそのまま (100%)：クロップ前の元動画と同一のビデオビットレートを目標にします。",
+        "export.target_bitrate": "平均目標ビットレート（10〜300 Mbps）。4K60 や紙吹雪・LED 背景では高めを推奨します。",
+        "export.cq_value": (
+            "固定品質 (CQ / CRF) スケール（1〜51）：\n"
+            "• 数値が小さいほど高画質＆大容量（15=ニアロスレス、18=高画質、22=バランス）。\n"
+            "• 数値が大きいほど高圧縮＆小容量。"
+        ),
+        "export.preserve_color": (
+            "元動画の色空間・ガンマ・色域（Rec.709 等）を保持し、書き出し後の色褪せや色ズレを防ぎます。"
+        ),
+        "export.copy_audio": (
+            "コンテナ互換時は元音声を -c:a copy で無劣化コピーします。\n"
+            "非互換時（MP4 に PCM 等）は自動で高品質な AAC 320 kbps へ変換されます。"
+        ),
+        # Timeline & Re-Lock & Picker
+        "timeline.scrubber": "ドラッグで任意の位置へ移動。赤帯は遮蔽・低信頼警告、緑線は手動再ロック位置です。",
+        "timeline.issues": "人物が大きく遮蔽された、または追尾信頼度が低下した区間の件数です。",
+        "timeline.jump_issue": "前後の赤警告区間へ直接ジャンプし、確認や再ロック修正を行えます。",
+        "timeline.relock": (
+            "現在フレームの原寸ソース画像を開き、正しい対象をクリックして\n"
+            "追尾ズレや遮蔽区間を滑らかに修復します。"
+        ),
+        "picker.keyframes": "動画全体から等間隔で抽出するキーフレーム数。多角度から対象特徴を学習します。",
+        "picker.stride": (
+            "AI 追尾時の検出間隔：\n"
+            "• 1 = 全フレーム検出（最高精度）。\n"
+            "• 2〜5 = 補間を併用して高速化。「自動」は FPS に応じて最適化します。"
+        ),
+        "picker.face": (
+            "ArcFace 顔認識バックエンド：\n"
+            "• 自動 / CUDA：高速かつ高精度に本人を識別。\n"
+            "• オフ：体型・衣装 Re-ID のみを使用（顔が極小または常時マスク時に有用）。"
+        ),
+        "relock.apply": "選択した人物または手動位置をこのフレームに固定し、前後を滑らかに再補間します。",
+    },
+    LANG_KO: {
+        # Top bar
+        "top.language": "프로그램을 재시작하지 않고 즉시 인터페이스 언어를 변경합니다.",
+        "top.aspect": "출력 화면 비율 (YouTube Shorts/TikTok/Reels는 9:16, 인스타그램은 4:5 권장).",
+        "top.res": "출력 해상도. 원본이 4K인 경우 높은 해상도를 선택하면 디테일이 더 잘 보존됩니다.",
+        "top.quick_codec": "오른쪽 '내보내기' 탭과 실시간 연동되는 빠른 코덱 선택기입니다.",
+        "top.save_preset": "현재 구도·안정화·색보정·워터마크·내보내기 설정을 JSON 프리셋으로 저장합니다.",
+        "top.load_preset": "저장된 JSON 프리셋 파일에서 설정을 한 번에 불러옵니다.",
+        # Framing & Stabilization
+        "framing.zoom": (
+            "추적 대상을 확대합니다 (1.0x = 원본 높이 전체 크롭).\n"
+            "상반신 클로즈업에 유용하며, 검은 테두리가 생기지 않도록 경계가 자동 보호됩니다."
+        ),
+        "framing.rotation": (
+            "기울어진 무대 영상의 수평을 맞춥니다 (-15° ~ +15°).\n"
+            "회전 시 검은 모서리가 생기지 않도록 내부 영역이 자동으로 안전 조정됩니다."
+        ),
+        "framing.headroom_y": (
+            "세로 구도 오프셋(머리 위 여백)을 조절합니다.\n"
+            "'수직 잠금' 사용 시 기본값 0.08로 머리를 화면 상단 15%~25% 위치에 자연스럽게 맞춥니다."
+        ),
+        "framing.headroom_x": "출력 프레임 안에서 인물의 좌우 위치를 미세 조정합니다.",
+        "framing.smooth_cutoff": (
+            "One-Euro 스무딩 컷오프 주파수 (Hz):\n"
+            "• 낮을수록: 영화처럼 부드럽고 느긋한 카메라 무빙.\n"
+            "• 높을수록: 빠른 동선 이동에 즉각 반응."
+        ),
+        "framing.micro_deadzone": (
+            "v1 프레임별 미세 데드존 (%) — One-Euro 필터용:\n"
+            "이 값보다 작은 미세 감지 떨림을 무시합니다 (아래 '잠금 데드존 폭'과는 별개)."
+        ),
+        "framing.stationary_lock": (
+            "오프라인 선행 예측 2상태 '삼각대 고정 모드':\n"
+            "• 제자리 안무 중에는 카메라를 단단히 고정해 잔흔들림을 없앱니다.\n"
+            "• 무대 이동이 시작되면 부드러운 S-커브로 자연스럽게 따라갑니다."
+        ),
+        "framing.lock_deadzone": (
+            "고정 잠금이 풀리고 추적을 시작하는 가로 허용 폭 (크롭 너비 대비 %):\n"
+            "• Tight (4–8%): 중앙 유지력 우선, 빠르게 추적 전환.\n"
+            "• Normal (9–13%): 대부분의 아이돌 무대 직캠에 가장 균형 잡힌 설정.\n"
+            "• Tripod (14–20%): 실제 삼각대 촬영처럼 최대한 정적인 화면 유지."
+        ),
+        "framing.anchor_mode": (
+            "가로 추적 중심 계산 방식 선택:\n"
+            "• 스마트 코어 (Smart Core): 몸통 중심을 기준으로 잡아 팔을 크게 흔들어도 카메라가 끌려가지 않습니다.\n"
+            "• 표준 바운딩 박스 중심: 전체 인물 박스의 중심을 그대로 추적합니다."
+        ),
+        "framing.anchor_smart_core": "스마트 코어 (권장): 팔 뻗기·소품 동작에 의한 불필요한 화면 흔들림을 방지합니다.",
+        "framing.anchor_bbox_center": "표준 바운딩 박스 중심: 감지된 전체 인물 영역의 기하학적 중심을 사용합니다.",
+        "framing.vertical_lock": (
+            "점프나 스텝으로 인한 상하 흔들림을 강하게 억제하여 수평을 안정적으로 유지합니다.\n"
+            "머리 위 여백은 위의 '헤드룸 / 수직 오프셋' 슬라이더로 조절하세요."
+        ),
+        # Color
+        "color.wb_eyedropper": (
+            "버튼을 누른 뒤 미리보기에서 흰색 또는 중립 회색(흰 셔츠, 무대 바닥 등)을 클릭하면\n"
+            "무대 조명 색 편향을 자동 보정합니다. 과노출(>245) 영역은 피해 주세요."
+        ),
+        "color.temp": "색온도 조절: 왼쪽은 차가운 푸른 톤, 오른쪽은 따뜻한 노란 톤.",
+        "color.tint": "그린 / 마젠타 색조 균형 (무대 LED 조명 색 보정에 효과적).",
+        "color.exposure": "사진 노출 스톱(EV) 단위로 전체 밝기를 조절합니다.",
+        "color.contrast": "어두운 영역과 밝은 영역의 대비를 조절합니다.",
+        "color.highlights": "스포트라이트나 밝은 피부의 하이라이트 디테일을 복원하거나 강조합니다.",
+        "color.shadows": "어두운 무대 배경과 의상 디테일을 살리거나 블랙을 깊게 만듭니다.",
+        "color.saturation": "화면 전체의 색 채도를 균일하게 조절합니다.",
+        "color.vibrance": "피부 톤과 이미 선명한 색은 보호하면서 옅은 색만 자연스럽게 살립니다.",
+        # Watermark
+        "wm.enable": "미리보기 및 최종 내보내기 영상의 PNG 로고 / 텍스트 워터마크 표시를 켜거나 끕니다.",
+        "wm.logo": "투명 배경(알파 채널)을 지원하는 PNG 로고를 불러와 영상 위에 표시합니다.",
+        "wm.logo_scale": "출력 프레임 너비 대비 로고 크기 비율입니다.",
+        "wm.text": "채널명 등 사용자 지정 텍스트. 입력하면 워터마크가 자동으로 활성화됩니다.",
+        "wm.text_color": "텍스트 워터마크의 글자 색상을 선택합니다.",
+        "wm.drop_shadow": "글자 뒤에 어두운 그림자를 추가해 밝은 무대 조명 위에서도 잘 보이게 합니다.",
+        "wm.text_size": "출력 프레임 너비 대비 글자 크기 비율입니다.",
+        "wm.opacity": "로고 및 텍스트 워터마크의 불투명도 (0.0 투명 ~ 1.0 완전 불투명).",
+        "wm.position": "네 모서리로 빠르게 정렬하거나, 미리보기 캔버스에서 직접 드래그해 배치할 수 있습니다.",
+        # Export Presets
+        "export.preset_youtube_4k60_master": (
+            "YouTube 4K60 마스터 업로드 추천:\n"
+            "9:16 2160×3840, H.265 10-bit (무대 조명 밴딩 방지), 80M VBR, 무손실 오디오 패스스루."
+        ),
+        "export.preset_social_media": (
+            "TikTok / Instagram Reels / YouTube Shorts 추천:\n"
+            "9:16 1080×1920, 호환성이 가장 높은 H.264 8-bit, 25M VBR."
+        ),
+        "export.preset_editing_mezzanine": (
+            "DaVinci Resolve / Premiere / Final Cut 후반 편집용:\n"
+            "Apple ProRes 422 LT (.mov), 10-bit 4:2:2 인트라 프레임으로 타임라인 편집이 매우 쾌적합니다."
+        ),
+        # Export Codecs
+        "export.codec": (
+            "비디오 코덱 및 컨테이너 형식 선택:\n"
+            "• H.264 8-bit: 기기·SNS 호환성 최고.\n"
+            "• H.265 8-bit: 같은 화질에서 H.264보다 작은 용량.\n"
+            "• H.265 10-bit: 콘서트·무대 조명 추천! 그라데이션 색 계단 현상(밴딩)을 크게 줄입니다.\n"
+            "• ProRes 422 / DNxHR: 전문 편집용 중간 포맷 (MOV).\n"
+            "• AV1: 최고 압축 효율 (CPU libsvtav1은 느림, GPU av1_nvenc는 RTX 40 이상 필요)."
+        ),
+        "export.codec_h264_8bit": "H.264 8-bit (.mp4): 거의 모든 스마트폰·브라우저·SNS 앱에서 문제없이 재생되는 표준 형식.",
+        "export.codec_hevc_8bit": "H.265 / HEVC 8-bit (.mp4): H.264보다 효율이 높고 GPU 가속을 지원하는 균형 잡힌 형식.",
+        "export.codec_hevc_10bit": (
+            "H.265 10-bit main10 (.mp4): 어두운 무대·스모그·화려한 조명 영상에 강력 추천!\n"
+            "10-bit 색 심도로 조명 그라데이션의 색 띠 현상(Banding)을 효과적으로 방지합니다."
+        ),
+        "export.codec_prores_422_proxy": "ProRes 422 Proxy (.mov): 가벼운 10-bit 4:2:2 오프라인 편집용 프록시 포맷.",
+        "export.codec_prores_422_lt": "ProRes 422 LT (.mov): 용량과 화질의 균형이 뛰어난 10-bit 4:2:2 편집 중간 포맷.",
+        "export.codec_prores_422_standard": "ProRes 422 Standard (.mov): 방송·마스터링급 10-bit 4:2:2 편집 포맷 (대용량).",
+        "export.codec_dnxhr_sq": "DNxHR SQ (.mov, 8-bit 4:2:2): Avid / Resolve 표준 화질 편집 중간 포맷.",
+        "export.codec_dnxhr_hq": "DNxHR HQ (.mov, 8-bit 4:2:2): Windows / Resolve 워크플로에 적합한 고화질 편집 포맷.",
+        "export.codec_dnxhr_hqx": "DNxHR HQX (.mov, 10-bit 4:2:2): 심화 색보정에 적합한 10-bit 마스터링 중간 포맷.",
+        "export.codec_av1": (
+            "AV1 (.mp4): 차세대 초고효율 코덱.\n"
+            "• CPU (libsvtav1): 모든 PC에서 사용 가능하고 압축률이 뛰어나지만 인코딩 속도가 느립니다.\n"
+            "• GPU (av1_nvenc): 매우 빠르며, RTX 40 시리즈 등 지원 GPU가 확인된 경우에만 자동 사용됩니다."
+        ),
+        # Export Rate Control
+        "export.rate_control": (
+            "비트레이트 및 화질 할당 방식:\n"
+            "• 원본 자동 맞춤: 원본 영상의 비트레이트를 기준으로 자동 설정.\n"
+            "• 사용자 지정 VBR: 원하는 목표 Mbps를 직접 지정.\n"
+            "• 고정 화질 (CQ / CRF): 장면 복잡도에 따라 자동 배분. 숫자가 작을수록 고화질입니다."
+        ),
+        "export.rc_auto_match": "원본 자동 맞춤: 원본 영상의 비트레이트를 읽어 알맞은 출력 비트레이트를 자동 계산합니다.",
+        "export.rc_custom_vbr": "사용자 지정 VBR: 설정한 목표 비트레이트(10~300 Mbps)를 중심으로 가변 인코딩합니다.",
+        "export.rc_constant_quality": (
+            "고정 화질 (CQ / CRF): 꽃가루·빠른 조명 변화 구간에 더 많은 데이터를 배분합니다.\n"
+            "숫자가 작을수록 화질이 높고 파일 크기가 커집니다."
+        ),
+        "export.auto_match_strategy": (
+            "원본 비트레이트 계산 방식:\n"
+            "• 스마트 크롭 비율 조정: 크롭된 픽셀 면적 비율에 맞춰 비트레이트를 최적화(안전 하한 포함)하여 불필요한 용량 증가를 막습니다.\n"
+            "• 원본 비트레이트 100% 유지: 원본과 동일한 비트레이트를 그대로 유지합니다."
+        ),
+        "export.am_smart_crop": "스마트 크롭 비율 조정: 출력/원본 픽셀 면적 비율로 비트레이트를 조정하며 최소 화질 하한을 보장합니다.",
+        "export.am_match_source": "원본 100% 유지: 크롭 전 원본 파일과 동일한 비디오 비트레이트를 목표로 합니다.",
+        "export.target_bitrate": "평균 목표 비디오 비트레이트 (10~300 Mbps). 4K60·꽃가루·LED 배경 영상은 높게 설정하세요.",
+        "export.cq_value": (
+            "고정 화질 (CQ / CRF) 수치 (1~51):\n"
+            "• 숫자가 작을수록 고화질 & 대용량 (15=무손실급, 18=고화질, 22=균형).\n"
+            "• 숫자가 클수록 강한 압축 & 작은 용량."
+        ),
+        "export.preserve_color": (
+            "원본의 색 공간·감마·색역(Rec.709 등) 메타데이터를 유지해 내보내기 후 물 빠진 색감을 방지합니다."
+        ),
+        "export.copy_audio": (
+            "컨테이너와 호환될 때 원본 오디오를 재인코딩 없이 -c:a copy로 무손실 복사합니다.\n"
+            "비호환 시(예: PCM → MP4) 고음질 AAC 320 kbps로 자동 변환됩니다."
+        ),
+        # Timeline & Re-Lock & Picker
+        "timeline.scrubber": "드래그하여 원하는 시점으로 이동합니다. 빨간 구간은 가림 경고, 초록 눈금은 수동 재잠금 지점입니다.",
+        "timeline.issues": "추적 중 인물이 크게 가려지거나 신뢰도가 낮아진 구간 수입니다.",
+        "timeline.jump_issue": "이전/다음 빨간 경고 구간으로 바로 이동해 확인하거나 재잠금으로 수정합니다.",
+        "timeline.relock": (
+            "현재 프레임의 원본 해상도 화면을 열어 올바른 인물을 클릭하면,\n"
+            "추적 이탈이나 가림 구간을 앞뒤 프레임과 부드럽게 이어 복구합니다."
+        ),
+        "picker.keyframes": "영상 전체에서 균등 간격으로 추출할 키프레임 장수입니다. 다양한 각도의 인물 특징을 학습합니다.",
+        "picker.stride": (
+            "AI 추적 감지 간격:\n"
+            "• 1 = 모든 프레임 감지 (최고 정확도).\n"
+            "• 2~5 = 중간 보간으로 속도 향상. '자동'은 FPS에 맞춰 자동 선택합니다."
+        ),
+        "picker.face": (
+            "ArcFace 얼굴 인식 백엔드:\n"
+            "• 자동 / CUDA: 빠르고 정확하게 동일 인물 식별.\n"
+            "• 끄기: 신체 외형 Re-ID만 사용 (얼굴이 너무 작거나 마스크 착용 시 유용)."
+        ),
+        "relock.apply": "선택한 인물 박스 또는 수동 지점을 현재 프레임에 고정하고 앞뒤 프레임을 부드럽게 보간합니다.",
+    },
+}
+
+
+def tr(key: str, **kwargs: Any) -> str:
+    """Look up localized UI text for the active language with English fallback."""
+    lang_map = STRINGS.get(_current_language, STRINGS[LANG_EN])
+    text = lang_map.get(key)
+    if text is None:
+        text = STRINGS[LANG_EN].get(key, key)
+    if kwargs:
+        try:
+            return text.format(**kwargs)
+        except Exception:
+            return text
+    return text
+
+
+def raw_tip(key: str, **kwargs: Any) -> str:
+    """Look up plain localized tooltip text with English fallback."""
+    lang_map = TOOLTIPS.get(_current_language, TOOLTIPS[LANG_EN])
+    text = lang_map.get(key)
+    if text is None:
+        text = TOOLTIPS[LANG_EN].get(key, "")
+    if kwargs and text:
+        try:
+            return text.format(**kwargs)
+        except Exception:
+            return text
+    return text
+
+
+def tip(key: str, footnote_key: str | None = None, **kwargs: Any) -> str:
+    """Look up rich-text formatted tooltip (auto-wrapping HTML) for QToolTip."""
+    text = raw_tip(key, **kwargs)
+    if not text:
+        return ""
+    footnote = tr(footnote_key) if footnote_key else None
+    return format_rich_tooltip(text, footnote=footnote)

@@ -25,6 +25,11 @@
   - `core/exporter.py`：擴充 10 種 Codec（H.264 8-bit、H.265 8-bit/10-bit main10、ProRes 422 Proxy/LT/Standard、DNxHR SQ/HQ/HQX 10-bit、AV1 預設 `libsvtav1` 與 `av1_nvenc` runtime 確認）、3 種碼率控制（Auto-Match Source 100%/Smart Crop-Scaled 含解析度下限、Custom VBR 10–300M、CQ/CRF 並確保 NVENC 帶 `-rc vbr -cq Q -b:v 0`、SVT-AV1 VBR 採 `-svtav1-params rc=1`）、容器相容音訊直通 `-c:a copy` / 不相容 fallback `aac 320k`、即時碼率與檔案大小估算及 3 組一鍵 Preset。
   - `ui/inspector_panel.py` + `ui/workers.py` + `ui/preset_io.py` + `ui/main_window.py`：新增 `Export` 分頁（含一鍵 Preset、硬體後端標註、ProRes/DNxHR 自動停用手動碼率控制與說明、色彩/音訊狀態及即時預估卡片）、背景 `EncoderProbeWorker`、Top Bar 同步與 100% v1 舊 Preset 向下相容。
   - `test_pipeline.py`：新增 Phase 2 完整單元與實編測試（`--test-phase2` 並納入 `--self-test`）。
+- [x] **多語言切換（四語）與專業術語 Tooltips**（已完成並通過 `--test-i18n` 與 `--self-test` 全套驗證）
+  - `ui/i18n.py`：內建四語字典（`zh_TW` 預設、`en`、`ja`、`ko`，201 組 UI 字串與 69 組白話專業術語 Tooltips）直接封裝於模組內確保 PyInstaller 零漏檔，支援英文 fallback、`QSettings` 持久化記憶與自動換行富文字格式。
+  - `ui/theme.py`：新增高對比深色 `QToolTip` 樣式與 Windows 繁中／日／韓清晰字型回退。
+  - `ui/main_window.py` + `ui/inspector_panel.py` + `ui/timeline_bar.py` + `ui/target_picker_dialog.py` + `ui/relock_dialog.py`：於 Top Bar 左側 `About` 旁加入四語切換選單，實作各元件 `retranslate_ui()` 即時刷新，確保所有 `QComboBox` 與狀態皆維持內部固定 Key，並同時於標籤與控制元件掛載完整 Tracking / Stabilization、Export / Codec、Color / Watermark / Relock 白話 Tooltips。
+  - `test_pipeline.py`：新增 `--test-i18n`（並納入 `--self-test`），驗證四語字典完整性與切換語言對 Preset／內部 Key 零影響。
 
 ---
 
@@ -39,4 +44,5 @@
 - **2026-12-08（基準線）**：建立精簡版 AI 協作文件（`README.md`、`TODO.md`、`AGENTS.md`），確認 v1.0.0 基準線結構完整。
 - **2026-12-08（Phase 1 完成）**：完成 Phase 1 Stationary Lock 與 Y 軸阻尼升級，嚴格維持僅修改 `core/transform.py`、`ui/inspector_panel.py`、`ui/preset_io.py`、`ui/main_window.py` 與 `test_pipeline.py`，未更動任何 v1 追蹤/調色/浮水印/匯出核心。已驗證關閉開關與舊 v1 Preset 行為與 v1 誤差為 `0.0`，Auto-Zoom 依確認留待後續階段實作；`track_result.stabilization_states` 與 `MainWindow.stabilization_states` 已預留每幀 `LOCKED`/`FOLLOWING` 狀態供 Phase 3 直接取用。
 - **2026-12-08（Phase 2 完成）**：完成 Phase 2 進階 Codec、自訂 Bitrate/CQ、色彩 Metadata 與音訊直通升級，嚴格限制於 `core/env_check.py`、`core/video_io.py`、`core/exporter.py`、`ui/inspector_panel.py`、`ui/preset_io.py`、`ui/workers.py`、`ui/main_window.py` 與 `test_pipeline.py`（完全未碰觸 `core/transform.py`、`core/tracker.py`、`core/reid.py`、`core/color_grade.py`、`core/watermark.py`）。實機 RTX 3060 + FFmpeg 9.1 驗證結果：`hevc_nvenc` 10-bit (`p010le`) 可用、`av1_nvenc` 探測為 `False` 並安全回退至 `libsvtav1`（且針對 SVT-AV1 v4.3 VBR 模式自動避開不支援的 `-maxrate`，改用 `-svtav1-params rc=1`）、ProRes LT / DNxHR HQX / PCM→MP4 AAC 320k fallback / 色彩 metadata 與 v1 舊 Preset 全數通過 `--test-phase2`、UI 冒煙測試與 `--self-test`。
+- **2026-12-09（多語言切換與專業術語 Tooltips 完成）**：新增 `ui/i18n.py`（繁體中文預設 / English / 日本語 / 한국어），更新 `ui/theme.py`、`ui/main_window.py`、`ui/inspector_panel.py`、`ui/timeline_bar.py`、`ui/target_picker_dialog.py`、`ui/relock_dialog.py` 與 `test_pipeline.py`（完全未更動任何 `core/*.py` 與 `ui/preset_io.py`）。語言切換選單置於 Top Bar 左側 `About` 旁並以 `QSettings` 持久化，支援免重啟即時刷新所有介面與 Tooltips，已通過 `--test-i18n`（201 組字串、69 組 Tooltips、四語切換參數 Key 零變動）與完整 `--self-test`。
 - **重要提醒**：後續任何 v2 開發請嚴格遵守 `AGENTS.md`，動手前先提出修改計畫與 v1 影響評估，每次小功能驗證後即時更新本檔。

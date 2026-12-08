@@ -27,6 +27,7 @@ from PySide6.QtWidgets import (
 from core.sampler import SampledKeyframe, YOLOPersonDetector
 from core.tracker import IdentityBank, TrackResult, TrackerConfig
 from core.video_io import VideoMetadata
+from ui.i18n import tip, tr
 from ui.workers import KeyframeExtractWorker, TrackingWorker
 
 
@@ -95,7 +96,7 @@ class _KeyframeTile(QWidget):
                 fill = QColor(34, 197, 94, 45)
                 badge_bg = QColor("#22C55E")
                 badge_fg = QColor("#09090B")
-                label = f"[{det.det_id}] SELECTED"
+                label = f"[{det.det_id}] {tr('picker.selected_badge')}"
             else:
                 pen = QPen(QColor("#F59E0B"), 1.8)
                 fill = QColor(0, 0, 0, 0)
@@ -147,7 +148,6 @@ class TargetPickerDialog(QDialog):
         parent=None,
     ) -> None:
         super().__init__(parent)
-        self.setWindowTitle("Multi-Frame Target Picker & Auto-Tracker")
         self.resize(1380, 860)
         self.video_path = video_path
         self.video_meta = video_meta
@@ -163,6 +163,7 @@ class TargetPickerDialog(QDialog):
         self.identity_bank: IdentityBank | None = None
 
         self._build_ui()
+        self.retranslate_ui()
         if self.keyframes:
             self._populate_grid()
         else:
@@ -180,43 +181,44 @@ class TargetPickerDialog(QDialog):
         hl.setContentsMargins(12, 10, 12, 10)
 
         title_col = QVBoxLayout()
-        title_lbl = QLabel("Step 1: Select Target Subject Across Multiple Angles")
-        title_lbl.setStyleSheet("font-size: 14px; font-weight: 700;")
-        sub_lbl = QLabel(
-            "Click the target person on 4-8 frames (front, side, back). "
-            "Other non-overlapping people in selected frames are automatically added as negative faces."
-        )
-        sub_lbl.setObjectName("MutedLabel")
-        title_col.addWidget(title_lbl)
-        title_col.addWidget(sub_lbl)
+        self.lbl_step_title = QLabel()
+        self.lbl_step_title.setStyleSheet("font-size: 14px; font-weight: 700;")
+        self.lbl_step_sub = QLabel()
+        self.lbl_step_sub.setObjectName("MutedLabel")
+        self.lbl_step_sub.setWordWrap(True)
+        title_col.addWidget(self.lbl_step_title)
+        title_col.addWidget(self.lbl_step_sub)
         hl.addLayout(title_col, 1)
 
-        hl.addWidget(QLabel("Keyframes:"))
+        self.lbl_keyframes = QLabel()
+        hl.addWidget(self.lbl_keyframes)
         self.spin_samples = QSpinBox()
         self.spin_samples.setRange(5, 20)
         self.spin_samples.setValue(max(5, min(20, len(self.keyframes) or 12)))
         hl.addWidget(self.spin_samples)
 
-        self.btn_reextract = QPushButton("Re-Sample")
+        self.btn_reextract = QPushButton()
         self.btn_reextract.clicked.connect(self._start_extraction)
         hl.addWidget(self.btn_reextract)
 
-        hl.addWidget(QLabel("Stride:"))
+        self.lbl_stride = QLabel()
+        hl.addWidget(self.lbl_stride)
         self.combo_stride = QComboBox()
-        self.combo_stride.addItem("Auto", None)
-        self.combo_stride.addItem("1 (Every Frame)", 1)
-        self.combo_stride.addItem("2 (2x Faster)", 2)
-        self.combo_stride.addItem("3 (3x Faster)", 3)
-        self.combo_stride.addItem("4 (4x Faster)", 4)
-        self.combo_stride.addItem("5 (5x Faster)", 5)
+        self.combo_stride.addItem("", None)
+        self.combo_stride.addItem("", 1)
+        self.combo_stride.addItem("", 2)
+        self.combo_stride.addItem("", 3)
+        self.combo_stride.addItem("", 4)
+        self.combo_stride.addItem("", 5)
         hl.addWidget(self.combo_stride)
 
-        hl.addWidget(QLabel("Face:"))
+        self.lbl_face = QLabel()
+        hl.addWidget(self.lbl_face)
         self.combo_face = QComboBox()
-        self.combo_face.addItem("Auto (CUDA->CPU)", "auto")
-        self.combo_face.addItem("CUDA", "cuda")
-        self.combo_face.addItem("CPU", "cpu")
-        self.combo_face.addItem("Off (Body Re-ID Only)", "off")
+        self.combo_face.addItem("", "auto")
+        self.combo_face.addItem("", "cuda")
+        self.combo_face.addItem("", "cpu")
+        self.combo_face.addItem("", "off")
         hl.addWidget(self.combo_face)
 
         root.addWidget(header)
@@ -238,11 +240,11 @@ class TargetPickerDialog(QDialog):
         fl.setContentsMargins(12, 10, 12, 10)
         fl.setSpacing(10)
 
-        self.lbl_sel_count = QLabel("Selected: 0 samples (recommend 4-8)")
+        self.lbl_sel_count = QLabel()
         self.lbl_sel_count.setStyleSheet("font-weight: 600;")
         fl.addWidget(self.lbl_sel_count)
 
-        self.btn_clear = QPushButton("Clear Selection")
+        self.btn_clear = QPushButton()
         self.btn_clear.clicked.connect(self._clear_selections)
         fl.addWidget(self.btn_clear)
 
@@ -252,22 +254,71 @@ class TargetPickerDialog(QDialog):
         self.progress_bar.setMinimumWidth(240)
         fl.addWidget(self.progress_bar, 1)
 
-        self.lbl_status = QLabel("Ready")
+        self.lbl_status = QLabel()
         self.lbl_status.setObjectName("MutedLabel")
         self.lbl_status.setMinimumWidth(220)
         fl.addWidget(self.lbl_status)
 
-        self.btn_cancel = QPushButton("Cancel")
+        self.btn_cancel = QPushButton()
         self.btn_cancel.clicked.connect(self._on_cancel_clicked)
         fl.addWidget(self.btn_cancel)
 
-        self.btn_start = QPushButton("Start Auto-Tracking")
+        self.btn_start = QPushButton()
         self.btn_start.setObjectName("SuccessButton")
         self.btn_start.setEnabled(False)
         self.btn_start.clicked.connect(self._start_tracking)
         fl.addWidget(self.btn_start)
 
         root.addWidget(footer)
+
+    def retranslate_ui(self) -> None:
+        """Refresh all dialog labels, combo display text, and tooltips."""
+        self.setWindowTitle(tr("picker.window_title"))
+        self.lbl_step_title.setText(tr("picker.step_title"))
+        self.lbl_step_sub.setText(tr("picker.step_sub"))
+        self.lbl_keyframes.setText(tr("picker.keyframes"))
+        self.lbl_keyframes.setToolTip(tip("picker.keyframes"))
+        self.spin_samples.setToolTip(tip("picker.keyframes"))
+        self.btn_reextract.setText(tr("picker.resample"))
+
+        self.lbl_stride.setText(tr("picker.stride"))
+        self.lbl_stride.setToolTip(tip("picker.stride"))
+        self.combo_stride.setToolTip(tip("picker.stride"))
+        self.combo_stride.blockSignals(True)
+        for i in range(self.combo_stride.count()):
+            data = self.combo_stride.itemData(i)
+            if data is None:
+                self.combo_stride.setItemText(i, tr("picker.stride_auto"))
+            elif data == 1:
+                self.combo_stride.setItemText(i, tr("picker.stride_1"))
+            else:
+                self.combo_stride.setItemText(i, tr("picker.stride_n", n=int(data)))
+        self.combo_stride.blockSignals(False)
+
+        self.lbl_face.setText(tr("picker.face"))
+        self.lbl_face.setToolTip(tip("picker.face"))
+        self.combo_face.setToolTip(tip("picker.face"))
+        face_keys = {
+            "auto": "picker.face_auto",
+            "cuda": "picker.face_cuda",
+            "cpu": "picker.face_cpu",
+            "off": "picker.face_off",
+        }
+        self.combo_face.blockSignals(True)
+        for i in range(self.combo_face.count()):
+            data = str(self.combo_face.itemData(i))
+            if data in face_keys:
+                self.combo_face.setItemText(i, tr(face_keys[data]))
+        self.combo_face.blockSignals(False)
+
+        self.btn_clear.setText(tr("picker.clear"))
+        self.btn_cancel.setText(tr("picker.cancel"))
+        self.btn_start.setText(tr("picker.start"))
+        if not self.lbl_status.text():
+            self.lbl_status.setText(tr("picker.ready"))
+        self._update_selection_label()
+        for tile in self._tiles.values():
+            tile.update()
 
     def _clear_grid(self) -> None:
         self._tiles.clear()
@@ -306,13 +357,13 @@ class TargetPickerDialog(QDialog):
     def _update_selection_label(self) -> None:
         n = len(self._selections)
         if n == 0:
-            self.lbl_sel_count.setText("Selected: 0 samples (click 4-8 frames)")
+            self.lbl_sel_count.setText(tr("picker.sel_zero"))
             self.lbl_sel_count.setStyleSheet("font-weight: 600; color: #A1A1AA;")
         elif n < 3:
-            self.lbl_sel_count.setText(f"Selected: {n} samples (pick {4 - n}+ more angles)")
+            self.lbl_sel_count.setText(tr("picker.sel_few", n=n, need=4 - n))
             self.lbl_sel_count.setStyleSheet("font-weight: 600; color: #F59E0B;")
         else:
-            self.lbl_sel_count.setText(f"Selected: {n} samples (ready to track)")
+            self.lbl_sel_count.setText(tr("picker.sel_ready", n=n))
             self.lbl_sel_count.setStyleSheet("font-weight: 600; color: #22C55E;")
         self.btn_start.setEnabled(n > 0 and self._track_worker is None and self._extract_worker is None)
 
@@ -329,7 +380,7 @@ class TargetPickerDialog(QDialog):
             return
         self._set_busy(True)
         self.progress_bar.setRange(0, 0)
-        self.lbl_status.setText("Extracting keyframes...")
+        self.lbl_status.setText(tr("picker.extracting"))
         self._extract_worker = KeyframeExtractWorker(
             video_path=self.video_path,
             num_samples=self.spin_samples.value(),
@@ -349,7 +400,9 @@ class TargetPickerDialog(QDialog):
         self._extract_worker = None
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(0)
-        self.lbl_status.setText(f"Extracted {len(keyframes)} keyframes ({meta.width}x{meta.height} @ {meta.fps:.1f}fps)")
+        self.lbl_status.setText(
+            tr("picker.extracted", n=len(keyframes), w=meta.width, h=meta.height, fps=meta.fps)
+        )
         self._populate_grid()
         self._set_busy(False)
 
@@ -357,9 +410,9 @@ class TargetPickerDialog(QDialog):
         self._extract_worker = None
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(0)
-        self.lbl_status.setText("Extraction failed")
+        self.lbl_status.setText(tr("picker.extract_failed"))
         self._set_busy(False)
-        QMessageBox.critical(self, "Keyframe Extraction Error", err)
+        QMessageBox.critical(self, tr("picker.extract_error_title"), err)
 
     def _start_tracking(self) -> None:
         if not self._selections or self._track_worker is not None:
@@ -367,7 +420,7 @@ class TargetPickerDialog(QDialog):
         self._set_busy(True)
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(0)
-        self.lbl_status.setText("Initializing AI trackers...")
+        self.lbl_status.setText(tr("picker.init_trackers"))
 
         face_choice = self.combo_face.currentData()
         enable_face = face_choice != "off"
@@ -400,14 +453,18 @@ class TargetPickerDialog(QDialog):
         pct = int(round(100.0 * done / float(max(1, total))))
         self.progress_bar.setValue(min(100, pct))
         m, s = divmod(max(0, int(round(eta))), 60)
-        self.lbl_status.setText(f"{done}/{total} ({pct}%) | {fps:.1f} fps | ETA {m:02d}:{s:02d}")
+        self.lbl_status.setText(
+            tr("picker.track_progress", done=done, total=total, pct=pct, fps=fps, m=m, s=s)
+        )
 
     def _on_track_ok(self, result: TrackResult, bank: IdentityBank) -> None:
         self._track_worker = None
         self.track_result = result
         self.identity_bank = bank
         self.progress_bar.setValue(100)
-        self.lbl_status.setText(f"Done ({len(result.frames)} frames, {len(result.warnings)} warnings)")
+        self.lbl_status.setText(
+            tr("picker.track_done", frames=len(result.frames), warnings=len(result.warnings))
+        )
         self._set_busy(False)
         self.tracking_completed.emit(result, bank)
         self.accept()
@@ -415,19 +472,19 @@ class TargetPickerDialog(QDialog):
     def _on_track_cancelled(self) -> None:
         self._track_worker = None
         self.progress_bar.setValue(0)
-        self.lbl_status.setText("Tracking cancelled")
+        self.lbl_status.setText(tr("picker.track_cancelled"))
         self._set_busy(False)
 
     def _on_track_fail(self, err: str) -> None:
         self._track_worker = None
         self.progress_bar.setValue(0)
-        self.lbl_status.setText("Tracking failed")
+        self.lbl_status.setText(tr("picker.track_failed"))
         self._set_busy(False)
-        QMessageBox.critical(self, "Tracking Error", err)
+        QMessageBox.critical(self, tr("picker.track_error_title"), err)
 
     def _on_cancel_clicked(self) -> None:
         if self._track_worker is not None:
-            self.lbl_status.setText("Cancelling tracking...")
+            self.lbl_status.setText(tr("picker.cancelling"))
             self._track_worker.request_cancel()
             return
         self.reject()

@@ -61,6 +61,14 @@ from core.transform import (
     apply_stabilization_to_track,
 )
 from core.video_io import VideoFrameData, VideoMetadata, VideoReader
+from ui.i18n import (
+    SUPPORTED_LANGUAGES,
+    get_language,
+    load_saved_language,
+    set_language,
+    tip,
+    tr,
+)
 from ui.inspector_panel import InspectorPanel
 from ui.preset_io import StudioPreset
 from ui.preview_canvas import PreviewCanvas
@@ -77,6 +85,7 @@ class MainWindow(QMainWindow):
 
     def __init__(self, initial_video: str | None = None, parent=None) -> None:
         super().__init__(parent)
+        load_saved_language()
         self.setWindowTitle(f"{APP_NAME} v{APP_VERSION}")
         self.resize(1500, 920)
         self.setAcceptDrops(True)
@@ -112,6 +121,7 @@ class MainWindow(QMainWindow):
         self._build_ui()
         self._connect_signals()
         self._populate_resolutions("9:16")
+        self.retranslate_ui()
         self._sync_export_context()
         self._start_encoder_probe()
 
@@ -134,21 +144,23 @@ class MainWindow(QMainWindow):
         tl.setContentsMargins(10, 8, 10, 8)
         tl.setSpacing(8)
 
-        self.btn_open = QPushButton("Open Video")
+        self.btn_open = QPushButton()
         self.btn_open.setObjectName("PrimaryButton")
         tl.addWidget(self.btn_open)
 
-        self.btn_pick_target = QPushButton("Pick Target")
+        self.btn_pick_target = QPushButton()
         self.btn_pick_target.setEnabled(False)
         tl.addWidget(self.btn_pick_target)
 
-        tl.addWidget(QLabel("Aspect:"))
+        self.lbl_aspect = QLabel()
+        tl.addWidget(self.lbl_aspect)
         self.combo_aspect = QComboBox()
         for ar in ("9:16", "4:5", "1:1", "16:9", "3:4", "Custom"):
             self.combo_aspect.addItem(ar, ar)
         tl.addWidget(self.combo_aspect)
 
-        tl.addWidget(QLabel("Res:"))
+        self.lbl_res = QLabel()
+        tl.addWidget(self.lbl_res)
         self.combo_res = QComboBox()
         self.combo_res.setMinimumWidth(185)
         tl.addWidget(self.combo_res)
@@ -171,17 +183,27 @@ class MainWindow(QMainWindow):
         self.spin_custom_h.hide()
         tl.addWidget(self.spin_custom_h)
 
-        self.btn_save_preset = QPushButton("Save Preset")
-        self.btn_load_preset = QPushButton("Load Preset")
-        self.btn_about = QPushButton("About")
+        self.btn_save_preset = QPushButton()
+        self.btn_load_preset = QPushButton()
+        self.btn_about = QPushButton()
         tl.addWidget(self.btn_save_preset)
         tl.addWidget(self.btn_load_preset)
         tl.addWidget(self.btn_about)
 
+        self.lbl_language = QLabel()
+        tl.addWidget(self.lbl_language)
+        self.combo_language = QComboBox()
+        self.combo_language.setMinimumWidth(96)
+        for code, native_name in SUPPORTED_LANGUAGES:
+            self.combo_language.addItem(native_name, code)
+        lang_idx = self.combo_language.findData(get_language())
+        if lang_idx >= 0:
+            self.combo_language.setCurrentIndex(lang_idx)
+        tl.addWidget(self.combo_language)
+
         tl.addStretch(1)
 
         self.combo_export_preset = QComboBox()
-        self.combo_export_preset.setToolTip("Quick codec selector (synced with Export tab)")
         self._populate_top_export_combo()
         tl.addWidget(self.combo_export_preset)
 
@@ -197,12 +219,12 @@ class MainWindow(QMainWindow):
         self.lbl_export_eta.hide()
         tl.addWidget(self.lbl_export_eta)
 
-        self.btn_cancel_export = QPushButton("Cancel")
+        self.btn_cancel_export = QPushButton()
         self.btn_cancel_export.setObjectName("DangerButton")
         self.btn_cancel_export.hide()
         tl.addWidget(self.btn_cancel_export)
 
-        self.btn_export = QPushButton("Export")
+        self.btn_export = QPushButton()
         self.btn_export.setObjectName("SuccessButton")
         self.btn_export.setEnabled(False)
         tl.addWidget(self.btn_export)
@@ -229,9 +251,10 @@ class MainWindow(QMainWindow):
         root.addWidget(self.timeline)
 
         cuda_ok, mode_label = safe_cuda_available()
+        self._hw_mode_label = mode_label
         status_bar = self.statusBar()
         status_bar.setSizeGripEnabled(False)
-        self.lbl_hw_mode = QLabel(f"Mode: {mode_label}")
+        self.lbl_hw_mode = QLabel()
         color_hex = "#22C55E" if cuda_ok else "#F59E0B"
         self.lbl_hw_mode.setStyleSheet(
             f"color: {color_hex}; font-weight: 600; padding: 0 8px;"
@@ -241,7 +264,6 @@ class MainWindow(QMainWindow):
         self.lbl_version.setStyleSheet("padding: 0 8px;")
         status_bar.addPermanentWidget(self.lbl_hw_mode)
         status_bar.addPermanentWidget(self.lbl_version)
-        status_bar.showMessage("Ready — Open or drop a video file to begin.")
 
     def _connect_signals(self) -> None:
         self.btn_open.clicked.connect(self._on_open_clicked)
@@ -253,6 +275,7 @@ class MainWindow(QMainWindow):
         self.btn_save_preset.clicked.connect(self._on_save_preset)
         self.btn_load_preset.clicked.connect(self._on_load_preset)
         self.btn_about.clicked.connect(self._on_about_clicked)
+        self.combo_language.currentIndexChanged.connect(self._on_language_changed)
         self.btn_export.clicked.connect(self._on_export_clicked)
         self.btn_cancel_export.clicked.connect(self._on_cancel_export)
 
@@ -279,6 +302,104 @@ class MainWindow(QMainWindow):
         self.timeline.frame_seeked.connect(self.seek_to_frame)
         self.timeline.relock_requested.connect(self._on_relock_requested)
 
+    def _on_language_changed(self) -> None:
+        lang = str(self.combo_language.currentData() or "")
+        if lang:
+            set_language(lang, persist=True)
+            self.retranslate_ui()
+
+    def set_language_code(self, lang: str, persist: bool = True) -> None:
+        """Programmatically switch UI language and refresh all views."""
+        active = set_language(lang, persist=persist)
+        idx = self.combo_language.findData(active)
+        if idx >= 0 and self.combo_language.currentIndex() != idx:
+            self.combo_language.blockSignals(True)
+            self.combo_language.setCurrentIndex(idx)
+            self.combo_language.blockSignals(False)
+        self.retranslate_ui()
+
+    def _update_window_title(self) -> None:
+        if self.video_path and self.video_meta is not None:
+            p = Path(self.video_path)
+            self.setWindowTitle(
+                tr(
+                    "app.title_with_video",
+                    app_name=APP_NAME,
+                    filename=p.name,
+                    w=self.video_meta.width,
+                    h=self.video_meta.height,
+                    fps=self.video_meta.fps,
+                )
+            )
+        else:
+            self.setWindowTitle(f"{APP_NAME} v{APP_VERSION}")
+
+    def retranslate_ui(self) -> None:
+        """Refresh all top bar, status bar, inspector, and timeline text & tooltips live."""
+        self._update_window_title()
+
+        self.btn_open.setText(tr("top.open_video"))
+        self.btn_pick_target.setText(tr("top.pick_target"))
+
+        self.lbl_aspect.setText(tr("top.aspect"))
+        self.lbl_aspect.setToolTip(tip("top.aspect"))
+        self.combo_aspect.setToolTip(tip("top.aspect"))
+        self.combo_aspect.blockSignals(True)
+        for i in range(self.combo_aspect.count()):
+            if self.combo_aspect.itemData(i) == "Custom":
+                self.combo_aspect.setItemText(i, tr("top.custom"))
+        self.combo_aspect.blockSignals(False)
+
+        self.lbl_res.setText(tr("top.res"))
+        self.lbl_res.setToolTip(tip("top.res"))
+        self.combo_res.setToolTip(tip("top.res"))
+        self.combo_res.blockSignals(True)
+        for i in range(self.combo_res.count()):
+            if self.combo_res.itemData(i) is None:
+                self.combo_res.setItemText(i, tr("top.custom"))
+        self.combo_res.blockSignals(False)
+
+        self.btn_save_preset.setText(tr("top.save_preset"))
+        self.btn_save_preset.setToolTip(tip("top.save_preset"))
+        self.btn_load_preset.setText(tr("top.load_preset"))
+        self.btn_load_preset.setToolTip(tip("top.load_preset"))
+        self.btn_about.setText(tr("top.about"))
+
+        self.lbl_language.setText(tr("top.language"))
+        self.lbl_language.setToolTip(tip("top.language"))
+        self.combo_language.setToolTip(tip("top.language"))
+
+        self.combo_export_preset.setToolTip(tip("top.quick_codec"))
+        codec_tip_map = {
+            ExportCodec.H264_8BIT.value: "export.codec_h264_8bit",
+            ExportCodec.HEVC_8BIT.value: "export.codec_hevc_8bit",
+            ExportCodec.HEVC_10BIT.value: "export.codec_hevc_10bit",
+            ExportCodec.PRORES_422_PROXY.value: "export.codec_prores_422_proxy",
+            ExportCodec.PRORES_422_LT.value: "export.codec_prores_422_lt",
+            ExportCodec.PRORES_422_STANDARD.value: "export.codec_prores_422_standard",
+            ExportCodec.DNXHR_SQ.value: "export.codec_dnxhr_sq",
+            ExportCodec.DNXHR_HQ.value: "export.codec_dnxhr_hq",
+            ExportCodec.DNXHR_HQX.value: "export.codec_dnxhr_hqx",
+            ExportCodec.AV1.value: "export.codec_av1",
+        }
+        self.combo_export_preset.blockSignals(True)
+        for i in range(self.combo_export_preset.count()):
+            val = str(self.combo_export_preset.itemData(i))
+            if val in codec_tip_map:
+                self.combo_export_preset.setItemData(
+                    i, tip(codec_tip_map[val]), Qt.ItemDataRole.ToolTipRole
+                )
+        self.combo_export_preset.blockSignals(False)
+        self.btn_cancel_export.setText(tr("top.cancel"))
+        self.btn_export.setText(tr("top.export"))
+
+        self.lbl_hw_mode.setText(tr("status.mode", mode=self._hw_mode_label))
+        if self._export_worker is None:
+            self.statusBar().showMessage(tr("status.ready"))
+
+        self.inspector.retranslate_ui()
+        self.timeline.retranslate_ui()
+
     # ------------------------------------------------------------------
     # Drag-and-drop & File Opening
     # ------------------------------------------------------------------
@@ -302,9 +423,9 @@ class MainWindow(QMainWindow):
     def _on_open_clicked(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
             self,
-            "Open Source Video",
+            tr("dialog.open_video_title"),
             "",
-            "Video Files (*.mp4 *.mov *.mkv *.avi *.webm *.m4v);;All Files (*.*)",
+            tr("dialog.video_filter"),
         )
         if path:
             self.load_video(path)
@@ -312,7 +433,11 @@ class MainWindow(QMainWindow):
     def load_video(self, path: str, auto_open_picker: bool = True) -> None:
         p = Path(path)
         if not p.is_file():
-            QMessageBox.warning(self, "File Not Found", f"Video does not exist:\n{path}")
+            QMessageBox.warning(
+                self,
+                tr("dialog.file_not_found_title"),
+                tr("dialog.file_not_found_body", path=path),
+            )
             return
 
         self._stop_playback()
@@ -326,13 +451,17 @@ class MainWindow(QMainWindow):
         try:
             meta = VideoReader.probe(p)
         except Exception as exc:
-            QMessageBox.critical(self, "Video Open Error", f"Failed to probe video:\n{exc}")
+            QMessageBox.critical(
+                self,
+                tr("dialog.video_open_error_title"),
+                tr("dialog.video_open_error_body", err=exc),
+            )
             return
 
         self.video_path = str(p.resolve())
         self.video_meta = meta
         self._proxy_reader = VideoReader(self.video_path)
-        self.setWindowTitle(f"AutoFancam Studio — {p.name} ({meta.width}x{meta.height} @ {meta.fps:.2f}fps)")
+        self._update_window_title()
         self.btn_pick_target.setEnabled(True)
         self.btn_export.setEnabled(False)
         self.timeline.set_track_result(None, meta.frame_count_estimate, meta.fps)
@@ -359,7 +488,7 @@ class MainWindow(QMainWindow):
         if not is_custom_ar and aspect in RESOLUTION_PRESETS:
             for label, w, h in RESOLUTION_PRESETS[aspect]:
                 self.combo_res.addItem(label, (w, h))
-        self.combo_res.addItem("Custom", None)
+        self.combo_res.addItem(tr("top.custom"), None)
         self.combo_res.setCurrentIndex(0)
         self.combo_res.blockSignals(False)
         self._sync_custom_res_visibility()
@@ -732,7 +861,11 @@ class MainWindow(QMainWindow):
         with VideoReader(self.video_path) as vr:
             fdata = vr.read_frame_at_time(pts, proxy_max_dim=None)
         if fdata is None or fdata.bgr is None:
-            QMessageBox.warning(self, "Frame Read Error", "Could not read full-res frame for re-lock.")
+            QMessageBox.warning(
+                self,
+                tr("dialog.frame_read_error_title"),
+                tr("dialog.frame_read_error_body"),
+            )
             return
 
         dlg = ReLockDialog(
@@ -869,16 +1002,18 @@ class MainWindow(QMainWindow):
     def _on_save_preset(self) -> None:
         default_preset = str(get_presets_dir() / "autofancam_preset.json")
         path, _ = QFileDialog.getSaveFileName(
-            self, "Save Studio Preset", default_preset, "JSON Presets (*.json)"
+            self, tr("dialog.save_preset_title"), default_preset, tr("dialog.preset_filter")
         )
         if not path:
             return
         self.get_current_preset().save_json(path)
-        self.preview.show_warning_toast(f"Preset saved: {Path(path).name}", duration_ms=2500)
+        self.preview.show_warning_toast(
+            tr("toast.preset_saved", name=Path(path).name), duration_ms=2500
+        )
 
     def _on_load_preset(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
-            self, "Load Studio Preset", str(get_presets_dir()), "JSON Presets (*.json)"
+            self, tr("dialog.load_preset_title"), str(get_presets_dir()), tr("dialog.preset_filter")
         )
         if not path:
             return
@@ -886,22 +1021,26 @@ class MainWindow(QMainWindow):
             preset = StudioPreset.load_json(path)
             self.apply_preset(preset)
         except Exception as exc:
-            QMessageBox.critical(self, "Preset Load Error", str(exc))
+            QMessageBox.critical(self, tr("dialog.preset_load_error_title"), str(exc))
 
     def _on_about_clicked(self) -> None:
         _, mode_label = safe_cuda_available()
-        ff_path = find_ffmpeg() or "Not found"
-        fp_path = find_ffprobe() or "Not found"
+        not_found = tr("dialog.not_found")
+        ff_path = find_ffmpeg() or not_found
+        fp_path = find_ffprobe() or not_found
         QMessageBox.about(
             self,
-            f"About {APP_NAME}",
-            f"<b>{APP_NAME} v{APP_VERSION}</b><br><br>"
-            f"AI Dual-Lock Fancam Reframing, Color Grading & Export Studio.<br><br>"
-            f"<b>Hardware Mode:</b> {mode_label}<br>"
-            f"<b>FFmpeg:</b> {ff_path}<br>"
-            f"<b>FFprobe:</b> {fp_path}<br>"
-            f"<b>Presets Folder:</b> {get_presets_dir()}<br>"
-            f"<b>Diagnostic Log:</b> {get_log_file()}",
+            tr("dialog.about_title", app_name=APP_NAME),
+            tr(
+                "dialog.about_body",
+                app_name=APP_NAME,
+                version=APP_VERSION,
+                mode=mode_label,
+                ffmpeg=ff_path,
+                ffprobe=fp_path,
+                presets=get_presets_dir(),
+                log=get_log_file(),
+            ),
         )
 
     # ------------------------------------------------------------------
@@ -917,9 +1056,9 @@ class MainWindow(QMainWindow):
         src = Path(self.video_path)
         ext = export_cfg.container_extension()
         default_name = str(src.with_name(f"{src.stem}_fancam{ext}"))
-        flt = "MOV Video (*.mov)" if ext == ".mov" else "MP4 Video (*.mp4)"
+        flt = tr("dialog.mov_filter") if ext == ".mov" else tr("dialog.mp4_filter")
 
-        out_path, _ = QFileDialog.getSaveFileName(self, "Export Fancam", default_name, flt)
+        out_path, _ = QFileDialog.getSaveFileName(self, tr("dialog.export_title"), default_name, flt)
         if not out_path:
             return
 
@@ -928,7 +1067,7 @@ class MainWindow(QMainWindow):
         self.btn_pick_target.setEnabled(False)
         self.export_progress.setValue(0)
         self.export_progress.show()
-        self.lbl_export_eta.setText("Starting export...")
+        self.lbl_export_eta.setText(tr("status.starting_export"))
         self.lbl_export_eta.show()
         self.btn_cancel_export.show()
 
@@ -952,7 +1091,9 @@ class MainWindow(QMainWindow):
         pct = min(100, int(round(100.0 * written / float(max(1, total)))))
         self.export_progress.setValue(pct)
         m, s = divmod(max(0, int(round(eta))), 60)
-        self.lbl_export_eta.setText(f"{pct}% | {fps:.1f} fps | ETA {m:02d}:{s:02d}")
+        self.lbl_export_eta.setText(
+            tr("status.export_progress", pct=pct, fps=fps, m=m, s=s)
+        )
 
     def _reset_export_ui(self) -> None:
         self._export_worker = None
@@ -968,23 +1109,31 @@ class MainWindow(QMainWindow):
         audio_desc = res.audio_mode_used or ("copy" if res.has_audio else "none")
         QMessageBox.information(
             self,
-            "Export Complete",
-            f"Saved: {res.output_path}\n"
-            f"Encoder: {res.encoder_used}  |  {res.width}x{res.height} @ {res.target_fps:.2f}fps\n"
-            f"Frames: {res.cfr_frames_written}  |  Audio: {audio_desc}  |  Time: {res.elapsed_sec:.1f}s",
+            tr("dialog.export_complete_title"),
+            tr(
+                "dialog.export_complete_body",
+                path=res.output_path,
+                encoder=res.encoder_used,
+                w=res.width,
+                h=res.height,
+                fps=res.target_fps,
+                frames=res.cfr_frames_written,
+                audio=audio_desc,
+                elapsed=res.elapsed_sec,
+            ),
         )
 
     def _on_export_cancelled(self) -> None:
         self._reset_export_ui()
-        self.preview.show_warning_toast("Export cancelled.", duration_ms=3000)
+        self.preview.show_warning_toast(tr("toast.export_cancelled"), duration_ms=3000)
 
     def _on_export_fail(self, err: str) -> None:
         self._reset_export_ui()
-        QMessageBox.critical(self, "Export Error", err)
+        QMessageBox.critical(self, tr("dialog.export_error_title"), err)
 
     def _on_cancel_export(self) -> None:
         if self._export_worker is not None:
-            self.lbl_export_eta.setText("Cancelling...")
+            self.lbl_export_eta.setText(tr("status.cancelling"))
             self._export_worker.request_cancel()
 
     # ------------------------------------------------------------------

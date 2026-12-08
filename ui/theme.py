@@ -4,7 +4,7 @@ DARK_STUDIO_QSS = """
 QWidget {
     background-color: #18181B;
     color: #F4F4F5;
-    font-family: "Segoe UI", "Inter", sans-serif;
+    font-family: "Segoe UI", "Microsoft JhengHei UI", "Yu Gothic UI", "Malgun Gothic", "Inter", sans-serif;
     font-size: 12px;
 }
 
@@ -256,5 +256,16 @@ QGroupBox::title {
     subcontrol-origin: margin;
     left: 10px;
     padding: 0 4px;
+}
+
+QToolTip {
+    background-color: #141418;
+    color: #F4F4F5;
+    border: 1px solid #3B82F6;
+    border-radius: 6px;
+    padding: 8px 11px;
+    font-family: "Segoe UI", "Microsoft JhengHei UI", "Yu Gothic UI", "Malgun Gothic", "Inter", sans-serif;
+    font-size: 12px;
+    max-width: 360px;
 }
 """
