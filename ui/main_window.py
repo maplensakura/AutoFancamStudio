@@ -44,7 +44,12 @@ from core.tracker import (
     recompute_smoothing,
     relock_at_frame,
 )
-from core.transform import RESOLUTION_PRESETS, TransformParams
+from core.transform import (
+    RESOLUTION_PRESETS,
+    TrajectoryStabilizationConfig,
+    TransformParams,
+    apply_stabilization_to_track,
+)
 from core.video_io import VideoFrameData, VideoMetadata, VideoReader
 from ui.inspector_panel import InspectorPanel
 from ui.preset_io import StudioPreset
@@ -71,6 +76,7 @@ class MainWindow(QMainWindow):
         self.video_path: str | None = None
         self.video_meta: VideoMetadata | None = None
         self.track_result: TrackResult | None = None
+        self.stabilization_states: list[str] = []
         self.keyframes: list[SampledKeyframe] = []
         self.detector: YOLOPersonDetector | None = None
 
@@ -230,8 +236,8 @@ class MainWindow(QMainWindow):
         self.btn_pick_target.clicked.connect(self._open_target_picker)
         self.combo_aspect.currentIndexChanged.connect(self._on_aspect_changed)
         self.combo_res.currentIndexChanged.connect(self._on_res_changed)
-        self.spin_custom_w.valueChanged.connect(lambda _v: self._render_current_frame())
-        self.spin_custom_h.valueChanged.connect(lambda _v: self._render_current_frame())
+        self.spin_custom_w.valueChanged.connect(lambda _v: self._on_framing_changed())
+        self.spin_custom_h.valueChanged.connect(lambda _v: self._on_framing_changed())
         self.btn_save_preset.clicked.connect(self._on_save_preset)
         self.btn_load_preset.clicked.connect(self._on_load_preset)
         self.btn_about.clicked.connect(self._on_about_clicked)
@@ -247,7 +253,7 @@ class MainWindow(QMainWindow):
         self.preview.watermark_dragged.connect(self.inspector.set_custom_watermark_pos)
         self.preview.compare_changed.connect(lambda _b: self._render_current_frame())
 
-        self.inspector.framing_changed.connect(self._render_current_frame)
+        self.inspector.framing_changed.connect(self._on_framing_changed)
         self.inspector.smoothing_changed.connect(self._on_smoothing_changed)
         self.inspector.color_changed.connect(self._render_current_frame)
         self.inspector.watermark_changed.connect(self._render_current_frame)
@@ -298,6 +304,7 @@ class MainWindow(QMainWindow):
         self._close_proxy_reader()
         self._frame_cache.clear()
         self.track_result = None
+        self.stabilization_states = []
         self.keyframes = []
         self._current_frame_idx = 0
 
@@ -351,7 +358,7 @@ class MainWindow(QMainWindow):
     def _on_aspect_changed(self) -> None:
         ar = str(self.combo_aspect.currentData())
         self._populate_resolutions(ar)
-        self._render_current_frame()
+        self._on_framing_changed()
 
     def _on_res_changed(self) -> None:
         data = self.combo_res.currentData()
@@ -363,7 +370,7 @@ class MainWindow(QMainWindow):
             self.spin_custom_w.blockSignals(False)
             self.spin_custom_h.blockSignals(False)
         self._sync_custom_res_visibility()
-        self._render_current_frame()
+        self._on_framing_changed()
 
     def get_output_resolution(self) -> tuple[int, int]:
         data = self.combo_res.currentData()
@@ -421,6 +428,11 @@ class MainWindow(QMainWindow):
         self.inspector.sl_deadzone.set_value(
             track_result.config.deadzone_ratio * 100.0, emit=False
         )
+        if self.inspector.get_stabilization_config().is_active():
+            self._recompute_trajectory()
+        else:
+            setattr(self.track_result, "stabilization_states", [])
+            self.stabilization_states = []
         self.timeline.set_track_result(
             track_result,
             len(track_result.frames),
@@ -429,14 +441,36 @@ class MainWindow(QMainWindow):
         self.btn_export.setEnabled(True)
         self.seek_to_frame(0)
 
-    def _on_smoothing_changed(self) -> None:
+    def _recompute_trajectory(self) -> None:
         if self.track_result is None:
+            self.stabilization_states = []
             return
         recompute_smoothing(
             self.track_result,
             one_euro_min_cutoff=self.inspector.sl_smooth_cutoff.value(),
             deadzone_ratio=self.inspector.sl_deadzone.value() / 100.0,
         )
+        stab_cfg = self.inspector.get_stabilization_config()
+        if stab_cfg.is_active():
+            res = apply_stabilization_to_track(
+                self.track_result,
+                self.get_transform_params(),
+                stab_cfg,
+            )
+            self.stabilization_states = res.states if res is not None else []
+        else:
+            setattr(self.track_result, "stabilization_states", [])
+            self.stabilization_states = []
+
+    def _on_framing_changed(self) -> None:
+        if self.track_result is not None and self.inspector.get_stabilization_config().is_active():
+            self._recompute_trajectory()
+        self._render_current_frame()
+
+    def _on_smoothing_changed(self) -> None:
+        if self.track_result is None:
+            return
+        self._recompute_trajectory()
         self._render_current_frame()
 
     # ------------------------------------------------------------------
@@ -625,6 +659,8 @@ class MainWindow(QMainWindow):
                 new_center=dlg.selected_center,
                 new_bbox=dlg.selected_bbox,
             )
+            if self.inspector.get_stabilization_config().is_active():
+                self._recompute_trajectory()
             self.timeline.set_track_result(
                 self.track_result,
                 len(self.track_result.frames),
@@ -638,6 +674,7 @@ class MainWindow(QMainWindow):
 
     def get_current_preset(self) -> StudioPreset:
         w, h = self.get_output_resolution()
+        stab = self.inspector.get_stabilization_config()
         return StudioPreset(
             aspect_ratio=str(self.combo_aspect.currentData()),
             output_width=w,
@@ -648,6 +685,10 @@ class MainWindow(QMainWindow):
             headroom_y=self.inspector.sl_headroom_y.value(),
             one_euro_min_cutoff=self.inspector.sl_smooth_cutoff.value(),
             deadzone_ratio=self.inspector.sl_deadzone.value() / 100.0,
+            stationary_lock_enabled=stab.stationary_lock,
+            stationary_deadzone_width=stab.deadzone_width_ratio,
+            anchor_mode=stab.anchor_mode,
+            vertical_lock_enabled=stab.vertical_lock,
             color=self.inspector.get_color_params(),
             watermark=self.inspector.get_watermark_config(),
             export_preset=str(self.combo_export_preset.currentData()),
@@ -679,6 +720,15 @@ class MainWindow(QMainWindow):
         self.inspector.sl_headroom_y.set_value(preset.headroom_y, emit=False)
         self.inspector.sl_smooth_cutoff.set_value(preset.one_euro_min_cutoff, emit=False)
         self.inspector.sl_deadzone.set_value(preset.deadzone_ratio * 100.0, emit=False)
+        self.inspector.set_stabilization_config(
+            TrajectoryStabilizationConfig(
+                stationary_lock=preset.stationary_lock_enabled,
+                deadzone_width_ratio=preset.stationary_deadzone_width,
+                anchor_mode=preset.anchor_mode,
+                vertical_lock=preset.vertical_lock_enabled,
+            ),
+            emit=False,
+        )
         self.inspector.set_color_params(preset.color)
         self.inspector.set_watermark_config(preset.watermark)
 

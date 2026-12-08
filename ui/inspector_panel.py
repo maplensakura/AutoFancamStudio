@@ -9,6 +9,7 @@ from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QCheckBox,
     QColorDialog,
+    QComboBox,
     QDoubleSpinBox,
     QFileDialog,
     QFrame,
@@ -26,6 +27,11 @@ from PySide6.QtWidgets import (
 )
 
 from core.color_grade import ColorGradeParams
+from core.transform import (
+    ANCHOR_BBOX_CENTER,
+    ANCHOR_SMART_CORE,
+    TrajectoryStabilizationConfig,
+)
 from core.watermark import WatermarkConfig
 
 
@@ -163,25 +169,88 @@ class InspectorPanel(QFrame):
         self.sl_zoom = PrecisionSliderRow("Zoom", 1.00, 3.00, 1.00, step=0.01, decimals=2, suffix="x")
         self.sl_rotate = PrecisionSliderRow("Rotation", -15.0, 15.0, 0.0, step=0.1, decimals=1, suffix="°")
         self.sl_headroom_y = PrecisionSliderRow("Headroom / Vertical", -0.40, 0.40, 0.08, step=0.01, decimals=2)
+        self.sl_headroom_y.setToolTip(
+            "Vertical framing offset. When Vertical Lock is ON, default 0.08 keeps head near top 20% (15%-25%)."
+        )
         self.sl_headroom_x = PrecisionSliderRow("Horizontal Offset", -0.40, 0.40, 0.00, step=0.01, decimals=2)
         for s in (self.sl_zoom, self.sl_rotate, self.sl_headroom_y, self.sl_headroom_x):
             s.value_changed.connect(lambda _v: self.framing_changed.emit())
             cl.addWidget(s)
         lay.addWidget(gb_cam)
 
-        gb_sm = QGroupBox("Camera Smoothing (One-Euro + Deadzone)")
+        gb_sm = QGroupBox("Camera Smoothing (One-Euro + Micro-Deadzone)")
         sl = QVBoxLayout(gb_sm)
         self.sl_smooth_cutoff = PrecisionSliderRow(
             "Smoothness (Cutoff Hz)", 0.10, 3.00, 0.45, step=0.05, decimals=2, suffix=" Hz"
         )
         self.sl_deadzone = PrecisionSliderRow(
-            "Deadzone Radius (%)", 0.0, 8.0, 1.8, step=0.1, decimals=1, suffix="%"
+            "One-Euro Micro-Deadzone (%)", 0.0, 8.0, 1.8, step=0.1, decimals=1, suffix="%"
+        )
+        self.sl_deadzone.setToolTip(
+            "v1 per-frame micro-deadzone for One-Euro filter (separate from Stationary Lock Deadzone Width below)."
         )
         self.sl_smooth_cutoff.value_changed.connect(lambda _v: self.smoothing_changed.emit())
         self.sl_deadzone.value_changed.connect(lambda _v: self.smoothing_changed.emit())
         sl.addWidget(self.sl_smooth_cutoff)
         sl.addWidget(self.sl_deadzone)
         lay.addWidget(gb_sm)
+
+        gb_lock = QGroupBox("Stationary Lock & Y-Damping")
+        ll = QVBoxLayout(gb_lock)
+        self.chk_stationary_lock = QCheckBox("Stationary Lock (Anti-Sway / Tripod Mode)")
+        self.chk_stationary_lock.setChecked(False)
+        self.chk_stationary_lock.setToolTip(
+            "Offline dual-state lookahead lock: holds camera rock-steady during in-place movement "
+            "and smoothly transitions with an S-curve when the subject moves."
+        )
+        self.chk_stationary_lock.toggled.connect(self._on_stabilization_toggled)
+        ll.addWidget(self.chk_stationary_lock)
+
+        self.sl_lock_deadzone = PrecisionSliderRow(
+            "Lock Deadzone Width (% Crop)", 4.0, 20.0, 10.0, step=0.5, decimals=1, suffix="%"
+        )
+        self.sl_lock_deadzone.setToolTip(
+            "Horizontal deadzone width (% of crop width) for Stationary Lock: Tight (4-8%), Normal (9-13%), Tripod (14-20%)."
+        )
+        self.sl_lock_deadzone.value_changed.connect(self._on_lock_deadzone_changed)
+        ll.addWidget(self.sl_lock_deadzone)
+
+        self.lbl_lock_deadzone_tag = QLabel()
+        self.lbl_lock_deadzone_tag.setObjectName("MutedLabel")
+        self.lbl_lock_deadzone_tag.setWordWrap(True)
+        ll.addWidget(self.lbl_lock_deadzone_tag)
+
+        anchor_row = QHBoxLayout()
+        anchor_row.setContentsMargins(0, 2, 0, 2)
+        self.lbl_anchor_mode = QLabel("Anchor Mode:")
+        self.combo_anchor_mode = QComboBox()
+        self.combo_anchor_mode.addItem("Smart Core (Anti-Arm-Sway)", ANCHOR_SMART_CORE)
+        self.combo_anchor_mode.addItem("Standard BBox Center", ANCHOR_BBOX_CENTER)
+        self.combo_anchor_mode.setToolTip(
+            "Smart Core uses width-clamped rolling-median torso anchoring so waving arms do not pull the camera."
+        )
+        self.combo_anchor_mode.currentIndexChanged.connect(lambda _i: self.smoothing_changed.emit())
+        anchor_row.addWidget(self.lbl_anchor_mode)
+        anchor_row.addWidget(self.combo_anchor_mode, 1)
+        ll.addLayout(anchor_row)
+
+        self.chk_vertical_lock = QCheckBox("Vertical Lock / Heavy Y-Damping")
+        self.chk_vertical_lock.setChecked(False)
+        self.chk_vertical_lock.setToolTip(
+            "Heavily damps vertical bounce/jump jitter and anchors head near top 15%-25%. "
+            "Adjust vertical framing using the Headroom / Vertical slider above."
+        )
+        self.chk_vertical_lock.toggled.connect(self._on_stabilization_toggled)
+        ll.addWidget(self.chk_vertical_lock)
+
+        self.lbl_vlock_hint = QLabel("Headroom uses 'Headroom / Vertical' above (0.08 ≈ 20% top).")
+        self.lbl_vlock_hint.setObjectName("MutedLabel")
+        self.lbl_vlock_hint.setWordWrap(True)
+        ll.addWidget(self.lbl_vlock_hint)
+
+        self._update_lock_deadzone_tag(10.0)
+        self._sync_stabilization_enabled()
+        lay.addWidget(gb_lock)
 
         btn_reset = QPushButton("Reset Framing")
         btn_reset.clicked.connect(self.reset_framing)
@@ -364,6 +433,65 @@ class InspectorPanel(QFrame):
             self.btn_wb_eyedropper.setChecked(active)
             self.btn_wb_eyedropper.blockSignals(False)
 
+    def _update_lock_deadzone_tag(self, pct: float) -> None:
+        if pct <= 8.0:
+            zone = "Tight"
+        elif pct <= 13.5:
+            zone = "Normal"
+        else:
+            zone = "Tripod"
+        self.lbl_lock_deadzone_tag.setText(
+            f"Mode: {zone} ({pct:.1f}%)  [Tight 4–8% · Normal 9–13% · Tripod 14–20%]"
+        )
+
+    def _sync_stabilization_enabled(self) -> None:
+        lock_on = self.chk_stationary_lock.isChecked()
+        vlock_on = self.chk_vertical_lock.isChecked()
+        self.sl_lock_deadzone.setEnabled(lock_on)
+        self.lbl_lock_deadzone_tag.setEnabled(lock_on)
+        self.lbl_anchor_mode.setEnabled(lock_on or vlock_on)
+        self.combo_anchor_mode.setEnabled(lock_on or vlock_on)
+        self.lbl_vlock_hint.setEnabled(vlock_on)
+
+    def _on_stabilization_toggled(self, _checked: bool) -> None:
+        self._sync_stabilization_enabled()
+        self.smoothing_changed.emit()
+
+    def _on_lock_deadzone_changed(self, val: float) -> None:
+        self._update_lock_deadzone_tag(val)
+        self.smoothing_changed.emit()
+
+    def get_stabilization_config(self) -> TrajectoryStabilizationConfig:
+        anchor = str(self.combo_anchor_mode.currentData() or ANCHOR_SMART_CORE)
+        return TrajectoryStabilizationConfig(
+            stationary_lock=self.chk_stationary_lock.isChecked(),
+            deadzone_width_ratio=self.sl_lock_deadzone.value() / 100.0,
+            anchor_mode=anchor,
+            vertical_lock=self.chk_vertical_lock.isChecked(),
+        )
+
+    def set_stabilization_config(
+        self, cfg: TrajectoryStabilizationConfig, emit: bool = False
+    ) -> None:
+        self.chk_stationary_lock.blockSignals(True)
+        self.chk_vertical_lock.blockSignals(True)
+        self.combo_anchor_mode.blockSignals(True)
+
+        self.chk_stationary_lock.setChecked(bool(cfg.stationary_lock))
+        dz_pct = max(4.0, min(20.0, float(cfg.deadzone_width_ratio) * 100.0))
+        self.sl_lock_deadzone.set_value(dz_pct, emit=False)
+        self._update_lock_deadzone_tag(dz_pct)
+        idx = self.combo_anchor_mode.findData(cfg.anchor_mode)
+        self.combo_anchor_mode.setCurrentIndex(idx if idx >= 0 else 0)
+        self.chk_vertical_lock.setChecked(bool(cfg.vertical_lock))
+
+        self.chk_stationary_lock.blockSignals(False)
+        self.chk_vertical_lock.blockSignals(False)
+        self.combo_anchor_mode.blockSignals(False)
+        self._sync_stabilization_enabled()
+        if emit:
+            self.smoothing_changed.emit()
+
     def reset_framing(self) -> None:
         self.sl_zoom.set_value(1.00, emit=False)
         self.sl_rotate.set_value(0.0, emit=False)
@@ -371,6 +499,7 @@ class InspectorPanel(QFrame):
         self.sl_headroom_x.set_value(0.00, emit=False)
         self.sl_smooth_cutoff.set_value(0.45, emit=False)
         self.sl_deadzone.set_value(1.8, emit=False)
+        self.set_stabilization_config(TrajectoryStabilizationConfig(), emit=False)
         self.framing_changed.emit()
         self.smoothing_changed.emit()
 

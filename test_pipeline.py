@@ -34,9 +34,22 @@ from core.tracker import (
     TrackerConfig,
     resolve_detect_stride,
 )
-from core.transform import ASPECT_PRESETS, TransformParams, transform_frame
+from core.transform import (
+    ANCHOR_BBOX_CENTER,
+    ANCHOR_SMART_CORE,
+    ASPECT_PRESETS,
+    STABILIZATION_FOLLOWING,
+    STABILIZATION_LOCKED,
+    TrajectoryStabilizationConfig,
+    TransformParams,
+    apply_stabilization_to_track,
+    compute_clamped_affine,
+    solve_stabilized_trajectory,
+    transform_frame,
+)
 from core.video_io import FFmpegProxyReader, VideoReader
 from core.watermark import WatermarkConfig, WatermarkRenderer
+from ui.preset_io import StudioPreset
 
 
 # ---------------------------------------------------------------------------
@@ -264,6 +277,262 @@ def _create_test_png_logo(path: Path) -> Path:
 # ---------------------------------------------------------------------------
 # Self-Test Suite
 # ---------------------------------------------------------------------------
+
+
+def run_phase1_stabilization_tests() -> None:
+    """Verify Phase 1 Stationary Lock, Smart Core Anchor, Y-Damping, and v1 parity."""
+    print("\n[Phase 1] Running Stationary Lock, Smart Core, Y-Damping & v1 parity tests...")
+    src_w, src_h, fps = 1920, 1080, 30.0
+    tp = TransformParams.from_aspect("9:16", zoom=1.0, rotation_deg=0.0, headroom_y=0.08)
+
+    # 1) Legacy v1 StudioPreset backward compatibility & round-trip
+    legacy_v1_dict = {
+        "aspect_ratio": "9:16",
+        "output_width": 1080,
+        "output_height": 1920,
+        "zoom": 1.25,
+        "rotation_deg": -2.5,
+        "headroom_x": 0.02,
+        "headroom_y": 0.10,
+        "one_euro_min_cutoff": 0.55,
+        "deadzone_ratio": 0.02,
+        "color": {"exposure": 0.15},
+        "watermark": {"enabled": False},
+        "export_preset": ExportPreset.HEVC_NEAR_LOSSLESS.value,
+    }
+    p_v1 = StudioPreset.from_dict(legacy_v1_dict)
+    assert p_v1.stationary_lock_enabled is False
+    assert p_v1.vertical_lock_enabled is False
+    assert abs(p_v1.stationary_deadzone_width - 0.10) < 1e-6
+    assert p_v1.anchor_mode == ANCHOR_SMART_CORE
+    assert abs(p_v1.zoom - 1.25) < 1e-6 and abs(p_v1.headroom_y - 0.10) < 1e-6
+
+    p_v2 = StudioPreset(
+        stationary_lock_enabled=True,
+        stationary_deadzone_width=0.14,
+        anchor_mode=ANCHOR_BBOX_CENTER,
+        vertical_lock_enabled=True,
+    )
+    p_v2_rt = StudioPreset.from_dict(p_v2.to_dict())
+    assert p_v2_rt.stationary_lock_enabled is True
+    assert abs(p_v2_rt.stationary_deadzone_width - 0.14) < 1e-6
+    assert p_v2_rt.anchor_mode == ANCHOR_BBOX_CENTER
+    assert p_v2_rt.vertical_lock_enabled is True
+
+    # 2) Disabled switches => exact bit-for-bit v1 parity (0.0 error)
+    n_seq = 180
+    pts_seq = [i / fps for i in range(n_seq)]
+    raw_seq: list[tuple[float, float]] = []
+    smooth_seq: list[tuple[float, float]] = []
+    bboxes_seq: list[tuple[float, float, float, float] | None] = []
+    for i in range(n_seq):
+        t = pts_seq[i]
+        if i < 60:
+            x = 800.0 + 16.0 * math.sin(2.0 * math.pi * 1.5 * t)
+        elif i < 105:
+            frac = (i - 60) / 45.0
+            x = 800.0 + 450.0 * frac
+        else:
+            x = 1250.0 + 15.0 * math.sin(2.0 * math.pi * 1.8 * t)
+        y = 540.0 + 10.0 * math.sin(2.0 * math.pi * 1.0 * t)
+        raw_seq.append((x, y))
+        smooth_seq.append((x + 1.5, y - 0.5))
+        bboxes_seq.append((x - 60.0, y - 200.0, x + 60.0, y + 200.0))
+
+    off_res = solve_stabilized_trajectory(
+        raw_centers=raw_seq,
+        smoothed_centers=smooth_seq,
+        bboxes=bboxes_seq,
+        pts=pts_seq,
+        src_w=src_w,
+        src_h=src_h,
+        params=tp,
+        config=TrajectoryStabilizationConfig(stationary_lock=False, vertical_lock=False),
+        fps=fps,
+    )
+    max_off_diff = max(
+        max(abs(a[0] - b[0]), abs(a[1] - b[1])) for a, b in zip(off_res.centers, smooth_seq)
+    )
+    assert max_off_diff == 0.0, f"Expected exact v1 parity when OFF, got diff={max_off_diff}"
+
+    # 3) Stationary Lock ON: tripod lock during sway, FOLLOWING during travel, smooth S-curve
+    on_cfg = TrajectoryStabilizationConfig(
+        stationary_lock=True,
+        deadzone_width_ratio=0.10,
+        anchor_mode=ANCHOR_SMART_CORE,
+        vertical_lock=False,
+    )
+    on_res = solve_stabilized_trajectory(
+        raw_centers=raw_seq,
+        smoothed_centers=smooth_seq,
+        bboxes=bboxes_seq,
+        pts=pts_seq,
+        src_w=src_w,
+        src_h=src_h,
+        params=tp,
+        config=on_cfg,
+        fps=fps,
+    )
+    assert len(on_res.states) == n_seq
+    assert all(s == STABILIZATION_LOCKED for s in on_res.states[15:45]), (
+        f"Expected initial stationary segment LOCKED, got {set(on_res.states[15:45])}"
+    )
+    assert all(s == STABILIZATION_FOLLOWING for s in on_res.states[72:95]), (
+        f"Expected travel segment FOLLOWING, got {set(on_res.states[72:95])}"
+    )
+    assert all(s == STABILIZATION_LOCKED for s in on_res.states[125:165]), (
+        f"Expected final stationary segment LOCKED, got {set(on_res.states[125:165])}"
+    )
+    lock1_xs = np.array([on_res.centers[i][0] for i in range(15, 45)])
+    lock2_xs = np.array([on_res.centers[i][0] for i in range(125, 165)])
+    assert float(lock1_xs.std()) < 1e-6 and abs(float(lock1_xs.mean()) - 800.0) < 12.0, (
+        f"First locked segment not steady: mean={lock1_xs.mean():.2f}, std={lock1_xs.std():.4f}"
+    )
+    assert float(lock2_xs.std()) < 1e-6 and abs(float(lock2_xs.mean()) - 1250.0) < 12.0, (
+        f"Second locked segment not steady: mean={lock2_xs.mean():.2f}, std={lock2_xs.std():.4f}"
+    )
+    # Check smooth S-curve (no sudden single-frame jump > 35px)
+    xs_all = np.array([c[0] for c in on_res.centers])
+    max_step = float(np.max(np.abs(np.diff(xs_all))))
+    assert max_step < 35.0, f"Discontinuous jump detected in S-curve transition: max_step={max_step:.2f}px"
+    # Vertical lock OFF => Y stays strictly equal to v1 smoothed_center Y
+    max_y_diff = max(abs(on_res.centers[i][1] - smooth_seq[i][1]) for i in range(n_seq))
+    assert max_y_diff == 0.0, f"Y axis altered while vertical_lock=False: diff={max_y_diff}"
+
+    # 4) 10% safety boundary immediate unlock when subject sprints toward crop edge
+    n_edge = 120
+    pts_edge = [i / fps for i in range(n_edge)]
+    raw_edge: list[tuple[float, float]] = []
+    bb_edge: list[tuple[float, float, float, float] | None] = []
+    for i in range(n_edge):
+        if i < 55:
+            x = 960.0 + 8.0 * math.sin(i * 0.3)
+        elif i < 70:
+            x = 960.0 + (i - 55) * 26.0  # Rapid dash +390px right
+        else:
+            x = 1350.0 + 6.0 * math.sin(i * 0.3)
+        raw_edge.append((x, 540.0))
+        bb_edge.append((x - 55.0, 340.0, x + 55.0, 740.0))
+
+    edge_res = solve_stabilized_trajectory(
+        raw_centers=raw_edge,
+        smoothed_centers=raw_edge,
+        bboxes=bb_edge,
+        pts=pts_edge,
+        src_w=src_w,
+        src_h=src_h,
+        params=tp,
+        config=TrajectoryStabilizationConfig(stationary_lock=True, deadzone_width_ratio=0.14),
+        fps=fps,
+    )
+    assert all(s == STABILIZATION_LOCKED for s in edge_res.states[10:40])
+    assert any(s == STABILIZATION_FOLLOWING for s in edge_res.states[55:75]), (
+        "Expected immediate unlock into FOLLOWING during sprint toward edge"
+    )
+    # Verify subject anchor never enters outer 10% crop margin on any frame
+    safe_limit = 0.40 * edge_res.crop_width + 1.0
+    for i in range(n_edge):
+        _, info = compute_clamped_affine(src_w, src_h, edge_res.centers[i], tp)
+        dist = abs(edge_res.anchor_centers[i][0] - info["clamped_cx"])
+        assert dist <= safe_limit, (
+            f"Safety boundary breached at frame {i}: dist={dist:.1f}px > {safe_limit:.1f}px"
+        )
+
+    # 5) Smart Core (Anti-Arm-Sway) vs Standard BBox Center
+    n_arm = 90
+    pts_arm = [i / fps for i in range(n_arm)]
+    raw_arm: list[tuple[float, float]] = []
+    bb_arm: list[tuple[float, float, float, float] | None] = []
+    for i in range(n_arm):
+        if 35 <= i <= 50:
+            # Right arm extends +120px right -> bbox center shifts +60px
+            bb = (900.0, 300.0, 1140.0, 740.0)
+        else:
+            bb = (900.0, 300.0, 1020.0, 740.0)
+        cx = 0.5 * (bb[0] + bb[2])
+        raw_arm.append((cx, 520.0))
+        bb_arm.append(bb)
+
+    sc_res = solve_stabilized_trajectory(
+        raw_centers=raw_arm,
+        smoothed_centers=raw_arm,
+        bboxes=bb_arm,
+        pts=pts_arm,
+        src_w=src_w,
+        src_h=src_h,
+        params=tp,
+        config=TrajectoryStabilizationConfig(stationary_lock=True, anchor_mode=ANCHOR_SMART_CORE),
+        fps=fps,
+    )
+    bc_res = solve_stabilized_trajectory(
+        raw_centers=raw_arm,
+        smoothed_centers=raw_arm,
+        bboxes=bb_arm,
+        pts=pts_arm,
+        src_w=src_w,
+        src_h=src_h,
+        params=tp,
+        config=TrajectoryStabilizationConfig(stationary_lock=True, anchor_mode=ANCHOR_BBOX_CENTER),
+        fps=fps,
+    )
+    sc_max_dev = max(abs(c[0] - 960.0) for c in sc_res.anchor_centers)
+    bc_max_dev = max(abs(c[0] - 960.0) for c in bc_res.anchor_centers)
+    assert bc_max_dev >= 59.0 and sc_max_dev < 5.0, (
+        f"Smart Core failed anti-arm-sway check: smart_core={sc_max_dev:.2f}px, bbox_center={bc_max_dev:.2f}px"
+    )
+
+    # 6) Vertical Lock / Heavy Y-Damping + reused headroom_y + zero black corners
+    n_y = 120
+    pts_y = [i / fps for i in range(n_y)]
+    raw_y: list[tuple[float, float]] = []
+    bb_y: list[tuple[float, float, float, float] | None] = []
+    by1_list: list[float] = []
+    for i in range(n_y):
+        t = pts_y[i]
+        by1 = 230.0 + 35.0 * math.sin(2.0 * math.pi * 2.5 * t)
+        by1_list.append(by1)
+        bb = (900.0, by1, 1020.0, by1 + 420.0)
+        raw_y.append((960.0, by1 + 210.0))
+        bb_y.append(bb)
+
+    vlock_res = solve_stabilized_trajectory(
+        raw_centers=raw_y,
+        smoothed_centers=raw_y,
+        bboxes=bb_y,
+        pts=pts_y,
+        src_w=src_w,
+        src_h=src_h,
+        params=tp,
+        config=TrajectoryStabilizationConfig(stationary_lock=True, vertical_lock=True),
+        fps=fps,
+    )
+    raw_y_std = float(np.std(by1_list))
+    damped_y_std = float(np.std([c[1] for c in vlock_res.centers]))
+    assert damped_y_std < raw_y_std * 0.20, (
+        f"Vertical Lock damping insufficient: raw_std={raw_y_std:.2f}px, damped_std={damped_y_std:.2f}px"
+    )
+    # Check head-top lands within 15%-25% from top of output crop when headroom_y=0.08
+    head_ratios = []
+    for i in range(n_y):
+        _, info = compute_clamped_affine(src_w, src_h, vlock_res.centers[i], tp)
+        crop_top = info["clamped_cy"] - 0.5 * vlock_res.crop_height
+        head_ratios.append((by1_list[i] - crop_top) / vlock_res.crop_height)
+    mean_head_ratio = float(np.mean(head_ratios))
+    assert 0.15 <= mean_head_ratio <= 0.25, (
+        f"Expected mean head top ratio in [0.15, 0.25], got {mean_head_ratio:.3f}"
+    )
+
+    # Zero black corners check on stabilized trajectory
+    white = np.full((src_h, src_w, 3), 255, dtype=np.uint8)
+    for idx in (0, 30, 60, 90, 119):
+        warped = transform_frame(white, vlock_res.centers[idx], tp, border_mode=cv2.BORDER_CONSTANT)
+        assert int(warped.min()) >= 200, f"Black corner detected at stabilized frame {idx}"
+
+    print(
+        f"    OK [Phase 1]: v1_off_diff={max_off_diff:.1f}, lock_std={lock1_xs.std():.4f}, "
+        f"smart_core_err={sc_max_dev:.2f}px (vs {bc_max_dev:.1f}px), "
+        f"y_std={raw_y_std:.1f}->{damped_y_std:.2f}px, head_top={mean_head_ratio * 100:.1f}%."
+    )
 
 
 def run_self_test() -> int:
@@ -728,6 +997,18 @@ def run_self_test() -> int:
                     f"Black/dark corner detected (min={min_px}) for rot={rot}, zoom={zoom}, ctr={ctr}"
                 )
     print("    OK: Zero black corners across all tested rotations, zooms, and edge centers.")
+    run_phase1_stabilization_tests()
+
+    # Verify apply_stabilization_to_track leaves real track_res untouched when OFF
+    orig_centers = [tf.smoothed_center for tf in track_res.frames]
+    apply_stabilization_to_track(
+        track_res,
+        TransformParams.from_aspect("9:16"),
+        TrajectoryStabilizationConfig(stationary_lock=False, vertical_lock=False),
+    )
+    assert [tf.smoothed_center for tf in track_res.frames] == orig_centers, (
+        "apply_stabilization_to_track mutated TrackResult when switches are OFF"
+    )
 
     # ------------------------------------------------------------------
     # 6. Watermark PNG Alpha + Text + JSON Preset Roundtrip
@@ -1105,6 +1386,11 @@ def run_video_pipeline(args: argparse.Namespace) -> int:
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="AutoFancam Studio Phase 1 Pipeline CLI")
     p.add_argument("--self-test", action="store_true", help="Run full automated self-test suite")
+    p.add_argument(
+        "--test-phase1",
+        action="store_true",
+        help="Run Phase 1 Stationary Lock & Y-Damping unit tests only",
+    )
     p.add_argument("--video", type=str, help="Input video path")
     p.add_argument("--output", type=str, help="Output video path")
     p.add_argument("--samples", type=int, default=12, help="Number of keyframes (5-20, default 12)")
@@ -1157,6 +1443,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
 def main() -> int:
     parser = build_arg_parser()
     args = parser.parse_args()
+    if args.test_phase1:
+        run_phase1_stabilization_tests()
+        print("\nPHASE 1 STABILIZATION TESTS PASSED.")
+        return 0
     if args.self_test:
         return run_self_test()
     if args.video:

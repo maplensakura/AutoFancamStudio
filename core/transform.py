@@ -1,13 +1,20 @@
-"""Single-pass sub-pixel reframing transform with zero-black-corner boundary clamping."""
+"""Single-pass sub-pixel reframing transform with zero-black-corner clamping and offline trajectory stabilization."""
 
 from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Sequence
 
 import cv2
 import numpy as np
+
+
+STABILIZATION_LOCKED = "LOCKED"
+STABILIZATION_FOLLOWING = "FOLLOWING"
+
+ANCHOR_SMART_CORE = "smart_core"
+ANCHOR_BBOX_CENTER = "bbox_center"
 
 
 ASPECT_PRESETS: dict[str, tuple[int, int]] = {
@@ -201,3 +208,526 @@ def affine_to_torch_theta(
         dtype=np.float64,
     )
     return (n_src @ m_inv @ n_dst_inv)[:2, :].astype(np.float32)
+
+
+# ---------------------------------------------------------------------------
+# Phase 1: Offline Dual-State Trajectory Stabilization & Heavy Y-Damping
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class TrajectoryStabilizationConfig:
+    """Configuration for offline Stationary Lock (tripod mode) and heavy Y-axis damping."""
+
+    stationary_lock: bool = False
+    deadzone_width_ratio: float = 0.10  # 0.04..0.20 of crop width
+    anchor_mode: str = ANCHOR_SMART_CORE  # "smart_core" | "bbox_center"
+    vertical_lock: bool = False
+    # Non-causal lookahead solver tuning parameters
+    window_sec: float = 1.0  # Sliding window (~0.8s-1.2s)
+    transition_sec: float = 0.42  # S-curve transition (~0.35s-0.5s)
+    safety_margin_ratio: float = 0.10  # Unlock when core nears 10% of crop edge
+    min_lock_sec: float = 0.25  # Suppress tiny lock flickers
+    y_damping_window_sec: float = 1.6  # Heavy non-causal Y damping window
+    y_head_top_base_ratio: float = 0.12  # Combined with v1 headroom_y (0.08 -> 20% top)
+
+    def is_active(self) -> bool:
+        return bool(self.stationary_lock or self.vertical_lock)
+
+
+@dataclass
+class TrajectorySolveResult:
+    """Output of the offline dual-state stabilization solver."""
+
+    centers: list[tuple[float, float]]
+    states: list[str]
+    anchor_centers: list[tuple[float, float]]
+    crop_width: float
+    crop_height: float
+
+
+def compute_crop_dimensions(
+    src_w: int,
+    src_h: int,
+    params: TransformParams,
+) -> tuple[float, float, float, float, float, float]:
+    """Return (crop_w, crop_h, min_cx, max_cx, min_cy, max_cy) matching compute_clamped_affine."""
+    if src_w <= 2 or src_h <= 2:
+        raise ValueError(f"Invalid source dimensions: {src_w}x{src_h}")
+
+    w_out = max(2, int(params.output_width))
+    h_out = max(2, int(params.output_height))
+    zoom = max(0.25, float(params.zoom))
+    theta = math.radians(float(params.rotation_deg))
+    abs_cos = abs(math.cos(theta))
+    abs_sin = abs(math.sin(theta))
+
+    margin = 0.5 if (src_w > 4 and src_h > 4) else 0.0
+    avail_w = float(src_w - 1) - 2.0 * margin
+    avail_h = float(src_h - 1) - 2.0 * margin
+
+    s_base = min(avail_w / float(w_out), avail_h / float(h_out))
+    denom_w = w_out * abs_cos + h_out * abs_sin
+    denom_h = w_out * abs_sin + h_out * abs_cos
+    s_max = min(avail_w / max(1e-6, denom_w), avail_h / max(1e-6, denom_h))
+
+    s = max(1e-4, min(s_base / zoom, s_max))
+    crop_w = s * float(w_out)
+    crop_h = s * float(h_out)
+
+    ex = 0.5 * s * denom_w
+    ey = 0.5 * s * denom_h
+    min_cx = margin + ex
+    max_cx = (float(src_w - 1) - margin) - ex
+    min_cy = margin + ey
+    max_cy = (float(src_h - 1) - margin) - ey
+    return crop_w, crop_h, min_cx, max_cx, min_cy, max_cy
+
+
+def _rolling_percentile_1d(arr: np.ndarray, window: int, q: float = 50.0) -> np.ndarray:
+    """Fast symmetric (non-causal) rolling percentile with reflection padding."""
+    n = len(arr)
+    if n == 0 or window <= 1:
+        return arr.astype(np.float64, copy=True)
+    win = int(window) | 1  # Ensure odd for symmetric lookahead
+    pad = win // 2
+    padded = np.pad(arr.astype(np.float64, copy=False), (pad, pad), mode="symmetric")
+    views = np.lib.stride_tricks.sliding_window_view(padded, win)
+    if q == 50.0:
+        return np.median(views, axis=-1).astype(np.float64, copy=False)
+    return np.percentile(views, q, axis=-1).astype(np.float64, copy=False)
+
+
+def _gaussian_smooth_1d(arr: np.ndarray, sigma: float) -> np.ndarray:
+    """Zero-phase (non-causal) Gaussian low-pass filter with reflection padding."""
+    n = len(arr)
+    if n <= 1 or sigma <= 1e-3:
+        return arr.astype(np.float64, copy=True)
+    radius = max(1, int(math.ceil(3.0 * sigma)))
+    xs = np.arange(-radius, radius + 1, dtype=np.float64)
+    kernel = np.exp(-0.5 * (xs / sigma) ** 2)
+    kernel /= float(kernel.sum())
+    padded = np.pad(arr.astype(np.float64, copy=False), (radius, radius), mode="symmetric")
+    return np.convolve(padded, kernel, mode="valid").astype(np.float64, copy=False)
+
+
+def _smootherstep(t: np.ndarray) -> np.ndarray:
+    """C2-continuous quintic Hermite S-curve over [0, 1]."""
+    tc = np.clip(t, 0.0, 1.0)
+    return tc * tc * tc * (tc * (tc * 6.0 - 15.0) + 10.0)
+
+
+def _estimate_fps(pts: Sequence[float], fallback_fps: float = 30.0) -> float:
+    if len(pts) >= 2:
+        diffs = np.diff(np.asarray(pts, dtype=np.float64))
+        pos = diffs[diffs > 1e-4]
+        if len(pos) > 0:
+            med_dt = float(np.median(pos))
+            if 1e-4 < med_dt < 1.0:
+                return float(np.clip(1.0 / med_dt, 5.0, 240.0))
+    return float(max(5.0, fallback_fps or 30.0))
+
+
+def _interpolate_missing(values: np.ndarray, valid_mask: np.ndarray) -> np.ndarray:
+    """Linearly interpolate missing entries from valid entries (edge-extrapolated)."""
+    out = values.astype(np.float64, copy=True)
+    idx = np.flatnonzero(valid_mask)
+    if len(idx) == 0:
+        return out
+    if len(idx) == len(values):
+        return out
+    all_idx = np.arange(len(values), dtype=np.float64)
+    return np.interp(all_idx, idx.astype(np.float64), values[idx]).astype(np.float64)
+
+
+def _extract_anchors(
+    raw_centers: Sequence[tuple[float, float]],
+    bboxes: Sequence[tuple[float, float, float, float] | None],
+    fps: float,
+    anchor_mode: str,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, bool]:
+    """Compute (anchor_x, anchor_y, w_ref, head_y1, has_any_bbox) for all frames."""
+    n = len(raw_centers)
+    raw_x = np.array([float(c[0]) for c in raw_centers], dtype=np.float64)
+    raw_y = np.array([float(c[1]) for c in raw_centers], dtype=np.float64)
+
+    has_bbox = np.zeros(n, dtype=bool)
+    bx1 = np.zeros(n, dtype=np.float64)
+    by1 = np.zeros(n, dtype=np.float64)
+    bx2 = np.zeros(n, dtype=np.float64)
+    by2 = np.zeros(n, dtype=np.float64)
+    bcx = raw_x.copy()
+    bcy = raw_y.copy()
+    bw = np.zeros(n, dtype=np.float64)
+
+    for i, bb in enumerate(bboxes):
+        if bb is not None and len(bb) == 4:
+            x1, y1, x2, y2 = float(bb[0]), float(bb[1]), float(bb[2]), float(bb[3])
+            if x2 > x1 + 1.0 and y2 > y1 + 1.0:
+                has_bbox[i] = True
+                bx1[i], by1[i], bx2[i], by2[i] = x1, y1, x2, y2
+                bcx[i] = 0.5 * (x1 + x2)
+                bcy[i] = 0.5 * (y1 + y2)
+                bw[i] = x2 - x1
+
+    has_any_bbox = bool(np.any(has_bbox))
+    if not has_any_bbox:
+        return raw_x, raw_y, np.zeros(n, dtype=np.float64), raw_y.copy(), False
+
+    # Interpolate bbox width and head-top y1 across occluded/interpolated gaps
+    bw_interp = _interpolate_missing(bw, has_bbox)
+    # Estimate head_y1 on missing frames using median (raw_y - by1) offset
+    valid_offset = float(np.median(raw_y[has_bbox] - by1[has_bbox]))
+    head_y1 = np.where(has_bbox, by1, raw_y - valid_offset)
+
+    # Baseline torso/body width via rolling 40th percentile (robust against arm extensions)
+    w_win = max(5, int(round(1.8 * fps))) | 1
+    w_ref = _rolling_percentile_1d(bw_interp, w_win, q=40.0)
+    w_ref = np.maximum(1.0, w_ref)
+
+    if anchor_mode != ANCHOR_SMART_CORE:
+        return bcx, bcy, w_ref, head_y1, True
+
+    # Smart Core (Anti-Arm-Sway):
+    # Identify normal-width frames where arms are not extended laterally, build a
+    # core reference trajectory, and clamp wide-bbox frames to stay inside the
+    # body core bounds [x1 + 0.5*w_ref, x2 - 0.5*w_ref].
+    normal_mask = has_bbox & (bw <= 1.12 * w_ref)
+    if np.any(normal_mask):
+        cx_ref = _interpolate_missing(bcx, normal_mask)
+        ref_win = max(3, int(round(0.35 * fps))) | 1
+        cx_ref = _rolling_percentile_1d(cx_ref, ref_win, q=50.0)
+    else:
+        ref_win = max(5, int(round(0.6 * fps))) | 1
+        cx_ref = _rolling_percentile_1d(bcx, ref_win, q=50.0)
+
+    core_x = bcx.copy()
+    wide_mask = has_bbox & (bw > 1.10 * w_ref)
+    if np.any(wide_mask):
+        core_lo = bx1 + 0.5 * w_ref
+        core_hi = bx2 - 0.5 * w_ref
+        # Guard against edge numerical inversions
+        lo_safe = np.minimum(core_lo, core_hi)
+        hi_safe = np.maximum(core_lo, core_hi)
+        core_x[wide_mask] = np.clip(cx_ref[wide_mask], lo_safe[wide_mask], hi_safe[wide_mask])
+
+    # Short rolling median suppresses residual single-frame arm/pose jitter
+    med_win = max(3, int(round(0.20 * fps))) | 1
+    anchor_x = _rolling_percentile_1d(core_x, med_win, q=50.0)
+    anchor_y = _rolling_percentile_1d(bcy, med_win, q=50.0)
+    return anchor_x, anchor_y, w_ref, head_y1, True
+
+
+def _find_true_runs(mask: np.ndarray) -> list[tuple[int, int]]:
+    """Return inclusive (start, end) index runs where boolean mask is True."""
+    n = len(mask)
+    runs: list[tuple[int, int]] = []
+    i = 0
+    while i < n:
+        if mask[i]:
+            start = i
+            while i + 1 < n and mask[i + 1]:
+                i += 1
+            runs.append((start, i))
+        i += 1
+    return runs
+
+
+def solve_stabilized_trajectory(
+    raw_centers: Sequence[tuple[float, float]],
+    smoothed_centers: Sequence[tuple[float, float]],
+    bboxes: Sequence[tuple[float, float, float, float] | None],
+    pts: Sequence[float],
+    src_w: int,
+    src_h: int,
+    params: TransformParams,
+    config: TrajectoryStabilizationConfig,
+    fps: float = 30.0,
+) -> TrajectorySolveResult:
+    """Offline non-causal dual-state Stationary Lock + heavy Y-axis damping solver.
+
+    When both `stationary_lock` and `vertical_lock` are False, returns `smoothed_centers`
+    completely unchanged (100% v1 parity).
+    """
+    n = len(smoothed_centers)
+    crop_w, crop_h, min_cx, max_cx, min_cy, max_cy = compute_crop_dimensions(src_w, src_h, params)
+
+    if n == 0:
+        return TrajectorySolveResult(
+            centers=[],
+            states=[],
+            anchor_centers=[],
+            crop_width=crop_w,
+            crop_height=crop_h,
+        )
+
+    # Strict v1 no-op when both Phase 1 switches are disabled
+    if not config.is_active():
+        base_centers = [(float(c[0]), float(c[1])) for c in smoothed_centers]
+        return TrajectorySolveResult(
+            centers=base_centers,
+            states=[STABILIZATION_FOLLOWING] * n,
+            anchor_centers=list(base_centers),
+            crop_width=crop_w,
+            crop_height=crop_h,
+        )
+
+    eff_fps = _estimate_fps(pts, fallback_fps=fps)
+    anchor_x, anchor_y, w_ref, head_y1, has_any_bbox = _extract_anchors(
+        raw_centers=raw_centers,
+        bboxes=bboxes,
+        fps=eff_fps,
+        anchor_mode=config.anchor_mode,
+    )
+
+    base_x = np.array([float(c[0]) for c in smoothed_centers], dtype=np.float64)
+    base_y = np.array([float(c[1]) for c in smoothed_centers], dtype=np.float64)
+
+    # ------------------------------------------------------------------
+    # X-Axis: Non-Causal Dual-State Stationary Lock (LOCKED / FOLLOWING)
+    # ------------------------------------------------------------------
+    states = [STABILIZATION_FOLLOWING] * n
+    cam_x = base_x.copy()
+
+    if config.stationary_lock:
+        dz_ratio = float(np.clip(config.deadzone_width_ratio, 0.04, 0.20))
+        dz_radius = 0.5 * dz_ratio * crop_w
+        safety_margin = float(np.clip(config.safety_margin_ratio, 0.02, 0.30))
+        safe_half_w = max(1.0, (0.5 - safety_margin) * crop_w)
+
+        # Subject face/core half-width for safety boundary checks
+        r_core = np.minimum(0.08 * crop_w, 0.20 * w_ref) if has_any_bbox else np.zeros(n, dtype=np.float64)
+        # Ensure safety span always strictly exceeds deadzone radius
+        max_safe_dev = np.maximum(dz_radius * 1.15, safe_half_w - r_core)
+
+        def _eff_cam_x_val(cx_val: float) -> float:
+            shifted = cx_val + float(params.headroom_x) * crop_w
+            if min_cx > max_cx:
+                return 0.5 * float(src_w - 1)
+            return min(max_cx, max(min_cx, shifted))
+
+        # 1) Non-causal centered sliding window classification (~0.8s-1.2s)
+        win_n = max(3, int(round(float(np.clip(config.window_sec, 0.4, 2.5)) * eff_fps))) | 1
+        half_w = win_n // 2
+        locked_mask = np.zeros(n, dtype=bool)
+
+        for i in range(n):
+            lo = max(0, i - half_w)
+            hi = min(n, i + half_w + 1)
+            seg = anchor_x[lo:hi]
+            med = float(np.median(seg))
+            if float(np.max(np.abs(seg - med))) <= dz_radius:
+                locked_mask[i] = True
+
+        # 2) Iterative segment refinement: enforce robust median drift & 10% edge safety
+        min_lock_n = max(2, int(round(max(0.1, config.min_lock_sec) * eff_fps)))
+        for _ in range(12):
+            changed = False
+            runs = _find_true_runs(locked_mask)
+            for s, e in runs:
+                if (e - s + 1) < min_lock_n:
+                    locked_mask[s : e + 1] = False
+                    changed = True
+                    continue
+                lock_x = float(np.median(anchor_x[s : e + 1]))
+                eff_lock_x = _eff_cam_x_val(lock_x)
+                for idx in range(s, e + 1):
+                    dev_lock = abs(anchor_x[idx] - lock_x)
+                    dev_edge = abs(anchor_x[idx] - eff_lock_x)
+                    if dev_lock > dz_radius * 1.15 or dev_edge > max_safe_dev[idx]:
+                        locked_mask[idx] = False
+                        changed = True
+            if not changed:
+                break
+
+        # 3) Build smooth non-causal following trajectory for FOLLOWING segments
+        follow_sigma = max(1.0, 0.12 * eff_fps)
+        follow_x = _gaussian_smooth_1d(anchor_x, sigma=follow_sigma)
+
+        # Assign constant robust median on LOCKED segments
+        cam_x = follow_x.copy()
+        locked_runs = _find_true_runs(locked_mask)
+        for s, e in locked_runs:
+            lock_x = float(np.median(anchor_x[s : e + 1]))
+            cam_x[s : e + 1] = lock_x
+
+        # 4) Smooth S-curve transitions (~0.35s-0.5s) across FOLLOWING gaps
+        trans_n = max(2, int(round(float(np.clip(config.transition_sec, 0.15, 1.0)) * eff_fps)))
+        following_runs = _find_true_runs(~locked_mask)
+
+        for gs, ge in following_runs:
+            gap_len = ge - gs + 1
+            has_left = gs > 0 and locked_mask[gs - 1]
+            has_right = ge < n - 1 and locked_mask[ge + 1]
+            left_x = float(cam_x[gs - 1]) if has_left else 0.0
+            right_x = float(cam_x[ge + 1]) if has_right else 0.0
+
+            if has_left and has_right and gap_len <= trans_n:
+                # Short bridge directly between two locked anchors via pure S-curve
+                t = np.linspace(1.0, float(gap_len), gap_len) / float(gap_len + 1)
+                w = _smootherstep(t)
+                cam_x[gs : ge + 1] = (1.0 - w) * left_x + w * right_x
+            else:
+                seg = follow_x[gs : ge + 1].copy()
+                if has_left and has_right:
+                    l_in = min(trans_n, gap_len // 2)
+                    l_out = min(trans_n, gap_len - l_in)
+                elif has_left:
+                    l_in = min(trans_n, gap_len)
+                    l_out = 0
+                elif has_right:
+                    l_in = 0
+                    l_out = min(trans_n, gap_len)
+                else:
+                    l_in = 0
+                    l_out = 0
+
+                if l_in > 0:
+                    t_in = np.linspace(1.0, float(l_in), l_in) / float(l_in + 1)
+                    w_in = _smootherstep(t_in)
+                    seg[:l_in] = (1.0 - w_in) * left_x + w_in * seg[:l_in]
+
+                if l_out > 0:
+                    t_out = np.linspace(1.0, float(l_out), l_out) / float(l_out + 1)
+                    w_out = _smootherstep(t_out)
+                    seg[gap_len - l_out :] = (1.0 - w_out) * seg[gap_len - l_out :] + w_out * right_x
+
+                cam_x[gs : ge + 1] = seg
+
+        # 5) Final safety boundary guarantee: subject core never violates 10% crop margin
+        headroom_px_x = float(params.headroom_x) * crop_w
+        pulled_any = False
+        for i in range(n):
+            eff_cx = _eff_cam_x_val(float(cam_x[i]))
+            allowed = float(max_safe_dev[i])
+            if anchor_x[i] - eff_cx > allowed:
+                needed_eff = anchor_x[i] - allowed
+                cam_x[i] = needed_eff - headroom_px_x
+                locked_mask[i] = False
+                pulled_any = True
+            elif eff_cx - anchor_x[i] > allowed:
+                needed_eff = anchor_x[i] + allowed
+                cam_x[i] = needed_eff - headroom_px_x
+                locked_mask[i] = False
+                pulled_any = True
+
+        if pulled_any:
+            # Smooth only unlocked frames lightly, then re-enforce safety clamp
+            cam_x_sm = _gaussian_smooth_1d(cam_x, sigma=max(0.8, 0.05 * eff_fps))
+            cam_x = np.where(locked_mask, cam_x, cam_x_sm)
+            for i in range(n):
+                if locked_mask[i]:
+                    continue
+                eff_cx = _eff_cam_x_val(float(cam_x[i]))
+                allowed = float(max_safe_dev[i])
+                if anchor_x[i] - eff_cx > allowed:
+                    cam_x[i] = (anchor_x[i] - allowed) - headroom_px_x
+                elif eff_cx - anchor_x[i] > allowed:
+                    cam_x[i] = (anchor_x[i] + allowed) - headroom_px_x
+
+        states = [STABILIZATION_LOCKED if bool(m) else STABILIZATION_FOLLOWING for m in locked_mask]
+
+    # ------------------------------------------------------------------
+    # Y-Axis: Vertical Lock / Heavy Y-Damping (reuses v1 headroom_y)
+    # ------------------------------------------------------------------
+    cam_y = base_y.copy()
+    if config.vertical_lock:
+        y_win = max(5, int(round(max(0.5, config.y_damping_window_sec) * eff_fps))) | 1
+        y_sigma = max(2.0, 0.45 * eff_fps)
+
+        if has_any_bbox:
+            # Heavily damp head-top y1 to eliminate jump/bounce jitter
+            y1_med = _rolling_percentile_1d(head_y1, y_win, q=50.0)
+            y1_smooth = _gaussian_smooth_1d(y1_med, sigma=y_sigma)
+            # Apply vertical lock deadzone: if total smoothed vertical drift stays within
+            # 3% of crop height, hold Y steady at the clip median for true tripod feel.
+            y1_clip_med = float(np.median(y1_smooth))
+            if float(np.max(np.abs(y1_smooth - y1_clip_med))) <= 0.03 * crop_h:
+                y1_smooth = np.full(n, y1_clip_med, dtype=np.float64)
+
+            # Offset so that with v1 headroom_y=0.08, head top sits at 20% from crop top
+            # (crop_top = cam_y - headroom_y*crop_h - 0.5*crop_h => y1 - crop_top = (base + headroom_y)*crop_h)
+            base_offset_ratio = 0.5 - float(config.y_head_top_base_ratio)
+            cam_y = y1_smooth + base_offset_ratio * crop_h
+
+            # Vertical safety guard: keep actual head top safely inside top margin (>= 4% crop_h)
+            headroom_px_y = float(params.headroom_y) * crop_h
+            top_guard = 0.04 * crop_h
+            bot_guard = 0.55 * crop_h
+            adjusted = False
+            for i in range(n):
+                crop_top = (cam_y[i] - headroom_px_y) - 0.5 * crop_h
+                min_y1 = crop_top + top_guard
+                max_y1 = crop_top + bot_guard
+                if head_y1[i] < min_y1:
+                    cam_y[i] -= min_y1 - head_y1[i]
+                    adjusted = True
+                elif head_y1[i] > max_y1:
+                    cam_y[i] += head_y1[i] - max_y1
+                    adjusted = True
+            if adjusted:
+                cam_y = _gaussian_smooth_1d(cam_y, sigma=max(1.0, 0.08 * eff_fps))
+                for i in range(n):
+                    crop_top = (cam_y[i] - headroom_px_y) - 0.5 * crop_h
+                    min_y1 = crop_top + top_guard
+                    if head_y1[i] < min_y1:
+                        cam_y[i] -= min_y1 - head_y1[i]
+        else:
+            y_med = _rolling_percentile_1d(anchor_y, y_win, q=50.0)
+            cam_y = _gaussian_smooth_1d(y_med, sigma=y_sigma)
+
+    centers = [(float(cam_x[i]), float(cam_y[i])) for i in range(n)]
+    anchors = [(float(anchor_x[i]), float(anchor_y[i])) for i in range(n)]
+    return TrajectorySolveResult(
+        centers=centers,
+        states=states,
+        anchor_centers=anchors,
+        crop_width=crop_w,
+        crop_height=crop_h,
+    )
+
+
+def apply_stabilization_to_track(
+    track_result: Any,
+    params: TransformParams,
+    config: TrajectoryStabilizationConfig,
+) -> TrajectorySolveResult | None:
+    """Apply offline stabilization solver in-place to TrackResult.frames[*].smoothed_center.
+
+    Must be called AFTER v1 recompute_smoothing(). When config.is_active() is False,
+    leaves track_result.frames completely untouched for 100% v1 parity.
+    """
+    frames = getattr(track_result, "frames", None)
+    if not frames:
+        setattr(track_result, "stabilization_states", [])
+        return None
+
+    if not config.is_active():
+        setattr(track_result, "stabilization_states", [])
+        return None
+
+    meta = getattr(track_result, "video_meta", None)
+    src_w = int(getattr(meta, "width", 1920))
+    src_h = int(getattr(meta, "height", 1080))
+    fps = float(getattr(meta, "fps", 30.0) or 30.0)
+
+    raw_centers = [getattr(tf, "raw_center", tf.smoothed_center) for tf in frames]
+    smoothed_centers = [tf.smoothed_center for tf in frames]
+    bboxes = [getattr(tf, "bbox", None) for tf in frames]
+    pts = [float(getattr(tf, "pts", idx / max(1.0, fps))) for idx, tf in enumerate(frames)]
+
+    res = solve_stabilized_trajectory(
+        raw_centers=raw_centers,
+        smoothed_centers=smoothed_centers,
+        bboxes=bboxes,
+        pts=pts,
+        src_w=src_w,
+        src_h=src_h,
+        params=params,
+        config=config,
+        fps=fps,
+    )
+    for tf, center in zip(frames, res.centers):
+        tf.smoothed_center = center
+    setattr(track_result, "stabilization_states", res.states)
+    return res
