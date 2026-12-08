@@ -1,0 +1,156 @@
+# -*- mode: python ; coding: utf-8 -*-
+"""PyInstaller --onedir --windowed spec for AutoFancam Studio v1.0.0."""
+
+from pathlib import Path
+from PyInstaller.utils.hooks import (
+    collect_all,
+    collect_data_files,
+    collect_dynamic_libs,
+    collect_submodules,
+)
+
+ROOT = Path(SPECPATH).resolve()
+
+binaries = []
+datas = [
+    (str(ROOT / "assets" / "app_icon.ico"), "assets"),
+]
+hiddenimports = [
+    "core",
+    "core.paths",
+    "core.env_check",
+    "core.video_io",
+    "core.sampler",
+    "core.reid",
+    "core.tracker",
+    "core.transform",
+    "core.color_grade",
+    "core.watermark",
+    "core.exporter",
+    "ui",
+    "ui.theme",
+    "ui.preset_io",
+    "ui.preview_canvas",
+    "ui.inspector_panel",
+    "ui.timeline_bar",
+    "ui.target_picker_dialog",
+    "ui.relock_dialog",
+    "ui.workers",
+    "ui.main_window",
+]
+
+for pkg in ("av", "cv2", "PIL"):
+    b, d, h = collect_all(pkg)
+    binaries += b
+    datas += d
+    hiddenimports += h
+
+# ONNXRuntime: collect CUDA + CPU providers while stripping TensorRT binaries
+ort_b, ort_d, ort_h = collect_all("onnxruntime")
+binaries += [item for item in ort_b if "tensorrt" not in str(item[0]).lower()]
+datas += [item for item in ort_d if "tensorrt" not in str(item[0]).lower()]
+hiddenimports += [m for m in ort_h if "tensorrt" not in m.lower()]
+
+# PyTorch + torchvision (collect_all ensures _C_stable.pyd / image_stable.pyd are bundled)
+binaries += collect_dynamic_libs("torch")
+tv_b, tv_d, tv_h = collect_all("torchvision")
+binaries += tv_b
+datas += tv_d
+hiddenimports += tv_h
+
+# Ultralytics + InsightFace + SciPy + scikit-image
+datas += collect_data_files("ultralytics")
+hiddenimports += collect_submodules("ultralytics")
+datas += collect_data_files("insightface")
+hiddenimports += collect_submodules("insightface")
+datas += collect_data_files("skimage")
+hiddenimports += collect_submodules("skimage.transform")
+hiddenimports += collect_submodules("scipy.ndimage")
+
+excludes = [
+    "PySide6.QtWebEngineCore",
+    "PySide6.QtWebEngineWidgets",
+    "PySide6.QtWebEngineQuick",
+    "PySide6.QtQml",
+    "PySide6.QtQuick",
+    "PySide6.QtQuickWidgets",
+    "PySide6.Qt3DCore",
+    "PySide6.Qt3DRender",
+    "PySide6.Qt3DInput",
+    "PySide6.Qt3DLogic",
+    "PySide6.Qt3DExtras",
+    "PySide6.QtMultimedia",
+    "PySide6.QtMultimediaWidgets",
+    "PySide6.QtCharts",
+    "PySide6.QtDataVisualization",
+    "PySide6.QtDesigner",
+    "PySide6.QtPdf",
+    "PySide6.QtPdfWidgets",
+    "PySide6.QtSql",
+    "PySide6.QtTest",
+    "PySide6.QtBluetooth",
+    "PySide6.QtNfc",
+    "PySide6.QtPositioning",
+    "PySide6.QtLocation",
+    "PySide6.QtSensors",
+    "PySide6.QtSerialPort",
+    "PySide6.QtWebSockets",
+    "PySide6.QtRemoteObjects",
+    "PySide6.QtScxml",
+    "PySide6.QtStateMachine",
+    "PySide6.QtTextToSpeech",
+    "PySide6.QtVirtualKeyboard",
+    "PySide6.QtWebChannel",
+    "tkinter",
+    "matplotlib",
+    "IPython",
+    "jupyter",
+    "notebook",
+    "pytest",
+    "sphinx",
+]
+
+a = Analysis(
+    [str(ROOT / "main.py")],
+    pathex=[str(ROOT)],
+    binaries=binaries,
+    datas=datas,
+    hiddenimports=hiddenimports,
+    hookspath=[],
+    hooksconfig={},
+    runtime_hooks=[],
+    excludes=excludes,
+    noarchive=False,
+    optimize=0,
+)
+
+pyz = PYZ(a.pure)
+
+exe = EXE(
+    pyz,
+    a.scripts,
+    [],
+    exclude_binaries=True,
+    name="AutoFancamStudio",
+    debug=False,
+    bootloader_ignore_signals=False,
+    strip=False,
+    upx=False,
+    console=False,
+    disable_windowed_traceback=False,
+    argv_emulation=False,
+    target_arch=None,
+    codesign_identity=None,
+    entitlements_file=None,
+    icon=str(ROOT / "assets" / "app_icon.ico"),
+)
+
+coll = COLLECT(
+    exe,
+    a.binaries,
+    a.datas,
+    strip=False,
+    upx=False,
+    upx_exclude=[],
+    name="AutoFancamStudio_v1.0.0",
+)

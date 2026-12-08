@@ -1,0 +1,22 @@
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+test_outputs/
+*.pt
+*.onnx
+.pytest_cache/
+.vscode/
+.idea/
+
+# PyInstaller 打包產物（必加，避開 4.xGB）
+dist/
+build/
+
+# 測試用影片／其他權重／Log（如有放喺專案內）
+*.mp4
+*.mov
+*.mkv
+*.pth
+*.log

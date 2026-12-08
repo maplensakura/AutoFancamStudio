@@ -1,0 +1,20 @@
+# AutoFancam Studio — Phase 1 Core Dependencies
+# Tested on Windows 11/10 x64 with Python 3.14.2 & CUDA 13.0 (NVIDIA RTX 3060)
+# Note: Install PyTorch + torchvision with CUDA wheel index first if using NVIDIA GPU:
+#   pip install torch torchvision --index-url https://download.pytorch.org/whl/cu130
+# Note: Replace CPU `onnxruntime` (pulled by insightface) with `onnxruntime-gpu`:
+#   pip uninstall -y onnxruntime && pip install onnxruntime-gpu
+
+torch>=2.9.0
+torchvision>=0.24.0
+av>=14.0.0
+opencv-python>=4.10.0
+numpy>=2.0.0
+scipy>=1.14.0
+Pillow>=11.0.0
+ultralytics>=8.3.0
+insightface>=0.7.3
+onnxruntime-gpu>=1.24.0
+imageio-ffmpeg>=0.5.1
+tqdm>=4.66.0
+PySide6>=6.8.0

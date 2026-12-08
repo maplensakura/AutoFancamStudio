@@ -1,0 +1,284 @@
+"""Background QThread workers for keyframe extraction, AI tracking, re-lock, and export."""
+
+from __future__ import annotations
+
+import threading
+import time
+from typing import Sequence
+
+import numpy as np
+from PySide6.QtCore import QThread, Signal
+
+from core.color_grade import ColorGradeParams
+from core.exporter import ExportConfig, ExportResult, VideoExporter
+from core.reid import AppearanceReIDExtractor
+from core.sampler import (
+    IdentityBank,
+    PersonDetection,
+    SampledKeyframe,
+    YOLOPersonDetector,
+    extract_keyframes,
+)
+from core.tracker import (
+    DualLockTracker,
+    FaceEmbeddingExtractor,
+    TrackResult,
+    TrackerConfig,
+)
+from core.transform import TransformParams
+from core.video_io import VideoMetadata
+from core.watermark import WatermarkConfig
+
+
+class KeyframeExtractWorker(QThread):
+    """Extracts N evenly spaced keyframes and runs YOLO person detection off the UI thread."""
+
+    status = Signal(str)
+    finished_ok = Signal(object, object, object)  # VideoMetadata, list[SampledKeyframe], YOLOPersonDetector
+    failed = Signal(str)
+
+    def __init__(
+        self,
+        video_path: str,
+        num_samples: int = 12,
+        yolo_model: str = "yolo11n.pt",
+        yolo_conf: float = 0.35,
+        proxy_max_dim: int = 1280,
+        detector: YOLOPersonDetector | None = None,
+        parent=None,
+    ) -> None:
+        super().__init__(parent)
+        self.video_path = video_path
+        self.num_samples = max(5, min(20, int(num_samples)))
+        self.yolo_model = yolo_model
+        self.yolo_conf = yolo_conf
+        self.proxy_max_dim = proxy_max_dim
+        self.detector = detector
+
+    def run(self) -> None:
+        try:
+            self.status.emit("Loading YOLO person detector...")
+            det = self.detector or YOLOPersonDetector(
+                model_name=self.yolo_model, conf=self.yolo_conf, device="auto"
+            )
+            self.status.emit(f"Extracting {self.num_samples} keyframes...")
+            meta, keyframes = extract_keyframes(
+                self.video_path,
+                num_samples=self.num_samples,
+                detector=det,
+                conf=self.yolo_conf,
+                proxy_max_dim=self.proxy_max_dim,
+            )
+            self.finished_ok.emit(meta, keyframes, det)
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+
+class TrackingWorker(QThread):
+    """Builds IdentityBank and executes DualLockTracker in a background thread."""
+
+    status = Signal(str)
+    progress = Signal(int, int, float, float)  # done, total, fps, eta_sec
+    finished_ok = Signal(object, object)  # TrackResult, IdentityBank
+    cancelled = Signal()
+    failed = Signal(str)
+
+    def __init__(
+        self,
+        video_path: str,
+        keyframes: Sequence[SampledKeyframe],
+        selections: Sequence[tuple[int, int]],  # (sample_index, det_id)
+        tracker_config: TrackerConfig,
+        detector: YOLOPersonDetector | None = None,
+        enable_face: bool = True,
+        parent=None,
+    ) -> None:
+        super().__init__(parent)
+        self.video_path = video_path
+        self.keyframes = list(keyframes)
+        self.selections = list(selections)
+        self.tracker_config = tracker_config
+        self.detector = detector
+        self.enable_face = enable_face
+        self._cancel_event = threading.Event()
+
+    def request_cancel(self) -> None:
+        self._cancel_event.set()
+
+    def run(self) -> None:
+        try:
+            self.status.emit("Loading Appearance Re-ID model...")
+            reid = AppearanceReIDExtractor(
+                device=self.tracker_config.device,
+                use_fp16=self.tracker_config.use_fp16,
+            )
+
+            face_ext: FaceEmbeddingExtractor | None = None
+            if self.enable_face:
+                self.status.emit("Loading InsightFace ArcFace model...")
+                face_ext = FaceEmbeddingExtractor(
+                    device=self.tracker_config.face_device,
+                    verbose=self.tracker_config.verbose,
+                )
+
+            self.status.emit("Building multi-angle target IdentityBank...")
+            bank = IdentityBank()
+            kf_map = {kf.sample_index: kf for kf in self.keyframes}
+            for s_idx, d_id in self.selections:
+                if self._cancel_event.is_set():
+                    self.cancelled.emit()
+                    return
+                kf = kf_map.get(s_idx)
+                if kf is None:
+                    continue
+                bank.add_keyframe_selection(
+                    kf,
+                    d_id,
+                    angle_label="user",
+                    face_extractor=face_ext,
+                    reid_extractor=reid,
+                )
+
+            if bank.num_samples == 0:
+                raise ValueError("No valid target samples selected.")
+
+            det = self.detector or YOLOPersonDetector(
+                model_name=self.tracker_config.yolo_model,
+                conf=self.tracker_config.yolo_conf,
+                device=self.tracker_config.device,
+                use_fp16=self.tracker_config.use_fp16,
+            )
+            tracker = DualLockTracker(
+                config=self.tracker_config,
+                detector=det,
+                reid_extractor=reid,
+                face_extractor=face_ext,
+                enable_face=self.enable_face,
+            )
+
+            self.status.emit(
+                f"Tracking ({len(bank.face_embeddings)} target faces, "
+                f"{len(bank.negative_face_embeddings)} negative faces)..."
+            )
+            t0 = time.perf_counter()
+            last_emit = t0
+
+            def _on_prog(done: int, total: int) -> None:
+                nonlocal last_emit
+                now = time.perf_counter()
+                if done < total and (now - last_emit) < 0.12:
+                    return
+                last_emit = now
+                elapsed = max(1e-6, now - t0)
+                fps = done / elapsed
+                eta = max(0, total - done) / max(1e-3, fps)
+                self.progress.emit(done, total, fps, eta)
+
+            result = tracker.track_video(
+                self.video_path,
+                bank,
+                progress_callback=_on_prog,
+                cancel_event=self._cancel_event,
+            )
+            self.finished_ok.emit(result, bank)
+        except InterruptedError:
+            self.cancelled.emit()
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+
+class ExportWorker(QThread):
+    """Exports full-resolution reframed, graded, and watermarked video via FFmpeg pipe."""
+
+    progress = Signal(int, int, float, float)  # written, total, fps, eta_sec
+    finished_ok = Signal(object)  # ExportResult
+    cancelled = Signal()
+    failed = Signal(str)
+
+    def __init__(
+        self,
+        source_video: str,
+        output_path: str,
+        track_result: TrackResult,
+        transform_params: TransformParams,
+        grade_params: ColorGradeParams,
+        watermark_cfg: WatermarkConfig,
+        export_config: ExportConfig,
+        parent=None,
+    ) -> None:
+        super().__init__(parent)
+        self.source_video = source_video
+        self.output_path = output_path
+        self.track_result = track_result
+        self.transform_params = transform_params
+        self.grade_params = grade_params
+        self.watermark_cfg = watermark_cfg
+        self.export_config = export_config
+        self._cancel_event = threading.Event()
+
+    def request_cancel(self) -> None:
+        self._cancel_event.set()
+
+    def run(self) -> None:
+        try:
+            exporter = VideoExporter(ffmpeg_path=self.export_config.ffmpeg_path)
+            t0 = time.perf_counter()
+            last_emit = t0
+
+            def _on_prog(done: int, total: int) -> None:
+                nonlocal last_emit
+                now = time.perf_counter()
+                if done < total and (now - last_emit) < 0.15:
+                    return
+                last_emit = now
+                elapsed = max(1e-6, now - t0)
+                fps = done / elapsed
+                eta = max(0, total - done) / max(1e-3, fps)
+                self.progress.emit(done, total, fps, eta)
+
+            res: ExportResult = exporter.export(
+                source_video=self.source_video,
+                output_path=self.output_path,
+                track_result=self.track_result,
+                transform_params=self.transform_params,
+                grade_params=self.grade_params,
+                watermark_cfg=self.watermark_cfg,
+                export_config=self.export_config,
+                progress_callback=_on_prog,
+                cancel_event=self._cancel_event,
+            )
+            self.finished_ok.emit(res)
+        except InterruptedError:
+            self.cancelled.emit()
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+
+class SingleFrameDetectWorker(QThread):
+    """Runs YOLO person detection on one source frame for the Quick Re-Lock dialog."""
+
+    finished_ok = Signal(object)  # list[PersonDetection]
+    failed = Signal(str)
+
+    def __init__(
+        self,
+        frame_bgr: np.ndarray,
+        detector: YOLOPersonDetector | None = None,
+        conf: float = 0.30,
+        parent=None,
+    ) -> None:
+        super().__init__(parent)
+        self.frame_bgr = frame_bgr
+        self.detector = detector
+        self.conf = conf
+
+    def run(self) -> None:
+        try:
+            det = self.detector or YOLOPersonDetector(conf=self.conf, device="auto")
+            h, w = self.frame_bgr.shape[:2]
+            dets: list[PersonDetection] = det.detect(
+                self.frame_bgr, conf=self.conf, scale_to=(w, h)
+            )
+            self.finished_ok.emit(dets)
+        except Exception as exc:
+            self.failed.emit(str(exc))

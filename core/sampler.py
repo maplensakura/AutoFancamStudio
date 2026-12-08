@@ -1,0 +1,608 @@
+"""Keyframe extraction, YOLO person detection, and multi-angle IdentityBank."""
+
+from __future__ import annotations
+
+import json
+import math
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import TYPE_CHECKING, Sequence
+
+import cv2
+import numpy as np
+import torch
+
+from .paths import resolve_yolo_model_path, safe_cuda_available
+from .reid import AppearanceReIDExtractor, BodyFeature, _l2_normalize
+from .video_io import VideoMetadata, VideoReader
+
+if TYPE_CHECKING:
+    from .tracker import FaceEmbeddingExtractor
+
+
+@dataclass
+class PersonDetection:
+    """Single detected person in full-resolution video coordinates."""
+
+    det_id: int
+    bbox: tuple[float, float, float, float]  # (x1, y1, x2, y2) in full source resolution
+    confidence: float
+    area: float
+
+
+@dataclass
+class SampledKeyframe:
+    """Extracted keyframe with full-res image and person detections."""
+
+    sample_index: int
+    timestamp: float
+    frame_bgr: np.ndarray  # Full-resolution BGR image
+    detections: list[PersonDetection] = field(default_factory=list)
+
+
+@dataclass
+class IdentitySampleRecord:
+    """Metadata for a user-selected multi-angle reference sample."""
+
+    timestamp: float
+    bbox: tuple[float, float, float, float]
+    angle_label: str
+    has_face: bool
+    has_body: bool
+
+
+class YOLOPersonDetector:
+    """Ultralytics YOLO person detector (class 0) with FP16, batching, and CUDA->CPU OOM fallback."""
+
+    def __init__(
+        self,
+        model_name: str = "yolo11n.pt",
+        conf: float = 0.35,
+        device: str = "auto",
+        use_fp16: bool = True,
+    ) -> None:
+        from ultralytics import YOLO
+
+        try:
+            from ultralytics.cfg import DEFAULT_CFG_DICT
+
+            self._supports_quantize = "quantize" in DEFAULT_CFG_DICT
+        except Exception:
+            self._supports_quantize = False
+
+        resolved_model = resolve_yolo_model_path(model_name)
+        self.model_name = resolved_model
+        self.conf = conf
+        cuda_ok, _ = safe_cuda_available()
+        if device == "auto":
+            self.device = "cuda:0" if cuda_ok else "cpu"
+        else:
+            self.device = device
+        self.use_fp16 = bool(use_fp16 and self.device != "cpu" and cuda_ok)
+        self._fp16_kwargs: dict[str, object] = self._build_fp16_kwargs()
+        self.model = YOLO(resolved_model)
+
+    def _build_fp16_kwargs(self) -> dict[str, object]:
+        if not self.use_fp16:
+            return {}
+        return {"quantize": "fp16"} if self._supports_quantize else {"half": True}
+
+    @property
+    def device_summary(self) -> str:
+        """Human-readable device and precision label."""
+        prec = "FP16" if self.use_fp16 else "FP32"
+        return f"{self.device} ({prec})"
+
+    @staticmethod
+    def _parse_result(result: object, sx: float, sy: float) -> list[PersonDetection]:
+        detections: list[PersonDetection] = []
+        boxes = getattr(result, "boxes", None)
+        if boxes is None or len(boxes) == 0:
+            return detections
+
+        xyxy = boxes.xyxy.detach().cpu().numpy()
+        confs = boxes.conf.detach().cpu().numpy()
+
+        # Sort left-to-right for deterministic UI indexing [0], [1], ...
+        order = np.argsort(xyxy[:, 0])
+        for det_idx, orig_i in enumerate(order):
+            x1, y1, x2, y2 = xyxy[orig_i]
+            bx1 = float(x1 * sx)
+            by1 = float(y1 * sy)
+            bx2 = float(x2 * sx)
+            by2 = float(y2 * sy)
+            area = max(0.0, bx2 - bx1) * max(0.0, by2 - by1)
+            detections.append(
+                PersonDetection(
+                    det_id=det_idx,
+                    bbox=(bx1, by1, bx2, by2),
+                    confidence=float(confs[orig_i]),
+                    area=area,
+                )
+            )
+        return detections
+
+    def detect_batch(
+        self,
+        frames_bgr: Sequence[np.ndarray],
+        conf: float | None = None,
+        scale_to: tuple[int, int] | None = None,
+    ) -> list[list[PersonDetection]]:
+        """Run batched person detection and optionally map boxes to (target_w, target_h)."""
+        if not frames_bgr:
+            return []
+
+        score_thresh = self.conf if conf is None else conf
+        src_list = list(frames_bgr)
+
+        try:
+            results = self.model.predict(
+                source=src_list,
+                classes=[0],
+                conf=score_thresh,
+                device=self.device,
+                verbose=False,
+                **self._fp16_kwargs,
+            )
+        except Exception as exc:
+            if self.device != "cpu" and ("CUDA" in str(exc).upper() or "OUT OF MEMORY" in str(exc).upper()):
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+                self.device = "cpu"
+                self.use_fp16 = False
+                self._fp16_kwargs = {}
+                results = self.model.predict(
+                    source=src_list,
+                    classes=[0],
+                    conf=score_thresh,
+                    device="cpu",
+                    verbose=False,
+                )
+            else:
+                raise
+
+        per_frame: list[list[PersonDetection]] = []
+        for idx, frame in enumerate(src_list):
+            if idx >= len(results):
+                per_frame.append([])
+                continue
+            h_in, w_in = frame.shape[:2]
+            if scale_to is not None:
+                w_out, h_out = scale_to
+                sx = w_out / float(max(1, w_in))
+                sy = h_out / float(max(1, h_in))
+            else:
+                sx = 1.0
+                sy = 1.0
+            per_frame.append(self._parse_result(results[idx], sx=sx, sy=sy))
+        return per_frame
+
+    def detect(
+        self,
+        frame_bgr: np.ndarray,
+        conf: float | None = None,
+        scale_to: tuple[int, int] | None = None,
+    ) -> list[PersonDetection]:
+        """Run person detection and optionally map boxes to (target_w, target_h)."""
+        return self.detect_batch([frame_bgr], conf=conf, scale_to=scale_to)[0]
+
+
+def _resize_for_proxy(frame_bgr: np.ndarray, proxy_max_dim: int | None) -> np.ndarray:
+    if not proxy_max_dim or proxy_max_dim <= 0:
+        return frame_bgr
+    h, w = frame_bgr.shape[:2]
+    max_dim = max(w, h)
+    if max_dim <= proxy_max_dim:
+        return frame_bgr
+    scale = proxy_max_dim / float(max_dim)
+    return cv2.resize(
+        frame_bgr,
+        (max(2, int(round(w * scale))), max(2, int(round(h * scale)))),
+        interpolation=cv2.INTER_AREA,
+    )
+
+
+def extract_keyframes(
+    video_path: str | Path,
+    num_samples: int = 12,
+    detector: YOLOPersonDetector | None = None,
+    conf: float = 0.35,
+    proxy_max_dim: int | None = 1280,
+) -> tuple[VideoMetadata, list[SampledKeyframe]]:
+    """Extract N evenly spaced keyframes (5-20) and detect people in full-res coords."""
+    if not (5 <= num_samples <= 20):
+        raise ValueError(f"num_samples must be between 5 and 20, got {num_samples}")
+
+    det = detector or YOLOPersonDetector(conf=conf)
+    keyframes: list[SampledKeyframe] = []
+
+    with VideoReader(video_path) as reader:
+        meta = reader.metadata
+        duration = max(0.0, meta.duration)
+        if duration <= 0.0:
+            timestamps = [0.0]
+        else:
+            margin = min(0.5, duration * 0.05)
+            start_t = margin
+            end_t = max(start_t, duration - margin)
+            timestamps = np.linspace(start_t, end_t, num_samples).tolist()
+
+        for idx, ts in enumerate(timestamps):
+            frame_data = reader.read_frame_at_time(float(ts))
+            if frame_data is None:
+                continue
+            full_bgr = frame_data.bgr
+            h_full, w_full = full_bgr.shape[:2]
+            proxy_bgr = _resize_for_proxy(full_bgr, proxy_max_dim)
+            detections = det.detect(proxy_bgr, conf=conf, scale_to=(w_full, h_full))
+            keyframes.append(
+                SampledKeyframe(
+                    sample_index=idx,
+                    timestamp=frame_data.pts,
+                    frame_bgr=full_bgr,
+                    detections=detections,
+                )
+            )
+
+    return meta, keyframes
+
+
+def draw_keyframe_detections(keyframe: SampledKeyframe) -> np.ndarray:
+    """Render annotated keyframe showing sample index, timestamp, and numbered boxes."""
+    vis = keyframe.frame_bgr.copy()
+    h, w = vis.shape[:2]
+    thickness = max(2, int(round(min(w, h) / 400)))
+    font_scale = max(0.6, min(w, h) / 900.0)
+
+    palette = [
+        (0, 220, 120),
+        (255, 160, 40),
+        (60, 190, 255),
+        (220, 80, 255),
+        (80, 230, 255),
+    ]
+
+    for det in keyframe.detections:
+        color = palette[det.det_id % len(palette)]
+        x1, y1, x2, y2 = [int(round(v)) for v in det.bbox]
+        cv2.rectangle(vis, (x1, y1), (x2, y2), color, thickness)
+        label = f"[{det.det_id}] {det.confidence:.2f}"
+        (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, font_scale, 2)
+        ly = max(th + 8, y1)
+        cv2.rectangle(vis, (x1, ly - th - 8), (x1 + tw + 10, ly), color, -1)
+        cv2.putText(
+            vis,
+            label,
+            (x1 + 5, ly - 4),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            font_scale,
+            (15, 15, 15),
+            2,
+            cv2.LINE_AA,
+        )
+
+    header = f"Sample #{keyframe.sample_index} @ {keyframe.timestamp:.2f}s"
+    cv2.rectangle(vis, (8, 8), (8 + 420, 48), (15, 15, 15), -1)
+    cv2.putText(
+        vis,
+        header,
+        (16, 37),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.85,
+        (245, 245, 245),
+        2,
+        cv2.LINE_AA,
+    )
+    return vis
+
+
+def save_contact_sheet(
+    keyframes: Sequence[SampledKeyframe],
+    output_path: str | Path,
+    cols: int = 4,
+    tile_width: int = 480,
+) -> Path:
+    """Save a tiled contact sheet of annotated keyframes for easy multi-angle target picking."""
+    out = Path(output_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    if not keyframes:
+        raise ValueError("No keyframes provided for contact sheet")
+
+    tiles: list[np.ndarray] = []
+    for kf in keyframes:
+        vis = draw_keyframe_detections(kf)
+        h, w = vis.shape[:2]
+        tile_h = max(2, int(round(tile_width * (h / float(max(1, w))))))
+        tiles.append(cv2.resize(vis, (tile_width, tile_h), interpolation=cv2.INTER_AREA))
+
+    tile_h, tile_w = tiles[0].shape[:2]
+    rows = int(math.ceil(len(tiles) / float(cols)))
+    canvas = np.full((rows * tile_h, cols * tile_w, 3), 24, dtype=np.uint8)
+
+    for i, tile in enumerate(tiles):
+        r = i // cols
+        c = i % cols
+        if tile.shape[:2] != (tile_h, tile_w):
+            tile = cv2.resize(tile, (tile_w, tile_h), interpolation=cv2.INTER_AREA)
+        canvas[r * tile_h : (r + 1) * tile_h, c * tile_w : (c + 1) * tile_w] = tile
+
+    cv2.imwrite(str(out), canvas)
+    return out
+
+
+def _box_iou(a: Sequence[float], b: Sequence[float]) -> float:
+    ix1 = max(a[0], b[0])
+    iy1 = max(a[1], b[1])
+    ix2 = min(a[2], b[2])
+    iy2 = min(a[3], b[3])
+    inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+    if inter <= 0.0:
+        return 0.0
+    area_a = max(0.0, a[2] - a[0]) * max(0.0, a[3] - a[1])
+    area_b = max(0.0, b[2] - b[0]) * max(0.0, b[3] - b[1])
+    denom = area_a + area_b - inter
+    return inter / denom if denom > 1e-8 else 0.0
+
+
+class IdentityBank:
+    """Multi-angle target identity bank combining face embeddings, Re-ID, and hard negatives."""
+
+    def __init__(self) -> None:
+        self.face_embeddings: list[np.ndarray] = []
+        self.negative_face_embeddings: list[np.ndarray] = []
+        self.body_embeddings: list[np.ndarray] = []
+        self.color_descriptors: list[np.ndarray] = []
+        self.negative_body_embeddings: list[np.ndarray] = []
+        self.negative_color_descriptors: list[np.ndarray] = []
+        self.samples: list[IdentitySampleRecord] = []
+
+    @property
+    def num_samples(self) -> int:
+        return len(self.samples)
+
+    def add_sample(
+        self,
+        frame_bgr: np.ndarray,
+        bbox: Sequence[float],
+        timestamp: float = 0.0,
+        angle_label: str = "auto",
+        face_extractor: FaceEmbeddingExtractor | None = None,
+        reid_extractor: AppearanceReIDExtractor | None = None,
+    ) -> IdentitySampleRecord:
+        """Extract and store multi-angle face & body features for a selected person box."""
+        box = (float(bbox[0]), float(bbox[1]), float(bbox[2]), float(bbox[3]))
+        has_face = False
+        has_body = False
+
+        if face_extractor is not None:
+            face_emb = face_extractor.extract_in_person_crop(frame_bgr, box)
+            if face_emb is not None and float(np.linalg.norm(face_emb)) > 0.0:
+                self.face_embeddings.append(_l2_normalize(face_emb))
+                has_face = True
+
+        if reid_extractor is not None:
+            feats = reid_extractor.extract(frame_bgr, [box])
+            if feats:
+                feat = feats[0]
+                if float(np.linalg.norm(feat.deep_embedding)) > 0.0:
+                    self.body_embeddings.append(_l2_normalize(feat.deep_embedding))
+                    self.color_descriptors.append(_l2_normalize(feat.color_descriptor))
+                    has_body = True
+
+        record = IdentitySampleRecord(
+            timestamp=float(timestamp),
+            bbox=box,
+            angle_label=angle_label,
+            has_face=has_face,
+            has_body=has_body,
+        )
+        self.samples.append(record)
+        return record
+
+    def add_negative_face(
+        self,
+        frame_bgr: np.ndarray,
+        bbox: Sequence[float],
+        face_extractor: FaceEmbeddingExtractor | None,
+    ) -> bool:
+        """Extract and store a negative face embedding from a non-target person box."""
+        if face_extractor is None:
+            return False
+        face_emb = face_extractor.extract_in_person_crop(frame_bgr, bbox)
+        if face_emb is None or float(np.linalg.norm(face_emb)) <= 0.0:
+            return False
+        normed = _l2_normalize(face_emb)
+        # Guard against accidentally adding the target herself if boxes mis-aligned
+        if self.face_embeddings and self.match_face(normed, top_k=1) >= 0.45:
+            return False
+        self.negative_face_embeddings.append(normed)
+        return True
+
+    def add_negative_body(
+        self,
+        frame_bgr: np.ndarray,
+        bbox: Sequence[float],
+        reid_extractor: AppearanceReIDExtractor | None,
+    ) -> bool:
+        """Extract and store a negative body appearance feature from a non-target person box."""
+        if reid_extractor is None:
+            return False
+        feats = reid_extractor.extract(frame_bgr, [bbox])
+        if not feats:
+            return False
+        feat = feats[0]
+        if float(np.linalg.norm(feat.deep_embedding)) <= 0.0:
+            return False
+        norm_feat = BodyFeature(
+            deep_embedding=_l2_normalize(feat.deep_embedding),
+            color_descriptor=_l2_normalize(feat.color_descriptor),
+        )
+        if self.body_embeddings and self.match_body(norm_feat, top_k=1) >= 0.88:
+            return False
+        self.negative_body_embeddings.append(norm_feat.deep_embedding)
+        self.negative_color_descriptors.append(norm_feat.color_descriptor)
+        return True
+
+    def add_keyframe_selection(
+        self,
+        keyframe: SampledKeyframe,
+        det_id: int,
+        angle_label: str = "auto",
+        face_extractor: FaceEmbeddingExtractor | None = None,
+        reid_extractor: AppearanceReIDExtractor | None = None,
+    ) -> tuple[IdentitySampleRecord, int]:
+        """Add chosen detection as positive target and harvest non-overlapping negatives."""
+        chosen = next((d for d in keyframe.detections if d.det_id == det_id), None)
+        if chosen is None:
+            raise ValueError(f"Detection [{det_id}] not found in sample #{keyframe.sample_index}")
+        rec = self.add_sample(
+            keyframe.frame_bgr,
+            chosen.bbox,
+            timestamp=keyframe.timestamp,
+            angle_label=angle_label,
+            face_extractor=face_extractor,
+            reid_extractor=reid_extractor,
+        )
+        neg_added = 0
+        for other in keyframe.detections:
+            if other.det_id == det_id:
+                continue
+            if _box_iou(chosen.bbox, other.bbox) < 0.20:
+                if face_extractor is not None:
+                    if self.add_negative_face(keyframe.frame_bgr, other.bbox, face_extractor):
+                        neg_added += 1
+                if reid_extractor is not None:
+                    self.add_negative_body(keyframe.frame_bgr, other.bbox, reid_extractor)
+        return rec, neg_added
+
+    def match_face(self, face_emb: np.ndarray, top_k: int = 3) -> float:
+        """Compute top-k average cosine similarity against stored face embeddings."""
+        if not self.face_embeddings:
+            return 0.0
+        q = _l2_normalize(face_emb)
+        sims = sorted((float(np.dot(q, ref)) for ref in self.face_embeddings), reverse=True)
+        k = min(top_k, len(sims))
+        score = sum(sims[:k]) / float(k)
+        return max(0.0, min(1.0, score))
+
+    def match_negative_face(self, face_emb: np.ndarray, top_k: int = 2) -> float:
+        """Compute top-k average cosine similarity against stored negative face embeddings."""
+        if not self.negative_face_embeddings:
+            return 0.0
+        q = _l2_normalize(face_emb)
+        sims = sorted(
+            (float(np.dot(q, ref)) for ref in self.negative_face_embeddings), reverse=True
+        )
+        k = min(top_k, len(sims))
+        score = sum(sims[:k]) / float(k)
+        return max(0.0, min(1.0, score))
+
+    @staticmethod
+    def _match_body_gallery(
+        body_feat: BodyFeature,
+        deep_refs: Sequence[np.ndarray],
+        color_refs: Sequence[np.ndarray],
+        top_k: int,
+        deep_weight: float,
+        color_weight: float,
+    ) -> float:
+        if not deep_refs:
+            return 0.0
+        sims: list[float] = []
+        for deep_ref, col_ref in zip(deep_refs, color_refs):
+            if deep_ref.shape != body_feat.deep_embedding.shape:
+                continue
+            ref = BodyFeature(deep_embedding=deep_ref, color_descriptor=col_ref)
+            sims.append(
+                AppearanceReIDExtractor.compute_similarity(
+                    body_feat, ref, deep_weight=deep_weight, color_weight=color_weight
+                )
+            )
+        if not sims:
+            return 0.0
+        sims.sort(reverse=True)
+        k = min(top_k, len(sims))
+        return float(sum(sims[:k]) / float(k))
+
+    def match_body(
+        self,
+        body_feat: BodyFeature,
+        top_k: int = 3,
+        deep_weight: float = 0.65,
+        color_weight: float = 0.35,
+    ) -> float:
+        """Compute top-k average cosine similarity against stored body appearance features."""
+        return self._match_body_gallery(
+            body_feat,
+            self.body_embeddings,
+            self.color_descriptors,
+            top_k=top_k,
+            deep_weight=deep_weight,
+            color_weight=color_weight,
+        )
+
+    def match_negative_body(
+        self,
+        body_feat: BodyFeature,
+        top_k: int = 2,
+        deep_weight: float = 0.65,
+        color_weight: float = 0.35,
+    ) -> float:
+        """Compute top-k average cosine similarity against stored negative body features."""
+        return self._match_body_gallery(
+            body_feat,
+            self.negative_body_embeddings,
+            self.negative_color_descriptors,
+            top_k=top_k,
+            deep_weight=deep_weight,
+            color_weight=color_weight,
+        )
+
+    def save(self, path: str | Path) -> Path:
+        out = Path(path)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "face_embeddings": [e.tolist() for e in self.face_embeddings],
+            "negative_face_embeddings": [e.tolist() for e in self.negative_face_embeddings],
+            "body_embeddings": [e.tolist() for e in self.body_embeddings],
+            "color_descriptors": [e.tolist() for e in self.color_descriptors],
+            "negative_body_embeddings": [e.tolist() for e in self.negative_body_embeddings],
+            "negative_color_descriptors": [e.tolist() for e in self.negative_color_descriptors],
+            "samples": [asdict(s) for s in self.samples],
+        }
+        out.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        return out
+
+    @classmethod
+    def load(cls, path: str | Path) -> IdentityBank:
+        payload = json.loads(Path(path).read_text(encoding="utf-8"))
+        bank = cls()
+        bank.face_embeddings = [
+            np.asarray(v, dtype=np.float32) for v in payload.get("face_embeddings", [])
+        ]
+        bank.negative_face_embeddings = [
+            np.asarray(v, dtype=np.float32) for v in payload.get("negative_face_embeddings", [])
+        ]
+        bank.body_embeddings = [
+            np.asarray(v, dtype=np.float32) for v in payload.get("body_embeddings", [])
+        ]
+        bank.color_descriptors = [
+            np.asarray(v, dtype=np.float32) for v in payload.get("color_descriptors", [])
+        ]
+        bank.negative_body_embeddings = [
+            np.asarray(v, dtype=np.float32) for v in payload.get("negative_body_embeddings", [])
+        ]
+        bank.negative_color_descriptors = [
+            np.asarray(v, dtype=np.float32) for v in payload.get("negative_color_descriptors", [])
+        ]
+        bank.samples = [
+            IdentitySampleRecord(
+                timestamp=float(s["timestamp"]),
+                bbox=tuple(float(x) for x in s["bbox"]),  # type: ignore[arg-type]
+                angle_label=str(s["angle_label"]),
+                has_face=bool(s["has_face"]),
+                has_body=bool(s["has_body"]),
+            )
+            for s in payload.get("samples", [])
+        ]
+        return bank

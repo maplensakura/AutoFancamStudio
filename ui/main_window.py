@@ -1,0 +1,845 @@
+"""Main Dark-Mode Studio Window connecting Top Bar, Preview, Inspector, Timeline, and Workers."""
+
+from __future__ import annotations
+
+from collections import OrderedDict
+from pathlib import Path
+from typing import Iterator
+
+import numpy as np
+from PySide6.QtCore import QTimer, Qt
+from PySide6.QtGui import QDragEnterEvent, QDropEvent, QIcon, QKeyEvent
+from PySide6.QtWidgets import (
+    QApplication,
+    QComboBox,
+    QDoubleSpinBox,
+    QFileDialog,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QMainWindow,
+    QMessageBox,
+    QProgressBar,
+    QPushButton,
+    QSpinBox,
+    QVBoxLayout,
+    QWidget,
+)
+
+from core.env_check import find_ffmpeg, find_ffprobe
+from core.exporter import ExportConfig, ExportPreset, ExportResult
+from core.paths import (
+    APP_NAME,
+    APP_VERSION,
+    cleanup_input_cache,
+    get_log_file,
+    get_presets_dir,
+    resolve_asset,
+    safe_cuda_available,
+)
+from core.sampler import SampledKeyframe, YOLOPersonDetector
+from core.tracker import (
+    TrackResult,
+    recompute_smoothing,
+    relock_at_frame,
+)
+from core.transform import RESOLUTION_PRESETS, TransformParams
+from core.video_io import VideoFrameData, VideoMetadata, VideoReader
+from ui.inspector_panel import InspectorPanel
+from ui.preset_io import StudioPreset
+from ui.preview_canvas import PreviewCanvas
+from ui.relock_dialog import ReLockDialog
+from ui.target_picker_dialog import TargetPickerDialog
+from ui.timeline_bar import TimelineBar
+from ui.workers import ExportWorker, KeyframeExtractWorker
+
+_VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".avi", ".webm", ".m4v", ".ts", ".mts"}
+
+
+class MainWindow(QMainWindow):
+    """AutoFancam Studio PySide6 Desktop Window."""
+
+    def __init__(self, initial_video: str | None = None, parent=None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle(f"{APP_NAME} v{APP_VERSION}")
+        self.resize(1500, 920)
+        self.setAcceptDrops(True)
+        if icon_path := resolve_asset("app_icon.ico"):
+            self.setWindowIcon(QIcon(str(icon_path)))
+
+        self.video_path: str | None = None
+        self.video_meta: VideoMetadata | None = None
+        self.track_result: TrackResult | None = None
+        self.keyframes: list[SampledKeyframe] = []
+        self.detector: YOLOPersonDetector | None = None
+
+        self._proxy_reader: VideoReader | None = None
+        self._play_iter: Iterator[VideoFrameData] | None = None
+        self._frame_cache: OrderedDict[int, tuple[float, np.ndarray]] = OrderedDict()
+        self._cache_limit = 96
+        self._current_frame_idx = 0
+        self._is_playing = False
+
+        self._extract_worker: KeyframeExtractWorker | None = None
+        self._export_worker: ExportWorker | None = None
+
+        self._play_timer = QTimer(self)
+        self._play_timer.timeout.connect(self._on_play_tick)
+
+        self._scrub_timer = QTimer(self)
+        self._scrub_timer.setSingleShot(True)
+        self._scrub_timer.timeout.connect(self._flush_scrub_seek)
+        self._pending_scrub_idx: int | None = None
+
+        self._build_ui()
+        self._connect_signals()
+        self._populate_resolutions("9:16")
+
+        if initial_video:
+            QTimer.singleShot(150, lambda: self.load_video(initial_video))
+
+    def _build_ui(self) -> None:
+        central = QWidget()
+        self.setCentralWidget(central)
+        root = QVBoxLayout(central)
+        root.setContentsMargins(10, 10, 10, 10)
+        root.setSpacing(8)
+
+        # ------------------------------------------------------------------
+        # Top Bar
+        # ------------------------------------------------------------------
+        top_bar = QFrame()
+        top_bar.setObjectName("TopBar")
+        tl = QHBoxLayout(top_bar)
+        tl.setContentsMargins(10, 8, 10, 8)
+        tl.setSpacing(8)
+
+        self.btn_open = QPushButton("Open Video")
+        self.btn_open.setObjectName("PrimaryButton")
+        tl.addWidget(self.btn_open)
+
+        self.btn_pick_target = QPushButton("Pick Target")
+        self.btn_pick_target.setEnabled(False)
+        tl.addWidget(self.btn_pick_target)
+
+        tl.addWidget(QLabel("Aspect:"))
+        self.combo_aspect = QComboBox()
+        for ar in ("9:16", "4:5", "1:1", "16:9", "3:4", "Custom"):
+            self.combo_aspect.addItem(ar, ar)
+        tl.addWidget(self.combo_aspect)
+
+        tl.addWidget(QLabel("Res:"))
+        self.combo_res = QComboBox()
+        self.combo_res.setMinimumWidth(185)
+        tl.addWidget(self.combo_res)
+
+        self.spin_custom_w = QSpinBox()
+        self.spin_custom_w.setRange(256, 4320)
+        self.spin_custom_w.setSingleStep(2)
+        self.spin_custom_w.setValue(1080)
+        self.spin_custom_w.hide()
+        tl.addWidget(self.spin_custom_w)
+
+        self.lbl_x = QLabel("x")
+        self.lbl_x.hide()
+        tl.addWidget(self.lbl_x)
+
+        self.spin_custom_h = QSpinBox()
+        self.spin_custom_h.setRange(256, 4320)
+        self.spin_custom_h.setSingleStep(2)
+        self.spin_custom_h.setValue(1920)
+        self.spin_custom_h.hide()
+        tl.addWidget(self.spin_custom_h)
+
+        self.btn_save_preset = QPushButton("Save Preset")
+        self.btn_load_preset = QPushButton("Load Preset")
+        self.btn_about = QPushButton("About")
+        tl.addWidget(self.btn_save_preset)
+        tl.addWidget(self.btn_load_preset)
+        tl.addWidget(self.btn_about)
+
+        tl.addStretch(1)
+
+        self.combo_export_preset = QComboBox()
+        self.combo_export_preset.addItem("H.265 Near-Lossless (CQ15)", ExportPreset.HEVC_NEAR_LOSSLESS.value)
+        self.combo_export_preset.addItem("H.264 High Quality (CQ15, Max Compat)", ExportPreset.H264_HIGH_QUALITY.value)
+        self.combo_export_preset.addItem("ProRes 422 (.mov)", ExportPreset.PRORES_422.value)
+        tl.addWidget(self.combo_export_preset)
+
+        self.export_progress = QProgressBar()
+        self.export_progress.setRange(0, 100)
+        self.export_progress.setValue(0)
+        self.export_progress.setFixedWidth(150)
+        self.export_progress.hide()
+        tl.addWidget(self.export_progress)
+
+        self.lbl_export_eta = QLabel("")
+        self.lbl_export_eta.setObjectName("MutedLabel")
+        self.lbl_export_eta.hide()
+        tl.addWidget(self.lbl_export_eta)
+
+        self.btn_cancel_export = QPushButton("Cancel")
+        self.btn_cancel_export.setObjectName("DangerButton")
+        self.btn_cancel_export.hide()
+        tl.addWidget(self.btn_cancel_export)
+
+        self.btn_export = QPushButton("Export")
+        self.btn_export.setObjectName("SuccessButton")
+        self.btn_export.setEnabled(False)
+        tl.addWidget(self.btn_export)
+
+        root.addWidget(top_bar)
+
+        # ------------------------------------------------------------------
+        # Center Workspace: Preview Canvas + Right Inspector
+        # ------------------------------------------------------------------
+        mid = QHBoxLayout()
+        mid.setSpacing(10)
+
+        self.preview = PreviewCanvas(proxy_max_dim=720)
+        mid.addWidget(self.preview, 1)
+
+        self.inspector = InspectorPanel()
+        mid.addWidget(self.inspector)
+        root.addLayout(mid, 1)
+
+        # ------------------------------------------------------------------
+        # Bottom Timeline Bar & Status Bar
+        # ------------------------------------------------------------------
+        self.timeline = TimelineBar()
+        root.addWidget(self.timeline)
+
+        cuda_ok, mode_label = safe_cuda_available()
+        status_bar = self.statusBar()
+        status_bar.setSizeGripEnabled(False)
+        self.lbl_hw_mode = QLabel(f"Mode: {mode_label}")
+        color_hex = "#22C55E" if cuda_ok else "#F59E0B"
+        self.lbl_hw_mode.setStyleSheet(
+            f"color: {color_hex}; font-weight: 600; padding: 0 8px;"
+        )
+        self.lbl_version = QLabel(f"v{APP_VERSION}")
+        self.lbl_version.setObjectName("MutedLabel")
+        self.lbl_version.setStyleSheet("padding: 0 8px;")
+        status_bar.addPermanentWidget(self.lbl_hw_mode)
+        status_bar.addPermanentWidget(self.lbl_version)
+        status_bar.showMessage("Ready — Open or drop a video file to begin.")
+
+    def _connect_signals(self) -> None:
+        self.btn_open.clicked.connect(self._on_open_clicked)
+        self.btn_pick_target.clicked.connect(self._open_target_picker)
+        self.combo_aspect.currentIndexChanged.connect(self._on_aspect_changed)
+        self.combo_res.currentIndexChanged.connect(self._on_res_changed)
+        self.spin_custom_w.valueChanged.connect(lambda _v: self._render_current_frame())
+        self.spin_custom_h.valueChanged.connect(lambda _v: self._render_current_frame())
+        self.btn_save_preset.clicked.connect(self._on_save_preset)
+        self.btn_load_preset.clicked.connect(self._on_load_preset)
+        self.btn_about.clicked.connect(self._on_about_clicked)
+        self.btn_export.clicked.connect(self._on_export_clicked)
+        self.btn_cancel_export.clicked.connect(self._on_cancel_export)
+
+        # Preview <-> Inspector bindings
+        self.preview.eyedropper_mode_changed.connect(self.inspector.set_eyedropper_checked)
+        self.inspector.eyedropper_toggled.connect(self.preview.set_eyedropper_mode)
+        self.preview.white_balance_picked.connect(
+            lambda res: self.inspector.set_white_balance(res.temperature, res.tint)
+        )
+        self.preview.watermark_dragged.connect(self.inspector.set_custom_watermark_pos)
+        self.preview.compare_changed.connect(lambda _b: self._render_current_frame())
+
+        self.inspector.framing_changed.connect(self._render_current_frame)
+        self.inspector.smoothing_changed.connect(self._on_smoothing_changed)
+        self.inspector.color_changed.connect(self._render_current_frame)
+        self.inspector.watermark_changed.connect(self._render_current_frame)
+
+        # Timeline bindings
+        self.timeline.play_toggled.connect(self.toggle_playback)
+        self.timeline.step_requested.connect(self.step_frame)
+        self.timeline.frame_seeked.connect(self.seek_to_frame)
+        self.timeline.relock_requested.connect(self._on_relock_requested)
+
+    # ------------------------------------------------------------------
+    # Drag-and-drop & File Opening
+    # ------------------------------------------------------------------
+
+    def dragEnterEvent(self, event: QDragEnterEvent) -> None:
+        if event.mimeData().hasUrls():
+            for url in event.mimeData().urls():
+                if url.isLocalFile() and Path(url.toLocalFile()).suffix.lower() in _VIDEO_EXTS:
+                    event.acceptProposedAction()
+                    return
+        event.ignore()
+
+    def dropEvent(self, event: QDropEvent) -> None:
+        for url in event.mimeData().urls():
+            if url.isLocalFile():
+                p = Path(url.toLocalFile())
+                if p.suffix.lower() in _VIDEO_EXTS and p.is_file():
+                    self.load_video(str(p))
+                    return
+
+    def _on_open_clicked(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Open Source Video",
+            "",
+            "Video Files (*.mp4 *.mov *.mkv *.avi *.webm *.m4v);;All Files (*.*)",
+        )
+        if path:
+            self.load_video(path)
+
+    def load_video(self, path: str, auto_open_picker: bool = True) -> None:
+        p = Path(path)
+        if not p.is_file():
+            QMessageBox.warning(self, "File Not Found", f"Video does not exist:\n{path}")
+            return
+
+        self._stop_playback()
+        self._close_proxy_reader()
+        self._frame_cache.clear()
+        self.track_result = None
+        self.keyframes = []
+        self._current_frame_idx = 0
+
+        try:
+            meta = VideoReader.probe(p)
+        except Exception as exc:
+            QMessageBox.critical(self, "Video Open Error", f"Failed to probe video:\n{exc}")
+            return
+
+        self.video_path = str(p.resolve())
+        self.video_meta = meta
+        self._proxy_reader = VideoReader(self.video_path)
+        self.setWindowTitle(f"AutoFancam Studio — {p.name} ({meta.width}x{meta.height} @ {meta.fps:.2f}fps)")
+        self.btn_pick_target.setEnabled(True)
+        self.btn_export.setEnabled(False)
+        self.timeline.set_track_result(None, meta.frame_count_estimate, meta.fps)
+        self._render_current_frame()
+
+        if auto_open_picker:
+            self._open_target_picker()
+
+    def _close_proxy_reader(self) -> None:
+        self._play_iter = None
+        if self._proxy_reader is not None:
+            self._proxy_reader.close()
+            self._proxy_reader = None
+
+    # ------------------------------------------------------------------
+    # Aspect & Resolution Controls
+    # ------------------------------------------------------------------
+
+    def _populate_resolutions(self, aspect: str) -> None:
+        self.combo_res.blockSignals(True)
+        self.combo_res.clear()
+        is_custom_ar = aspect == "Custom"
+        if not is_custom_ar and aspect in RESOLUTION_PRESETS:
+            for label, w, h in RESOLUTION_PRESETS[aspect]:
+                self.combo_res.addItem(label, (w, h))
+        self.combo_res.addItem("Custom", None)
+        self.combo_res.setCurrentIndex(0)
+        self.combo_res.blockSignals(False)
+        self._sync_custom_res_visibility()
+
+    def _sync_custom_res_visibility(self) -> None:
+        data = self.combo_res.currentData()
+        show_custom = data is None or self.combo_aspect.currentData() == "Custom"
+        self.spin_custom_w.setVisible(show_custom)
+        self.lbl_x.setVisible(show_custom)
+        self.spin_custom_h.setVisible(show_custom)
+
+    def _on_aspect_changed(self) -> None:
+        ar = str(self.combo_aspect.currentData())
+        self._populate_resolutions(ar)
+        self._render_current_frame()
+
+    def _on_res_changed(self) -> None:
+        data = self.combo_res.currentData()
+        if isinstance(data, tuple) and len(data) == 2:
+            self.spin_custom_w.blockSignals(True)
+            self.spin_custom_h.blockSignals(True)
+            self.spin_custom_w.setValue(int(data[0]))
+            self.spin_custom_h.setValue(int(data[1]))
+            self.spin_custom_w.blockSignals(False)
+            self.spin_custom_h.blockSignals(False)
+        self._sync_custom_res_visibility()
+        self._render_current_frame()
+
+    def get_output_resolution(self) -> tuple[int, int]:
+        data = self.combo_res.currentData()
+        if isinstance(data, tuple) and len(data) == 2 and self.combo_aspect.currentData() != "Custom":
+            return int(data[0]), int(data[1])
+        w = max(2, (self.spin_custom_w.value() // 2) * 2)
+        h = max(2, (self.spin_custom_h.value() // 2) * 2)
+        return w, h
+
+    def get_transform_params(self) -> TransformParams:
+        w, h = self.get_output_resolution()
+        return TransformParams(
+            output_width=w,
+            output_height=h,
+            zoom=self.inspector.sl_zoom.value(),
+            rotation_deg=self.inspector.sl_rotate.value(),
+            headroom_x=self.inspector.sl_headroom_x.value(),
+            headroom_y=self.inspector.sl_headroom_y.value(),
+        )
+
+    # ------------------------------------------------------------------
+    # Target Picker & Tracking Integration
+    # ------------------------------------------------------------------
+
+    def _open_target_picker(self) -> None:
+        if not self.video_path:
+            return
+        self._stop_playback()
+        dlg = TargetPickerDialog(
+            video_path=self.video_path,
+            video_meta=self.video_meta,
+            keyframes=self.keyframes,
+            detector=self.detector,
+            default_proxy_dim=1280,
+            parent=self,
+        )
+        if dlg.exec() == TargetPickerDialog.DialogCode.Accepted and dlg.track_result is not None:
+            self.keyframes = dlg.keyframes
+            self.detector = dlg.detector
+            self.apply_track_result(dlg.track_result)
+        else:
+            # Keep extracted keyframes/detector cached even if user closes dialog
+            if dlg.keyframes:
+                self.keyframes = dlg.keyframes
+            if dlg.detector is not None:
+                self.detector = dlg.detector
+
+    def apply_track_result(self, track_result: TrackResult) -> None:
+        """Load a TrackResult into the studio UI and sync smoothing sliders."""
+        self.track_result = track_result
+        self.video_meta = track_result.video_meta
+        self.inspector.sl_smooth_cutoff.set_value(
+            track_result.config.one_euro_min_cutoff, emit=False
+        )
+        self.inspector.sl_deadzone.set_value(
+            track_result.config.deadzone_ratio * 100.0, emit=False
+        )
+        self.timeline.set_track_result(
+            track_result,
+            len(track_result.frames),
+            track_result.video_meta.fps,
+        )
+        self.btn_export.setEnabled(True)
+        self.seek_to_frame(0)
+
+    def _on_smoothing_changed(self) -> None:
+        if self.track_result is None:
+            return
+        recompute_smoothing(
+            self.track_result,
+            one_euro_min_cutoff=self.inspector.sl_smooth_cutoff.value(),
+            deadzone_ratio=self.inspector.sl_deadzone.value() / 100.0,
+        )
+        self._render_current_frame()
+
+    # ------------------------------------------------------------------
+    # Proxy Frame Access, Playback & Scrubbing
+    # ------------------------------------------------------------------
+
+    def _total_frames(self) -> int:
+        if self.track_result is not None:
+            return len(self.track_result.frames)
+        if self.video_meta is not None:
+            return max(1, self.video_meta.frame_count_estimate)
+        return 0
+
+    def _pts_for_frame(self, idx: int) -> float:
+        if self.track_result is not None and 0 <= idx < len(self.track_result.frames):
+            return self.track_result.frames[idx].pts
+        fps = (self.video_meta.fps if self.video_meta else 30.0) or 30.0
+        return idx / fps
+
+    def _center_and_state_for_frame(self, idx: int) -> tuple[tuple[float, float], str]:
+        if self.track_result is not None and self.track_result.frames:
+            clamped = max(0, min(len(self.track_result.frames) - 1, idx))
+            tf = self.track_result.frames[clamped]
+            return tf.smoothed_center, tf.state
+        if self.video_meta is not None:
+            return (self.video_meta.width * 0.5, self.video_meta.height * 0.5), "untracked"
+        return (0.0, 0.0), ""
+
+    def _cache_put(self, idx: int, pts: float, bgr: np.ndarray) -> None:
+        if idx in self._frame_cache:
+            self._frame_cache.move_to_end(idx)
+        self._frame_cache[idx] = (pts, bgr)
+        while len(self._frame_cache) > self._cache_limit:
+            self._frame_cache.popitem(last=False)
+
+    def _get_proxy_frame(self, idx: int) -> tuple[float, np.ndarray] | None:
+        if idx in self._frame_cache:
+            self._frame_cache.move_to_end(idx)
+            return self._frame_cache[idx]
+        if self._proxy_reader is None:
+            return None
+        pts = self._pts_for_frame(idx)
+        fdata = self._proxy_reader.read_frame_at_time(pts, proxy_max_dim=1280)
+        if fdata is None or fdata.bgr is None:
+            return None
+        self._cache_put(idx, fdata.pts, fdata.bgr)
+        return (fdata.pts, fdata.bgr)
+
+    def _render_current_frame(self) -> None:
+        if self.video_meta is None:
+            return
+        idx = self._current_frame_idx
+        item = self._get_proxy_frame(idx)
+        if item is None:
+            return
+        pts, bgr = item
+        center, state = self._center_and_state_for_frame(idx)
+        self.preview.render_frame(
+            source_bgr=bgr,
+            src_full_w=self.video_meta.width,
+            src_full_h=self.video_meta.height,
+            center_full_xy=center,
+            transform_params=self.get_transform_params(),
+            grade_params=self.inspector.get_color_params(),
+            watermark_cfg=self.inspector.get_watermark_config(),
+            frame_state=state,
+        )
+        self.timeline.set_current_frame(idx, pts=pts)
+
+    def seek_to_frame(self, idx: int) -> None:
+        total = self._total_frames()
+        if total <= 0:
+            return
+        clamped = max(0, min(total - 1, int(idx)))
+        self._current_frame_idx = clamped
+        self.timeline.set_current_frame(clamped, pts=self._pts_for_frame(clamped))
+        if self._is_playing:
+            self._stop_playback()
+        if clamped in self._frame_cache:
+            self._render_current_frame()
+            return
+        self._pending_scrub_idx = clamped
+        if not self._scrub_timer.isActive():
+            self._scrub_timer.start(20)
+
+    def _flush_scrub_seek(self) -> None:
+        if self._pending_scrub_idx is None:
+            return
+        self._current_frame_idx = self._pending_scrub_idx
+        self._pending_scrub_idx = None
+        self._render_current_frame()
+
+    def step_frame(self, delta: int) -> None:
+        self.seek_to_frame(self._current_frame_idx + int(delta))
+
+    def toggle_playback(self) -> None:
+        if self._is_playing:
+            self._stop_playback()
+        else:
+            self._start_playback()
+
+    def _start_playback(self) -> None:
+        if self._proxy_reader is None or self.video_meta is None:
+            return
+        total = self._total_frames()
+        if self._current_frame_idx >= total - 1:
+            self._current_frame_idx = 0
+        start_pts = self._pts_for_frame(self._current_frame_idx)
+        self._play_iter = self._proxy_reader.iter_frames(
+            start_time=start_pts, proxy_max_dim=1280
+        )
+        self._is_playing = True
+        self.timeline.set_playing(True)
+        fps = min(60.0, max(10.0, self.video_meta.fps or 30.0))
+        self._play_timer.start(max(15, int(round(1000.0 / fps))))
+
+    def _stop_playback(self) -> None:
+        self._is_playing = False
+        self._play_timer.stop()
+        self._play_iter = None
+        self.timeline.set_playing(False)
+
+    def _on_play_tick(self) -> None:
+        if not self._is_playing or self._play_iter is None or self.video_meta is None:
+            self._stop_playback()
+            return
+        try:
+            fdata = next(self._play_iter)
+        except StopIteration:
+            self._stop_playback()
+            return
+
+        if fdata.bgr is None:
+            return
+
+        # Match yielded PTS to closest frame index when track_result is loaded
+        if self.track_result is not None and self.track_result.frames:
+            idx = min(
+                len(self.track_result.frames) - 1,
+                max(self._current_frame_idx, int(round(fdata.pts * (self.video_meta.fps or 30.0)))),
+            )
+        else:
+            idx = min(self._total_frames() - 1, self._current_frame_idx + 1)
+
+        self._current_frame_idx = idx
+        self._cache_put(idx, fdata.pts, fdata.bgr)
+        center, state = self._center_and_state_for_frame(idx)
+        self.preview.render_frame(
+            source_bgr=fdata.bgr,
+            src_full_w=self.video_meta.width,
+            src_full_h=self.video_meta.height,
+            center_full_xy=center,
+            transform_params=self.get_transform_params(),
+            grade_params=self.inspector.get_color_params(),
+            watermark_cfg=self.inspector.get_watermark_config(),
+            frame_state=state,
+        )
+        self.timeline.set_current_frame(idx, pts=fdata.pts)
+
+    # ------------------------------------------------------------------
+    # Quick Re-Lock Fix
+    # ------------------------------------------------------------------
+
+    def _on_relock_requested(self, frame_idx: int) -> None:
+        if not self.video_path or self.track_result is None:
+            return
+        self._stop_playback()
+        pts = self._pts_for_frame(frame_idx)
+        with VideoReader(self.video_path) as vr:
+            fdata = vr.read_frame_at_time(pts, proxy_max_dim=None)
+        if fdata is None or fdata.bgr is None:
+            QMessageBox.warning(self, "Frame Read Error", "Could not read full-res frame for re-lock.")
+            return
+
+        dlg = ReLockDialog(
+            frame_bgr=fdata.bgr,
+            frame_index=frame_idx,
+            pts=pts,
+            detector=self.detector,
+            parent=self,
+        )
+        if dlg.exec() == ReLockDialog.DialogCode.Accepted and dlg.selected_center is not None:
+            relock_at_frame(
+                self.track_result,
+                frame_index=frame_idx,
+                new_center=dlg.selected_center,
+                new_bbox=dlg.selected_bbox,
+            )
+            self.timeline.set_track_result(
+                self.track_result,
+                len(self.track_result.frames),
+                self.track_result.video_meta.fps,
+            )
+            self._render_current_frame()
+
+    # ------------------------------------------------------------------
+    # Preset Save / Load
+    # ------------------------------------------------------------------
+
+    def get_current_preset(self) -> StudioPreset:
+        w, h = self.get_output_resolution()
+        return StudioPreset(
+            aspect_ratio=str(self.combo_aspect.currentData()),
+            output_width=w,
+            output_height=h,
+            zoom=self.inspector.sl_zoom.value(),
+            rotation_deg=self.inspector.sl_rotate.value(),
+            headroom_x=self.inspector.sl_headroom_x.value(),
+            headroom_y=self.inspector.sl_headroom_y.value(),
+            one_euro_min_cutoff=self.inspector.sl_smooth_cutoff.value(),
+            deadzone_ratio=self.inspector.sl_deadzone.value() / 100.0,
+            color=self.inspector.get_color_params(),
+            watermark=self.inspector.get_watermark_config(),
+            export_preset=str(self.combo_export_preset.currentData()),
+        )
+
+    def apply_preset(self, preset: StudioPreset) -> None:
+        idx_ar = self.combo_aspect.findData(preset.aspect_ratio)
+        if idx_ar >= 0:
+            self.combo_aspect.setCurrentIndex(idx_ar)
+
+        # Select matching resolution preset or fallback to Custom W x H
+        matched = False
+        for i in range(self.combo_res.count()):
+            data = self.combo_res.itemData(i)
+            if isinstance(data, tuple) and data == (preset.output_width, preset.output_height):
+                self.combo_res.setCurrentIndex(i)
+                matched = True
+                break
+        if not matched:
+            custom_idx = self.combo_res.findData(None)
+            if custom_idx >= 0:
+                self.combo_res.setCurrentIndex(custom_idx)
+            self.spin_custom_w.setValue(preset.output_width)
+            self.spin_custom_h.setValue(preset.output_height)
+
+        self.inspector.sl_zoom.set_value(preset.zoom, emit=False)
+        self.inspector.sl_rotate.set_value(preset.rotation_deg, emit=False)
+        self.inspector.sl_headroom_x.set_value(preset.headroom_x, emit=False)
+        self.inspector.sl_headroom_y.set_value(preset.headroom_y, emit=False)
+        self.inspector.sl_smooth_cutoff.set_value(preset.one_euro_min_cutoff, emit=False)
+        self.inspector.sl_deadzone.set_value(preset.deadzone_ratio * 100.0, emit=False)
+        self.inspector.set_color_params(preset.color)
+        self.inspector.set_watermark_config(preset.watermark)
+
+        exp_idx = self.combo_export_preset.findData(preset.export_preset)
+        if exp_idx >= 0:
+            self.combo_export_preset.setCurrentIndex(exp_idx)
+
+        self._on_smoothing_changed()
+        self._render_current_frame()
+
+    def _on_save_preset(self) -> None:
+        default_preset = str(get_presets_dir() / "autofancam_preset.json")
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Save Studio Preset", default_preset, "JSON Presets (*.json)"
+        )
+        if not path:
+            return
+        self.get_current_preset().save_json(path)
+        self.preview.show_warning_toast(f"Preset saved: {Path(path).name}", duration_ms=2500)
+
+    def _on_load_preset(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Load Studio Preset", str(get_presets_dir()), "JSON Presets (*.json)"
+        )
+        if not path:
+            return
+        try:
+            preset = StudioPreset.load_json(path)
+            self.apply_preset(preset)
+        except Exception as exc:
+            QMessageBox.critical(self, "Preset Load Error", str(exc))
+
+    def _on_about_clicked(self) -> None:
+        _, mode_label = safe_cuda_available()
+        ff_path = find_ffmpeg() or "Not found"
+        fp_path = find_ffprobe() or "Not found"
+        QMessageBox.about(
+            self,
+            f"About {APP_NAME}",
+            f"<b>{APP_NAME} v{APP_VERSION}</b><br><br>"
+            f"AI Dual-Lock Fancam Reframing, Color Grading & Export Studio.<br><br>"
+            f"<b>Hardware Mode:</b> {mode_label}<br>"
+            f"<b>FFmpeg:</b> {ff_path}<br>"
+            f"<b>FFprobe:</b> {fp_path}<br>"
+            f"<b>Presets Folder:</b> {get_presets_dir()}<br>"
+            f"<b>Diagnostic Log:</b> {get_log_file()}",
+        )
+
+    # ------------------------------------------------------------------
+    # Full-Resolution FFmpeg Export
+    # ------------------------------------------------------------------
+
+    def _on_export_clicked(self) -> None:
+        if not self.video_path or self.track_result is None or self._export_worker is not None:
+            return
+
+        self._stop_playback()
+        preset_enum = ExportPreset(str(self.combo_export_preset.currentData()))
+        src = Path(self.video_path)
+        ext = ".mov" if preset_enum == ExportPreset.PRORES_422 else ".mp4"
+        default_name = str(src.with_name(f"{src.stem}_fancam{ext}"))
+        flt = "MOV Video (*.mov)" if ext == ".mov" else "MP4 Video (*.mp4)"
+
+        out_path, _ = QFileDialog.getSaveFileName(self, "Export Fancam", default_name, flt)
+        if not out_path:
+            return
+
+        self.btn_export.setEnabled(False)
+        self.btn_open.setEnabled(False)
+        self.btn_pick_target.setEnabled(False)
+        self.export_progress.setValue(0)
+        self.export_progress.show()
+        self.lbl_export_eta.setText("Starting export...")
+        self.lbl_export_eta.show()
+        self.btn_cancel_export.show()
+
+        self._export_worker = ExportWorker(
+            source_video=self.video_path,
+            output_path=out_path,
+            track_result=self.track_result,
+            transform_params=self.get_transform_params(),
+            grade_params=self.inspector.get_color_params(),
+            watermark_cfg=self.inspector.get_watermark_config(),
+            export_config=ExportConfig(preset=preset_enum),
+            parent=self,
+        )
+        self._export_worker.progress.connect(self._on_export_progress)
+        self._export_worker.finished_ok.connect(self._on_export_ok)
+        self._export_worker.cancelled.connect(self._on_export_cancelled)
+        self._export_worker.failed.connect(self._on_export_fail)
+        self._export_worker.start()
+
+    def _on_export_progress(self, written: int, total: int, fps: float, eta: float) -> None:
+        pct = min(100, int(round(100.0 * written / float(max(1, total)))))
+        self.export_progress.setValue(pct)
+        m, s = divmod(max(0, int(round(eta))), 60)
+        self.lbl_export_eta.setText(f"{pct}% | {fps:.1f} fps | ETA {m:02d}:{s:02d}")
+
+    def _reset_export_ui(self) -> None:
+        self._export_worker = None
+        self.export_progress.hide()
+        self.lbl_export_eta.hide()
+        self.btn_cancel_export.hide()
+        self.btn_export.setEnabled(self.track_result is not None)
+        self.btn_open.setEnabled(True)
+        self.btn_pick_target.setEnabled(self.video_path is not None)
+
+    def _on_export_ok(self, res: ExportResult) -> None:
+        self._reset_export_ui()
+        QMessageBox.information(
+            self,
+            "Export Complete",
+            f"Saved: {res.output_path}\n"
+            f"Encoder: {res.encoder_used}  |  {res.width}x{res.height} @ {res.target_fps:.2f}fps\n"
+            f"Frames: {res.cfr_frames_written}  |  Audio copied: {res.has_audio}  |  Time: {res.elapsed_sec:.1f}s",
+        )
+
+    def _on_export_cancelled(self) -> None:
+        self._reset_export_ui()
+        self.preview.show_warning_toast("Export cancelled.", duration_ms=3000)
+
+    def _on_export_fail(self, err: str) -> None:
+        self._reset_export_ui()
+        QMessageBox.critical(self, "Export Error", err)
+
+    def _on_cancel_export(self) -> None:
+        if self._export_worker is not None:
+            self.lbl_export_eta.setText("Cancelling...")
+            self._export_worker.request_cancel()
+
+    # ------------------------------------------------------------------
+    # Keyboard Shortcuts & Shutdown
+    # ------------------------------------------------------------------
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:
+        focused = QApplication.focusWidget()
+        if isinstance(focused, (QLineEdit, QDoubleSpinBox, QSpinBox)):
+            super().keyPressEvent(event)
+            return
+
+        if event.key() == Qt.Key.Key_Space:
+            self.toggle_playback()
+            event.accept()
+            return
+        if event.key() == Qt.Key.Key_Left:
+            self.step_frame(-1)
+            event.accept()
+            return
+        if event.key() == Qt.Key.Key_Right:
+            self.step_frame(1)
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    def closeEvent(self, event) -> None:
+        self._stop_playback()
+        if self._export_worker is not None:
+            self._export_worker.request_cancel()
+            self._export_worker.wait()
+        if self._extract_worker is not None:
+            self._extract_worker.wait()
+        self._close_proxy_reader()
+        cleanup_input_cache()
+        super().closeEvent(event)

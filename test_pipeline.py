@@ -1,0 +1,1169 @@
+"""CLI verification and end-to-end self-test for AutoFancam Studio Phase 1 Core."""
+
+from __future__ import annotations
+
+import argparse
+import math
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import cv2
+import numpy as np
+from PIL import Image, ImageDraw
+
+from core.color_grade import (
+    ColorGradeParams,
+    apply_grade,
+    pick_white_balance,
+)
+from core.env_check import find_ffmpeg, get_environment_report, print_environment_report
+from core.exporter import ExportConfig, ExportPreset, GPUFrameRenderer, VideoExporter
+from core.reid import AppearanceReIDExtractor
+from core.sampler import (
+    IdentityBank,
+    PersonDetection,
+    YOLOPersonDetector,
+    extract_keyframes,
+    save_contact_sheet,
+)
+from core.tracker import (
+    DualLockTracker,
+    FaceEmbeddingExtractor,
+    TrackerConfig,
+    resolve_detect_stride,
+)
+from core.transform import ASPECT_PRESETS, TransformParams, transform_frame
+from core.video_io import FFmpegProxyReader, VideoReader
+from core.watermark import WatermarkConfig, WatermarkRenderer
+
+
+# ---------------------------------------------------------------------------
+# Synthetic Test Helpers (used only by --self-test)
+# ---------------------------------------------------------------------------
+
+
+def _draw_synthetic_dancer(
+    canvas: np.ndarray,
+    cx: float,
+    cy: float,
+    h: int,
+    w: int,
+    torso_bgr: tuple[int, int, int],
+    legs_bgr: tuple[int, int, int],
+    head_bgr: tuple[int, int, int],
+) -> tuple[float, float, float, float]:
+    """Draw a distinctive 3-part dancer silhouette and return its (x1, y1, x2, y2) bbox."""
+    x1 = cx - w * 0.5
+    y1 = cy - h * 0.5
+    x2 = cx + w * 0.5
+    y2 = cy + h * 0.5
+
+    ix1, iy1, ix2, iy2 = int(round(x1)), int(round(y1)), int(round(x2)), int(round(y2))
+    # Head
+    head_r = max(8, int(round(w * 0.24)))
+    cv2.circle(canvas, (int(round(cx)), iy1 + head_r + 4), head_r, head_bgr, -1)
+    # Torso
+    ty1 = iy1 + int(round(h * 0.20))
+    ty2 = iy1 + int(round(h * 0.58))
+    cv2.rectangle(canvas, (ix1 + 6, ty1), (ix2 - 6, ty2), torso_bgr, -1)
+    # Belt/stripe accent
+    by1 = iy1 + int(round(h * 0.52))
+    cv2.rectangle(canvas, (ix1 + 6, by1), (ix2 - 6, ty2), (240, 220, 80), -1)
+    # Legs
+    ly1 = ty2
+    ly2 = iy2
+    mid_x = int(round(cx))
+    cv2.rectangle(canvas, (ix1 + 10, ly1), (mid_x - 4, ly2), legs_bgr, -1)
+    cv2.rectangle(canvas, (mid_x + 4, ly1), (ix2 - 10, ly2), legs_bgr, -1)
+    return (x1, y1, x2, y2)
+
+
+def _scene_positions(t: float) -> tuple[tuple[float, float], tuple[float, float] | None, bool]:
+    """Return (target_xy, distractor_xy, is_occluded) at timestamp t in [0, 4.0]."""
+    # Target dancer A moves smoothly from x=520 to x=1400 with subtle vertical sway
+    ax = 520.0 + (1400.0 - 520.0) * (t / 4.0)
+    ay = 560.0 + 18.0 * math.sin(2.0 * math.pi * t * 1.2)
+
+    # Distractor dancer B crosses right in front of A between t=1.4s and t=2.5s
+    if 1.1 <= t <= 2.8:
+        bx = ax + (t - 1.95) * -520.0
+        by = ay + 6.0
+        occluded = abs(bx - ax) < 70.0  # t ~ [1.81, 2.09]
+        return (ax, ay), (bx, by), occluded
+    return (ax, ay), None, False
+
+
+def _generate_synthetic_video(out_path: Path, ffmpeg_path: str) -> Path:
+    """Create a 1920x1080 30fps 4.0s Rec.709 test video with real 440Hz AAC stereo audio."""
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    w, h, fps, duration = 1920, 1080, 30, 4.0
+    total_frames = int(fps * duration)
+
+    cmd = [
+        ffmpeg_path,
+        "-y",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-f",
+        "rawvideo",
+        "-vcodec",
+        "rawvideo",
+        "-pix_fmt",
+        "bgr24",
+        "-s",
+        f"{w}x{h}",
+        "-r",
+        str(fps),
+        "-i",
+        "-",
+        "-f",
+        "lavfi",
+        "-i",
+        f"sine=frequency=440:sample_rate=48000:duration={duration}",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-crf",
+        "16",
+        "-vf",
+        "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv",
+        "-color_primaries",
+        "bt709",
+        "-color_trc",
+        "bt709",
+        "-colorspace",
+        "bt709",
+        "-color_range",
+        "tv",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "192k",
+        "-ac",
+        "2",
+        "-shortest",
+        str(out_path),
+    ]
+
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
+    assert proc.stdin is not None
+
+    # Precompute textured gradient background so rotated corners are visibly colorful
+    yy, xx = np.mgrid[0:h, 0:w]
+    bg = np.zeros((h, w, 3), dtype=np.uint8)
+    bg[:, :, 0] = (50 + (xx * 130 // w)).astype(np.uint8)
+    bg[:, :, 1] = (45 + (yy * 110 // h)).astype(np.uint8)
+    bg[:, :, 2] = (70 + ((w - xx) * 110 // w)).astype(np.uint8)
+    # Stage floor band + subtle grid
+    bg[740:, :] = (55, 50, 75)
+    for gx in range(0, w, 160):
+        cv2.line(bg, (gx, 0), (gx, h), (95, 95, 115), 2)
+
+    for idx in range(total_frames):
+        t = idx / float(fps)
+        frame = bg.copy()
+        (ax, ay), distractor, occluded = _scene_positions(t)
+
+        # Draw target dancer A (crimson torso, navy legs) unless fully occluded behind B
+        if not occluded:
+            _draw_synthetic_dancer(
+                frame,
+                ax,
+                ay,
+                h=420,
+                w=130,
+                torso_bgr=(45, 35, 220),
+                legs_bgr=(150, 60, 40),
+                head_bgr=(175, 200, 235),
+            )
+
+        # Draw crossing distractor dancer B (bright cyan torso, pale gray legs)
+        if distractor is not None:
+            bx, by = distractor
+            _draw_synthetic_dancer(
+                frame,
+                bx,
+                by,
+                h=430,
+                w=140,
+                torso_bgr=(230, 210, 40),
+                legs_bgr=(210, 210, 210),
+                head_bgr=(160, 185, 215),
+            )
+
+        proc.stdin.write(frame.tobytes())
+
+    proc.stdin.close()
+    _, err = proc.communicate()
+    if proc.returncode != 0:
+        raise RuntimeError(f"Failed to generate synthetic test video: {err.decode('utf-8', 'replace')}")
+    return out_path
+
+
+class _SyntheticSceneDetector:
+    """Deterministic detector matching the synthetic 2-dancer scene (used in --self-test)."""
+
+    def detect(
+        self,
+        frame_bgr: np.ndarray,
+        conf: float | None = None,
+        scale_to: tuple[int, int] | None = None,
+    ) -> list[PersonDetection]:
+        # Identify target vs distractor blobs via color thresholding in frame_bgr
+        h_in, w_in = frame_bgr.shape[:2]
+        sx = (scale_to[0] / float(w_in)) if scale_to else 1.0
+        sy = (scale_to[1] / float(h_in)) if scale_to else 1.0
+
+        dets: list[PersonDetection] = []
+        # Target torso: high R, low B/G; Distractor torso: high B/G, low R
+        b = frame_bgr[:, :, 0].astype(np.int16)
+        g = frame_bgr[:, :, 1].astype(np.int16)
+        r = frame_bgr[:, :, 2].astype(np.int16)
+
+        masks = [
+            (r > 195) & (b < 80) & (g < 80),       # Target A
+            (b > 190) & (g > 175) & (r < 85),      # Distractor B
+        ]
+        raw_boxes: list[tuple[float, float, float, float]] = []
+        for mask in masks:
+            ys, xs = np.where(mask)
+            if len(xs) < 100:
+                continue
+            tx1, tx2 = float(xs.min()), float(xs.max())
+            ty1, ty2 = float(ys.min()), float(ys.max())
+            tw = tx2 - tx1
+            th = ty2 - ty1
+            # Expand torso box to full-body height
+            bx1 = max(0.0, tx1 - tw * 0.1) * sx
+            bx2 = min(float(w_in), tx2 + tw * 0.1) * sx
+            by1 = max(0.0, ty1 - th * 0.55) * sy
+            by2 = min(float(h_in), ty2 + th * 1.15) * sy
+            raw_boxes.append((bx1, by1, bx2, by2))
+
+        raw_boxes.sort(key=lambda box: box[0])
+        for idx, box in enumerate(raw_boxes):
+            area = max(0.0, box[2] - box[0]) * max(0.0, box[3] - box[1])
+            dets.append(PersonDetection(det_id=idx, bbox=box, confidence=0.95, area=area))
+        return dets
+
+
+def _create_test_png_logo(path: Path) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    img = Image.new("RGBA", (240, 240), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+    draw.ellipse((16, 16, 224, 224), fill=(255, 70, 130, 220), outline=(255, 255, 255, 255), width=8)
+    draw.polygon([(95, 75), (95, 165), (170, 120)], fill=(255, 255, 255, 245))
+    img.save(str(path))
+    return path
+
+
+# ---------------------------------------------------------------------------
+# Self-Test Suite
+# ---------------------------------------------------------------------------
+
+
+def run_self_test() -> int:
+    print("\n[1/7] Checking environment & core imports...")
+    rep = print_environment_report(get_environment_report(probe_hw=True))
+    ffmpeg_path = find_ffmpeg()
+    assert ffmpeg_path is not None, "FFmpeg must be available"
+
+    work_dir = Path("test_outputs") / "self_test"
+    work_dir.mkdir(parents=True, exist_ok=True)
+
+    # ------------------------------------------------------------------
+    # 2. Generate synthetic 16:9 Rec.709 video + audio & test sampling
+    # ------------------------------------------------------------------
+    print("\n[2/7] Generating synthetic 16:9 video + audio & testing sampler...")
+    synth_video = _generate_synthetic_video(work_dir / "synthetic_16x9.mp4", ffmpeg_path)
+    meta_probe = VideoReader.probe(synth_video)
+    assert meta_probe.width == 1920 and meta_probe.height == 1080
+    assert meta_probe.has_audio, "Synthetic test video missing audio stream"
+    assert meta_probe.color.primaries == "bt709", f"Unexpected primaries: {meta_probe.color.primaries}"
+
+    synth_det = _SyntheticSceneDetector()
+    meta, keyframes = extract_keyframes(
+        synth_video, num_samples=12, detector=synth_det, proxy_max_dim=1280  # type: ignore[arg-type]
+    )
+    assert len(keyframes) == 12, f"Expected 12 keyframes, got {len(keyframes)}"
+    sheet_path = save_contact_sheet(keyframes, work_dir / "contact_sheet.jpg")
+    assert sheet_path.is_file()
+
+    # Build multi-angle IdentityBank from clean frames (start, early, late)
+    reid = AppearanceReIDExtractor(device="auto")
+    bank = IdentityBank()
+    for kf in (keyframes[0], keyframes[2], keyframes[-1]):
+        assert kf.detections, f"No detections in keyframe {kf.sample_index}"
+        # Pick the crimson-torso target dancer (never the distractor)
+        chosen = min(
+            kf.detections,
+            key=lambda d: abs(0.5 * (d.bbox[0] + d.bbox[2]) - _scene_positions(kf.timestamp)[0][0]),
+        )
+        bank.add_sample(
+            kf.frame_bgr,
+            chosen.bbox,
+            timestamp=kf.timestamp,
+            angle_label="front" if kf.sample_index == 0 else "side",
+            reid_extractor=reid,
+        )
+    bank_path = bank.save(work_dir / "identity_bank.json")
+    bank_loaded = IdentityBank.load(bank_path)
+    assert bank_loaded.num_samples == bank.num_samples == 3
+    print(f"    OK: {len(keyframes)} keyframes sampled, IdentityBank ({bank.num_samples} samples) saved.")
+
+    # Also smoke-test real YOLO + InsightFace initialization
+    print("    Smoke-testing real YOLOPersonDetector & FaceEmbeddingExtractor init...", flush=True)
+    real_yolo = YOLOPersonDetector(model_name="yolo11n.pt", conf=0.35, device="auto")
+    _ = real_yolo.detect(keyframes[0].frame_bgr[:480, :640])
+    face_ext = FaceEmbeddingExtractor(device="auto", verbose=True)
+    assert "TensorrtExecutionProvider" not in face_ext.active_providers, (
+        f"Forbidden TensorRT provider active: {face_ext.active_providers}"
+    )
+    assert set(face_ext._app.models.keys()).issubset({"detection", "recognition"}), (
+        f"Unexpected InsightFace modules loaded: {list(face_ext._app.models.keys())}"
+    )
+    _ = face_ext.extract_in_person_crop(keyframes[0].frame_bgr, keyframes[0].detections[0].bbox)
+    print(f"    OK: YOLO device={real_yolo.device}, InsightFace providers={face_ext.active_providers}", flush=True)
+
+    # Verify auto detect-stride rules
+    assert resolve_detect_stride(60.0, None) == 4
+    assert resolve_detect_stride(50.0, None) == 4
+    assert resolve_detect_stride(30.0, None) == 2
+    assert resolve_detect_stride(24.0, None) == 1
+    assert resolve_detect_stride(60.0, 1) == 1
+
+    # Verify FFmpegProxyReader CPU fallback decodes cleanly
+    with FFmpegProxyReader(
+        synth_video, proxy_max_dim=720, decode_stride=2, use_hw_decode=False
+    ) as cpu_proxy:
+        cpu_frames = list(cpu_proxy.iter_frames(verbose=False))
+        assert cpu_proxy.backend == "ffmpeg_cpu", f"Unexpected backend: {cpu_proxy.backend}"
+        assert len(cpu_frames) == 120, f"Expected 120 frames from CPU proxy, got {len(cpu_frames)}"
+        assert cpu_frames[0].bgr is not None and cpu_frames[1].bgr is None
+
+    # ------------------------------------------------------------------
+    # 3. Anti-occlusion tracking & One-Euro + Deadzone smoothing
+    # ------------------------------------------------------------------
+    print("\n[3/7] Running Dual-Lock anti-occlusion tracking & smoothing test (detect_stride=2)...", flush=True)
+    tracker_cfg = TrackerConfig(
+        proxy_max_dim=960,
+        body_lock_threshold=0.74,
+        occlusion_iou_threshold=0.25,
+        deadzone_ratio=0.018,
+        one_euro_min_cutoff=0.45,
+        one_euro_beta=0.001,
+        detect_stride=2,
+        verbose=True,
+    )
+    tracker = DualLockTracker(
+        config=tracker_cfg,
+        detector=synth_det,  # type: ignore[arg-type]
+        reid_extractor=reid,
+        enable_face=False,
+    )
+    track_res = tracker.track_video(synth_video, bank_loaded)
+    assert len(track_res.frames) >= 115, f"Too few tracked frames: {len(track_res.frames)}"
+    assert any(tf.state == "interpolated" for tf in track_res.frames), "Expected strided interpolated frames"
+    assert len(track_res.warnings) >= 1, "Expected at least 1 occlusion WarningMarker during crossing"
+    assert track_res.timing is not None and track_res.timing.total_sec > 0.0, "Missing tracking timing telemetry"
+
+    # Regression unit check: confirmed face match must beat higher-body-score no-face distractor
+    from core.tracker import _Tracklet, _TrackletManager
+    reg_bank = IdentityBank()
+    pos_face = np.zeros(512, dtype=np.float32)
+    pos_face[0] = 1.0
+    reg_bank.face_embeddings.append(pos_face)
+    reg_bank.body_embeddings.append(np.ones(960, dtype=np.float32) / math.sqrt(960.0))
+    reg_bank.color_descriptors.append(np.ones(176, dtype=np.float32) / math.sqrt(176.0))
+
+    class _StubFaceExt:
+        def extract_in_person_crop_with_box(self, frame_bgr, person_bbox):
+            if person_bbox[0] < 400:
+                return None  # Distractor has no visible face
+            return pos_face.copy(), (person_bbox[0] + 20, person_bbox[1] + 10, person_bbox[0] + 60, person_bbox[1] + 50)
+
+    class _StubReID:
+        def extract(self, frame_bgr, bboxes):
+            from core.reid import BodyFeature
+            out = []
+            for b in bboxes:
+                if b[0] < 400:
+                    # Distractor has near-1.0 body score
+                    out.append(BodyFeature(np.ones(960, dtype=np.float32) / math.sqrt(960.0), np.ones(176, dtype=np.float32) / math.sqrt(176.0)))
+                else:
+                    # Target has lower body score (0.72) but confirmed face
+                    v = np.zeros(960, dtype=np.float32); v[:500] = 1.0 / math.sqrt(500.0)
+                    c = np.zeros(176, dtype=np.float32); c[:90] = 1.0 / math.sqrt(90.0)
+                    out.append(BodyFeature(v, c))
+            return out
+
+    reg_tracker = DualLockTracker(
+        config=TrackerConfig(verbose=False),
+        detector=synth_det,  # type: ignore[arg-type]
+        reid_extractor=_StubReID(),  # type: ignore[arg-type]
+        face_extractor=_StubFaceExt(),  # type: ignore[arg-type]
+        enable_face=True,
+    )
+    stub_dets = [
+        PersonDetection(0, (100.0, 100.0, 220.0, 500.0), 0.9, 48000.0),
+        PersonDetection(1, (700.0, 100.0, 820.0, 500.0), 0.9, 48000.0),
+    ]
+    tmgr = _TrackletManager()
+    tids = tmgr.update(stub_dets, 0.0, 1280, 720)
+    win_idx, _, win_f, _, win_st, _ = reg_tracker._score_candidates(
+        proxy_bgr=np.zeros((720, 1280, 3), dtype=np.uint8),
+        proxy_dets=stub_dets,
+        full_dets=stub_dets,
+        det_tids=tids,
+        tracklets=tmgr.tracklets,
+        active_target_tid=None,
+        identity_bank=reg_bank,
+        last_confident_bbox=stub_dets[0].bbox,
+        last_confident_pts=0.0,
+        current_pts=0.03,
+        src_w=1280,
+        src_h=720,
+    )
+    assert win_idx == 1 and win_st == "locked_face" and win_f >= 0.99, (
+        f"Face-priority regression failed: win_idx={win_idx}, state={win_st}, face={win_f}"
+    )
+
+    # Conditional face recognition unit check: skip when isolated + high Re-ID + high IoU,
+    # trigger periodically when forced, and trigger immediately when distractor overlaps or Re-ID drops.
+    class _CountingFaceExt:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def extract_in_person_crop_with_box(self, frame_bgr, person_bbox):
+            self.calls += 1
+            return pos_face.copy(), (
+                person_bbox[0] + 20,
+                person_bbox[1] + 10,
+                person_bbox[0] + 60,
+                person_bbox[1] + 50,
+            )
+
+    class _HighLowReID:
+        def __init__(self, target_high: bool = True) -> None:
+            self.target_high = target_high
+
+        def extract(self, frame_bgr, bboxes):
+            from core.reid import BodyFeature
+
+            out = []
+            for idx, _ in enumerate(bboxes):
+                if idx == 0 and self.target_high:
+                    out.append(
+                        BodyFeature(
+                            np.ones(960, dtype=np.float32) / math.sqrt(960.0),
+                            np.ones(176, dtype=np.float32) / math.sqrt(176.0),
+                        )
+                    )
+                else:
+                    v = np.zeros(960, dtype=np.float32)
+                    v[700:] = 1.0 / math.sqrt(260.0)
+                    c = np.zeros(176, dtype=np.float32)
+                    c[120:] = 1.0 / math.sqrt(56.0)
+                    out.append(BodyFeature(v, c))
+            return out
+
+    cnt_face = _CountingFaceExt()
+    high_reid = _HighLowReID(target_high=True)
+    cond_tracker = DualLockTracker(
+        config=TrackerConfig(verbose=False),
+        detector=synth_det,  # type: ignore[arg-type]
+        reid_extractor=high_reid,  # type: ignore[arg-type]
+        face_extractor=cnt_face,  # type: ignore[arg-type]
+        enable_face=True,
+    )
+    iso_det = [PersonDetection(0, (700.0, 100.0, 820.0, 500.0), 0.9, 48000.0)]
+    cond_mgr = _TrackletManager()
+    cond_tids = cond_mgr.update(iso_det, 0.0, 1280, 720)
+    cond_mgr.tracklets[cond_tids[0]].is_target_confirmed = True
+
+    # 1) Isolated + confirmed + high Re-ID + high IoU + force_face_check=False -> skips InsightFace
+    cnt_face.calls = 0
+    c_idx, _, _, _, c_st, _ = cond_tracker._score_candidates(
+        proxy_bgr=np.zeros((720, 1280, 3), dtype=np.uint8),
+        proxy_dets=iso_det,
+        full_dets=iso_det,
+        det_tids=cond_tids,
+        tracklets=cond_mgr.tracklets,
+        active_target_tid=cond_tids[0],
+        identity_bank=reg_bank,
+        last_confident_bbox=iso_det[0].bbox,
+        last_confident_pts=0.0,
+        current_pts=0.05,
+        src_w=1280,
+        src_h=720,
+        force_face_check=False,
+    )
+    assert c_idx == 0 and c_st == "locked_body" and cnt_face.calls == 0, (
+        f"Expected InsightFace skip when isolated, got calls={cnt_face.calls}, state={c_st}"
+    )
+
+    # 2) Periodic check (force_face_check=True) -> runs InsightFace on 1 crop
+    cnt_face.calls = 0
+    c_idx, _, _, _, c_st, _ = cond_tracker._score_candidates(
+        proxy_bgr=np.zeros((720, 1280, 3), dtype=np.uint8),
+        proxy_dets=iso_det,
+        full_dets=iso_det,
+        det_tids=cond_tids,
+        tracklets=cond_mgr.tracklets,
+        active_target_tid=cond_tids[0],
+        identity_bank=reg_bank,
+        last_confident_bbox=iso_det[0].bbox,
+        last_confident_pts=0.0,
+        current_pts=0.05,
+        src_w=1280,
+        src_h=720,
+        force_face_check=True,
+    )
+    assert c_idx == 0 and c_st == "locked_face" and cnt_face.calls == 1, (
+        f"Expected 1 InsightFace call on periodic verify, got calls={cnt_face.calls}, state={c_st}"
+    )
+
+    # 3) Overlapping distractor -> triggers InsightFace immediately even with force_face_check=False
+    crowd_dets = [
+        PersonDetection(0, (700.0, 100.0, 820.0, 500.0), 0.9, 48000.0),
+        PersonDetection(1, (740.0, 100.0, 860.0, 500.0), 0.9, 48000.0),
+    ]
+    crowd_tids = cond_mgr.update(crowd_dets, 0.1, 1280, 720)
+    cnt_face.calls = 0
+    _ = cond_tracker._score_candidates(
+        proxy_bgr=np.zeros((720, 1280, 3), dtype=np.uint8),
+        proxy_dets=crowd_dets,
+        full_dets=crowd_dets,
+        det_tids=crowd_tids,
+        tracklets=cond_mgr.tracklets,
+        active_target_tid=crowd_tids[0],
+        identity_bank=reg_bank,
+        last_confident_bbox=crowd_dets[0].bbox,
+        last_confident_pts=0.05,
+        current_pts=0.10,
+        src_w=1280,
+        src_h=720,
+        force_face_check=False,
+    )
+    assert cnt_face.calls == 2, f"Expected InsightFace on all 2 overlapping candidates, got {cnt_face.calls}"
+
+    # 4) Re-ID confidence drop -> triggers InsightFace immediately even when isolated
+    high_reid.target_high = False
+    cnt_face.calls = 0
+    _ = cond_tracker._score_candidates(
+        proxy_bgr=np.zeros((720, 1280, 3), dtype=np.uint8),
+        proxy_dets=iso_det,
+        full_dets=iso_det,
+        det_tids=cond_tids,
+        tracklets=cond_mgr.tracklets,
+        active_target_tid=cond_tids[0],
+        identity_bank=reg_bank,
+        last_confident_bbox=iso_det[0].bbox,
+        last_confident_pts=0.05,
+        current_pts=0.10,
+        src_w=1280,
+        src_h=720,
+        force_face_check=False,
+    )
+    assert cnt_face.calls == 1, f"Expected InsightFace when Re-ID drops, got {cnt_face.calls}"
+
+    # 5) Profile-safe confirmed-tracklet protection: a single unreliable side-profile face
+    # (is_frontal_reliable=False, low sim) must NOT ban an already-confirmed target tracklet.
+    class _UnreliableProfileFaceExt:
+        def extract_in_person_crop_detailed(self, frame_bgr, person_bbox):
+            bad_emb = np.zeros(512, dtype=np.float32)
+            bad_emb[10] = 1.0
+            return bad_emb, (
+                person_bbox[0] + 20,
+                person_bbox[1] + 10,
+                person_bbox[0] + 60,
+                person_bbox[1] + 50,
+            ), False
+
+    prof_tracker = DualLockTracker(
+        config=TrackerConfig(verbose=False),
+        detector=synth_det,  # type: ignore[arg-type]
+        reid_extractor=_HighLowReID(target_high=True),  # type: ignore[arg-type]
+        face_extractor=_UnreliableProfileFaceExt(),  # type: ignore[arg-type]
+        enable_face=True,
+    )
+    prof_mgr = _TrackletManager()
+    prof_tids = prof_mgr.update(iso_det, 0.0, 1280, 720)
+    prof_mgr.tracklets[prof_tids[0]].is_target_confirmed = True
+    p_idx, _, _, _, p_st, _ = prof_tracker._score_candidates(
+        proxy_bgr=np.zeros((720, 1280, 3), dtype=np.uint8),
+        proxy_dets=iso_det,
+        full_dets=iso_det,
+        det_tids=prof_tids,
+        tracklets=prof_mgr.tracklets,
+        active_target_tid=prof_tids[0],
+        identity_bank=reg_bank,
+        last_confident_bbox=iso_det[0].bbox,
+        last_confident_pts=0.0,
+        current_pts=0.05,
+        src_w=1280,
+        src_h=720,
+        force_face_check=True,
+    )
+    assert p_idx == 0 and not prof_mgr.tracklets[prof_tids[0]].is_impostor_confirmed, (
+        f"Unreliable profile falsely vetoed confirmed target: p_idx={p_idx}, st={p_st}"
+    )
+
+    # 6) Negative body veto: reject non-active candidate matching negative body gallery
+    neg_body_bank = IdentityBank()
+    pos_b = np.zeros(960, dtype=np.float32); pos_b[:480] = 1.0 / math.sqrt(480.0)
+    pos_c = np.zeros(176, dtype=np.float32); pos_c[:88] = 1.0 / math.sqrt(88.0)
+    neg_b = np.zeros(960, dtype=np.float32); neg_b[480:] = 1.0 / math.sqrt(480.0)
+    neg_c = np.zeros(176, dtype=np.float32); neg_c[88:] = 1.0 / math.sqrt(88.0)
+    neg_body_bank.body_embeddings.append(pos_b)
+    neg_body_bank.color_descriptors.append(pos_c)
+    neg_body_bank.negative_body_embeddings.append(neg_b)
+    neg_body_bank.negative_color_descriptors.append(neg_c)
+
+    class _NegBodyReID:
+        def extract(self, frame_bgr, bboxes):
+            from core.reid import BodyFeature
+            return [BodyFeature(neg_b.copy(), neg_c.copy()) for _ in bboxes]
+
+    nb_tracker = DualLockTracker(
+        config=TrackerConfig(verbose=False, body_lock_threshold=0.0),
+        detector=synth_det,  # type: ignore[arg-type]
+        reid_extractor=_NegBodyReID(),  # type: ignore[arg-type]
+        enable_face=False,
+    )
+    nb_mgr = _TrackletManager()
+    nb_tids = nb_mgr.update(iso_det, 0.0, 1280, 720)
+    nb_idx, _, _, _, nb_reason, _ = nb_tracker._score_candidates(
+        proxy_bgr=np.zeros((720, 1280, 3), dtype=np.uint8),
+        proxy_dets=iso_det,
+        full_dets=iso_det,
+        det_tids=nb_tids,
+        tracklets=nb_mgr.tracklets,
+        active_target_tid=None,
+        identity_bank=neg_body_bank,
+        last_confident_bbox=iso_det[0].bbox,
+        last_confident_pts=0.0,
+        current_pts=0.05,
+        src_w=1280,
+        src_h=720,
+    )
+    assert nb_idx is None and nb_reason == "impostor_veto", (
+        f"Expected negative body veto, got idx={nb_idx}, reason={nb_reason}"
+    )
+
+    # Verify tracker never snapped to the crossing distractor during t in [1.7, 2.2]
+    max_target_err = 0.0
+    for tf in track_res.frames:
+        expected_ax, _ = _scene_positions(tf.pts)[0]
+        err = abs(tf.smoothed_center[0] - expected_ax)
+        max_target_err = max(max_target_err, err)
+        assert err < 95.0, (
+            f"Tracker snapped off target at t={tf.pts:.2f}s (x={tf.smoothed_center[0]:.1f} vs {expected_ax:.1f})"
+        )
+
+    track_res.save(work_dir / "track_result.json")
+    print(
+        f"    OK: tracked {len(track_res.frames)} frames, warnings={len(track_res.warnings)} "
+        f"(first @ {track_res.warnings[0].start_pts:.2f}s-{track_res.warnings[0].end_pts:.2f}s), "
+        f"max_x_err={max_target_err:.1f}px."
+    )
+
+    # ------------------------------------------------------------------
+    # 4. Color Grading + White Balance Eyedropper
+    # ------------------------------------------------------------------
+    print("\n[4/7] Verifying float32 color grading & white balance eyedropper...")
+    cast_img = np.full((64, 64, 3), (160, 185, 220), dtype=np.uint8)  # BGR -> RGB=(220,185,160)
+    wb = pick_white_balance(cast_img, 32, 32)
+    assert not wb.clipped_warning
+    wb_grade = ColorGradeParams(temperature=wb.temperature, tint=wb.tint)
+    corrected = apply_grade(cast_img, wb_grade, use_gpu=False)
+    cb, cg, cr = [float(v) for v in corrected[32, 32]]
+    assert max(abs(cr - cg), abs(cg - cb)) <= 2.5, f"WB correction not neutral: RGB=({cr},{cg},{cb})"
+    luma_in = 0.2126 * 220 + 0.7152 * 185 + 0.0722 * 160
+    luma_out = 0.2126 * cr + 0.7152 * cg + 0.0722 * cb
+    assert abs(luma_in - luma_out) <= 2.5, f"WB altered luminance: {luma_in:.1f} -> {luma_out:.1f}"
+
+    clipped_img = np.full((32, 32, 3), (250, 250, 250), dtype=np.uint8)
+    wb_clip = pick_white_balance(clipped_img, 16, 16)
+    assert wb_clip.clipped_warning and wb_clip.warning_message, "Expected >245 clipping warning"
+
+    full_grade = ColorGradeParams(
+        temperature=wb.temperature,
+        tint=wb.tint,
+        exposure=0.18,
+        contrast=12.0,
+        highlights=-15.0,
+        shadows=18.0,
+        saturation=8.0,
+        vibrance=15.0,
+    )
+    cpu_out = apply_grade(keyframes[0].frame_bgr, full_grade, use_gpu=False)
+    if rep["torch"]["cuda_available"]:
+        gpu_out = apply_grade(keyframes[0].frame_bgr, full_grade, use_gpu=True)
+        max_parity_diff = int(np.abs(cpu_out.astype(np.int16) - gpu_out.astype(np.int16)).max())
+        assert max_parity_diff <= 1, f"CPU vs GPU grading parity diff={max_parity_diff}"
+        print(f"    OK: WB neutral RGB=({cr:.1f},{cg:.1f},{cb:.1f}), clipped warning active, GPU/CPU max diff={max_parity_diff}.")
+    else:
+        print(f"    OK: WB neutral RGB=({cr:.1f},{cg:.1f},{cb:.1f}), clipped warning active.")
+
+    # ------------------------------------------------------------------
+    # 5. Single-pass warpAffine Zero-Black-Corner Proof
+    # ------------------------------------------------------------------
+    print("\n[5/7] Proving zero black corners across rotations (-35..+35 deg) & extreme centers...")
+    white_frame = np.full((1080, 1920, 3), 255, dtype=np.uint8)
+    extreme_centers = [(0.0, 0.0), (1919.0, 0.0), (0.0, 1079.0), (1919.0, 1079.0), (960.0, 540.0)]
+    for rot in (-35.0, -15.0, -8.5, 0.0, 8.5, 15.0, 35.0):
+        for zoom in (1.0, 1.35):
+            tp = TransformParams.from_aspect("9:16", zoom=zoom, rotation_deg=rot, headroom_y=0.15)
+            for ctr in extreme_centers:
+                warped = transform_frame(
+                    white_frame, ctr, tp, border_mode=cv2.BORDER_CONSTANT
+                )
+                min_px = int(warped.min())
+                assert min_px >= 200, (
+                    f"Black/dark corner detected (min={min_px}) for rot={rot}, zoom={zoom}, ctr={ctr}"
+                )
+    print("    OK: Zero black corners across all tested rotations, zooms, and edge centers.")
+
+    # ------------------------------------------------------------------
+    # 6. Watermark PNG Alpha + Text + JSON Preset Roundtrip
+    # ------------------------------------------------------------------
+    print("\n[6/7] Verifying watermark PNG alpha, text & JSON preset save/load...")
+    logo_path = _create_test_png_logo(work_dir / "logo.png")
+    wm_cfg = WatermarkConfig(
+        enabled=True,
+        mode="both",
+        image_path=str(logo_path),
+        image_scale=0.14,
+        text="AutoFancam",
+        font_size_ratio=0.032,
+        opacity=0.85,
+        position="bottom-right",
+    )
+    wm_json = wm_cfg.save_json(work_dir / "watermark_preset.json")
+    wm_reloaded = WatermarkConfig.load_json(wm_json)
+    assert wm_reloaded.to_dict() == wm_cfg.to_dict()
+    wm_renderer = WatermarkRenderer()
+    sample_out = np.zeros((1920, 1080, 3), dtype=np.uint8)
+    wm_applied = wm_renderer.apply(sample_out, wm_reloaded)
+    assert int(wm_applied.max()) > 150, "Watermark failed to composite onto frame"
+    print("    OK: Watermark RGBA + text composited and JSON preset roundtrip passed.")
+
+    # ------------------------------------------------------------------
+    # 7. FFmpeg Subprocess Pipe Export (HEVC + ProRes 422) & Probe Audit
+    # ------------------------------------------------------------------
+    print("\n[7/7] Running FFmpeg pipe export (HEVC near-lossless + ProRes 422) with 8.5 deg rotation...")
+    exporter = VideoExporter(ffmpeg_path=ffmpeg_path)
+    export_transform = TransformParams.from_aspect(
+        "9:16", zoom=1.10, rotation_deg=8.5, headroom_y=0.08
+    )
+
+    if rep["torch"]["cuda_available"]:
+        gpu_renderer = GPUFrameRenderer(
+            transform_params=export_transform,
+            grade_params=full_grade,
+            watermark_cfg=wm_reloaded,
+            color_meta=meta_probe.color,
+            apply_grade_on_gpu=True,
+        )
+        cpu_ref = wm_renderer.apply(
+            apply_grade(
+                transform_frame(keyframes[0].frame_bgr, (960.0, 540.0), export_transform),
+                full_grade,
+                use_gpu=False,
+            ),
+            wm_reloaded,
+        )
+        gpu_out, _ = gpu_renderer.render_bgr(keyframes[0].frame_bgr, (960.0, 540.0))
+        mean_abs_diff = float(np.abs(gpu_out.astype(np.float32) - cpu_ref.astype(np.float32)).mean())
+        assert mean_abs_diff <= 1.0, (
+            f"GPU vs CPU export parity mean_abs_diff={mean_abs_diff:.3f} > 1.0/255"
+        )
+        white_1080 = np.full((1080, 1920, 3), 255, dtype=np.uint8)
+        gpu_corner_renderer = GPUFrameRenderer(
+            transform_params=export_transform,
+            grade_params=ColorGradeParams(),
+            watermark_cfg=None,
+            color_meta=meta_probe.color,
+        )
+        for ctr in ((0.0, 0.0), (1919.0, 0.0), (0.0, 1079.0), (1919.0, 1079.0), (960.0, 540.0)):
+            gpu_w, _ = gpu_corner_renderer.render_bgr(white_1080, ctr)
+            assert int(gpu_w.min()) >= 200, (
+                f"GPU warp black/dark corner (min={int(gpu_w.min())}) at ctr={ctr}"
+            )
+        print(
+            f"    OK [GPU Parity]: mean_abs_diff={mean_abs_diff:.3f}/255, zero black corners verified."
+        )
+
+    hevc_res = exporter.export(
+        source_video=synth_video,
+        output_path=work_dir / "export_9x16_hevc.mp4",
+        track_result=track_res,
+        transform_params=export_transform,
+        grade_params=full_grade,
+        watermark_cfg=wm_reloaded,
+        export_config=ExportConfig(
+            preset=ExportPreset.HEVC_NEAR_LOSSLESS,
+            use_gpu_grade=rep["torch"]["cuda_available"],
+        ),
+    )
+    h264_res = exporter.export(
+        source_video=synth_video,
+        output_path=work_dir / "export_9x16_h264.mp4",
+        track_result=track_res,
+        transform_params=export_transform,
+        grade_params=full_grade,
+        watermark_cfg=wm_reloaded,
+        export_config=ExportConfig(
+            preset=ExportPreset.H264_HIGH_QUALITY,
+            use_gpu_grade=rep["torch"]["cuda_available"],
+        ),
+    )
+    prores_res = exporter.export(
+        source_video=synth_video,
+        output_path=work_dir / "export_9x16_prores.mov",
+        track_result=track_res,
+        transform_params=export_transform,
+        grade_params=full_grade,
+        watermark_cfg=wm_reloaded,
+        export_config=ExportConfig(
+            preset=ExportPreset.PRORES_422,
+            use_gpu_grade=rep["torch"]["cuda_available"],
+        ),
+    )
+
+    for label, res in (("HEVC", hevc_res), ("H264", h264_res), ("ProRes422", prores_res)):
+        assert res.timing is not None and res.timing.total_sec > 0.0, (
+            f"{label} missing ExportTiming telemetry"
+        )
+        pmeta = VideoReader.probe(res.output_path)
+        assert pmeta.width == 1080 and pmeta.height == 1920, f"{label} wrong size: {pmeta.width}x{pmeta.height}"
+        assert pmeta.has_audio, f"{label} missing audio stream"
+        assert pmeta.color.primaries == "bt709", f"{label} lost bt709 primaries: {pmeta.color}"
+        with VideoReader(res.output_path) as vr:
+            first = next(vr.iter_frames())
+            corners = [
+                first.bgr[0, 0],
+                first.bgr[0, -1],
+                first.bgr[-1, 0],
+                first.bgr[-1, -1],
+            ]
+            assert all(int(c.max()) > 10 for c in corners), f"{label} has black corner: {corners}"
+        print(
+            f"    OK [{label}]: encoder={res.encoder_used}, {pmeta.width}x{pmeta.height}, "
+            f"audio={pmeta.audio_codec}, frames={res.cfr_frames_written}, elapsed={res.elapsed_sec:.2f}s"
+        )
+
+    print("\nALL PHASE 1 SELF-TESTS PASSED.")
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Real-Video CLI Pipeline Mode
+# ---------------------------------------------------------------------------
+
+
+def _parse_selection_pairs(spec: str) -> list[tuple[int, int]]:
+    pairs: list[tuple[int, int]] = []
+    for item in spec.split(","):
+        item = item.strip()
+        if not item:
+            continue
+        if ":" not in item:
+            raise ValueError(f"Expected 'sample_idx:det_id' pair, got '{item}'")
+        s_str, d_str = item.split(":", 1)
+        pairs.append((int(s_str.strip()), int(d_str.strip())))
+    return pairs
+
+
+def _format_eta(seconds: float) -> str:
+    secs = max(0, int(round(seconds)))
+    m, s = divmod(secs, 60)
+    h, m = divmod(m, 60)
+    if h > 0:
+        return f"{h:02d}:{m:02d}:{s:02d}"
+    return f"{m:02d}:{s:02d}"
+
+
+def run_video_pipeline(args: argparse.Namespace) -> int:
+    video_path = Path(args.video)
+    if not video_path.is_file():
+        raise FileNotFoundError(f"Input video not found: {video_path}")
+
+    out_path = Path(args.output) if args.output else video_path.with_name(f"{video_path.stem}_fancam.mp4")
+    work_dir = out_path.parent / f".{video_path.stem}_cache"
+    work_dir.mkdir(parents=True, exist_ok=True)
+
+    print_environment_report()
+    print(f"\n[1/4] Extracting {args.samples} keyframes from {video_path}...", flush=True)
+    print(f"[Model] Loading YOLO '{args.yolo_model}'...", flush=True)
+    detector = YOLOPersonDetector(model_name=args.yolo_model, conf=args.yolo_conf)
+    print(f"[Model] YOLO ready (device={detector.device}).", flush=True)
+
+    meta, keyframes = extract_keyframes(
+        video_path,
+        num_samples=args.samples,
+        detector=detector,
+        conf=args.yolo_conf,
+        proxy_max_dim=args.proxy_max_dim,
+    )
+    sheet_path = save_contact_sheet(keyframes, work_dir / "contact_sheet.jpg")
+    print(
+        f"    Source: {meta.width}x{meta.height} @ {meta.fps:.3f}fps, "
+        f"duration={meta.duration:.2f}s, audio={meta.has_audio} ({meta.audio_codec})",
+        flush=True,
+    )
+    print(f"    Contact sheet saved to: {sheet_path}", flush=True)
+
+    for kf in keyframes:
+        dets_desc = ", ".join(f"[{d.det_id}] conf={d.confidence:.2f}" for d in kf.detections)
+        print(
+            f"      Sample #{kf.sample_index} @ {kf.timestamp:6.2f}s -> {dets_desc or 'no detections'}",
+            flush=True,
+        )
+
+    if args.select:
+        pairs = _parse_selection_pairs(args.select)
+    else:
+        raw = input(
+            "\nInspect the contact sheet and enter target selections as 'sample:det,sample:det' "
+            "(e.g. '0:0,4:0,9:1'): "
+        ).strip()
+        pairs = _parse_selection_pairs(raw)
+
+    if not pairs:
+        raise ValueError("No target selections provided.")
+
+    print("[Model] Loading Appearance Re-ID extractor...", flush=True)
+    reid = AppearanceReIDExtractor()
+    print(f"[Model] Appearance Re-ID ready (device={reid.device}).", flush=True)
+
+    if args.no_face:
+        face_ext = None
+        print("[Model] InsightFace disabled (--no-face).", flush=True)
+    else:
+        face_ext = FaceEmbeddingExtractor(device=args.face_device, verbose=True)
+
+    bank = IdentityBank()
+    kf_map = {kf.sample_index: kf for kf in keyframes}
+
+    for s_idx, d_id in pairs:
+        kf = kf_map.get(s_idx)
+        if kf is None:
+            raise ValueError(f"Invalid sample index: {s_idx}")
+        rec, neg_cnt = bank.add_keyframe_selection(
+            kf,
+            d_id,
+            angle_label="user",
+            face_extractor=face_ext,
+            reid_extractor=reid,
+        )
+        print(
+            f"    Added sample #{s_idx}[{d_id}] (has_face={rec.has_face}, has_body={rec.has_body}, "
+            f"harvested_neg_faces={neg_cnt})",
+            flush=True,
+        )
+    print(
+        f"    IdentityBank ready: {len(bank.face_embeddings)} target faces, "
+        f"{len(bank.negative_face_embeddings)} negative faces, "
+        f"{len(bank.body_embeddings)} body samples.",
+        flush=True,
+    )
+
+    resolved_stride = resolve_detect_stride(meta.fps, args.detect_stride)
+    print(
+        f"\n[2/4] Tracking subject with Dual-Lock Anti-Occlusion Engine "
+        f"(detect_stride={resolved_stride})...",
+        flush=True,
+    )
+    tracker = DualLockTracker(
+        config=TrackerConfig(
+            proxy_max_dim=args.proxy_max_dim,
+            yolo_model=args.yolo_model,
+            detect_stride=resolved_stride,
+            face_device=args.face_device,
+            verbose=True,
+        ),
+        detector=detector,
+        reid_extractor=reid,
+        face_extractor=face_ext,
+        enable_face=not args.no_face,
+    )
+
+    track_t0 = time.perf_counter()
+    last_print_t = track_t0
+    is_tty = sys.stdout.isatty()
+
+    def _on_track_progress(done: int, total: int) -> None:
+        nonlocal last_print_t
+        now = time.perf_counter()
+        if done < total and (now - last_print_t) < 1.0:
+            return
+        last_print_t = now
+        elapsed = max(1e-6, now - track_t0)
+        proc_fps = done / elapsed
+        pct = min(100.0, 100.0 * done / float(max(1, total)))
+        eta_sec = max(0, total - done) / max(1e-3, proc_fps)
+        msg = f"    [Tracking] {done}/{total} ({pct:5.1f}%) | {proc_fps:5.1f} fps | ETA {_format_eta(eta_sec)}"
+        if is_tty:
+            end_ch = "\n" if done >= total else ""
+            print(f"\r{msg:<72}", end=end_ch, flush=True)
+        else:
+            print(msg, flush=True)
+
+    track_result = tracker.track_video(video_path, bank, progress_callback=_on_track_progress)
+    if is_tty:
+        print("", flush=True)
+    if args.save_track:
+        track_result.save(args.save_track)
+
+    print(
+        f"    Tracked {len(track_result.frames)} frames in {time.perf_counter() - track_t0:.1f}s; "
+        f"warning markers: {len(track_result.warnings)}",
+        flush=True,
+    )
+    for w in track_result.warnings:
+        print(
+            f"      [RED MARKER] {w.start_pts:.2f}s - {w.end_pts:.2f}s "
+            f"({w.duration:.2f}s) reason={w.reason}",
+            flush=True,
+        )
+
+    print("\n[3/4] Configuring reframing, color grade & watermark...")
+    transform_params = TransformParams.from_aspect(
+        args.aspect,
+        zoom=args.zoom,
+        rotation_deg=args.rotate,
+        headroom_x=args.headroom_x,
+        headroom_y=args.headroom_y,
+    )
+
+    temp, tint = args.temperature, args.tint
+    if args.wb_pick:
+        px_s, py_s = args.wb_pick.split(",", 1)
+        wb_res = pick_white_balance(keyframes[0].frame_bgr, int(px_s), int(py_s))
+        print(
+            f"    WB Pick @ ({wb_res.x}, {wb_res.y}) -> Temp={wb_res.temperature:.1f}, "
+            f"Tint={wb_res.tint:.1f}"
+        )
+        if wb_res.clipped_warning:
+            print(f"    WARNING: {wb_res.warning_message}")
+        temp, tint = wb_res.temperature, wb_res.tint
+
+    grade_params = ColorGradeParams(
+        temperature=temp,
+        tint=tint,
+        exposure=args.exposure,
+        contrast=args.contrast,
+        highlights=args.highlights,
+        shadows=args.shadows,
+        saturation=args.saturation,
+        vibrance=args.vibrance,
+    )
+
+    wm_mode = "none"
+    if args.watermark_image and args.watermark_text:
+        wm_mode = "both"
+    elif args.watermark_image:
+        wm_mode = "image"
+    elif args.watermark_text:
+        wm_mode = "text"
+
+    wm_cfg = WatermarkConfig(
+        enabled=wm_mode != "none",
+        mode=wm_mode,
+        image_path=args.watermark_image,
+        text=args.watermark_text or "",
+        opacity=args.watermark_opacity,
+        position=args.watermark_pos,
+    )
+
+    print("\n[4/4] Exporting via FFmpeg pipe...")
+    exporter = VideoExporter()
+    res = exporter.export(
+        source_video=video_path,
+        output_path=out_path,
+        track_result=track_result,
+        transform_params=transform_params,
+        grade_params=grade_params,
+        watermark_cfg=wm_cfg,
+        export_config=ExportConfig(preset=ExportPreset(args.preset)),
+    )
+    print(
+        f"\nExport complete: {res.output_path}\n"
+        f"  Encoder: {res.encoder_used} | Resolution: {res.width}x{res.height} @ {res.target_fps:.3f}fps\n"
+        f"  Frames: {res.cfr_frames_written} (dup={res.frames_duplicated}, drop={res.frames_dropped}) | "
+        f"Audio copied: {res.has_audio} | Time: {res.elapsed_sec:.2f}s"
+    )
+    return 0
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description="AutoFancam Studio Phase 1 Pipeline CLI")
+    p.add_argument("--self-test", action="store_true", help="Run full automated self-test suite")
+    p.add_argument("--video", type=str, help="Input video path")
+    p.add_argument("--output", type=str, help="Output video path")
+    p.add_argument("--samples", type=int, default=12, help="Number of keyframes (5-20, default 12)")
+    p.add_argument("--select", type=str, help="Comma-separated sample:det pairs, e.g. '0:0,4:1'")
+    p.add_argument("--aspect", type=str, default="9:16", choices=list(ASPECT_PRESETS.keys()))
+    p.add_argument("--zoom", type=float, default=1.0)
+    p.add_argument("--rotate", type=float, default=0.0, help="Rotation in degrees")
+    p.add_argument("--headroom-x", type=float, default=0.0)
+    p.add_argument("--headroom-y", type=float, default=0.08)
+    p.add_argument("--wb-pick", type=str, help="Eyedropper 'x,y' on sample #0 ungraded frame")
+    p.add_argument("--temperature", type=float, default=0.0)
+    p.add_argument("--tint", type=float, default=0.0)
+    p.add_argument("--exposure", type=float, default=0.0)
+    p.add_argument("--contrast", type=float, default=0.0)
+    p.add_argument("--highlights", type=float, default=0.0)
+    p.add_argument("--shadows", type=float, default=0.0)
+    p.add_argument("--saturation", type=float, default=0.0)
+    p.add_argument("--vibrance", type=float, default=0.0)
+    p.add_argument("--watermark-image", type=str, default=None)
+    p.add_argument("--watermark-text", type=str, default=None)
+    p.add_argument("--watermark-pos", type=str, default="bottom-right")
+    p.add_argument("--watermark-opacity", type=float, default=0.85)
+    p.add_argument(
+        "--preset",
+        type=str,
+        default=ExportPreset.HEVC_NEAR_LOSSLESS.value,
+        choices=[e.value for e in ExportPreset],
+    )
+    p.add_argument("--yolo-model", type=str, default="yolo11n.pt")
+    p.add_argument("--yolo-conf", type=float, default=0.35)
+    p.add_argument("--proxy-max-dim", type=int, default=720)
+    p.add_argument(
+        "--detect-stride",
+        type=int,
+        default=None,
+        help="Run AI detection every N frames and interpolate in between (default: auto 4 for >=50fps, 2 for >=25fps, 1 otherwise)",
+    )
+    p.add_argument(
+        "--face-device",
+        type=str,
+        default="auto",
+        choices=["auto", "cuda", "cpu"],
+        help="Device for InsightFace (auto safely probes CUDA and falls back to CPU)",
+    )
+    p.add_argument("--no-face", action="store_true", help="Disable InsightFace ArcFace matching")
+    p.add_argument("--save-track", type=str, help="Optional JSON path to save TrackResult")
+    return p
+
+
+def main() -> int:
+    parser = build_arg_parser()
+    args = parser.parse_args()
+    if args.self_test:
+        return run_self_test()
+    if args.video:
+        return run_video_pipeline(args)
+    parser.print_help()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

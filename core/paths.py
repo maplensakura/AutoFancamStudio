@@ -1,0 +1,372 @@
+"""Portable path resolution, hardware mode fallback, logging, and crash reporting."""
+
+from __future__ import annotations
+
+import ctypes
+import io
+import logging
+import os
+import platform
+import shutil
+import subprocess
+import sys
+import threading
+import traceback
+from pathlib import Path
+from typing import Any
+
+APP_NAME = "AutoFancam Studio"
+APP_VERSION = "1.0.0"
+
+_CUDA_PROBE_RESULT: tuple[bool, str] | None = None
+_LOG_INITIALIZED = False
+_HOOKS_INSTALLED = False
+
+
+def is_frozen() -> bool:
+    """Return True when running inside a PyInstaller bundle."""
+    return bool(getattr(sys, "frozen", False))
+
+
+def get_app_dir() -> Path:
+    """Executable directory when frozen, or repository root when running from source."""
+    if is_frozen():
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent.parent
+
+
+def get_bundle_dir() -> Path:
+    """PyInstaller _MEIPASS internal bundle directory when frozen, or app_dir otherwise."""
+    if is_frozen():
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            return Path(meipass).resolve()
+    return get_app_dir()
+
+
+def _search_roots() -> list[Path]:
+    app_dir = get_app_dir()
+    bundle_dir = get_bundle_dir()
+    if bundle_dir == app_dir:
+        return [app_dir]
+    return [app_dir, bundle_dir]
+
+
+def get_logs_dir() -> Path:
+    d = get_app_dir() / "logs"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def get_log_file() -> Path:
+    return get_logs_dir() / "autofancam.log"
+
+
+def get_presets_dir() -> Path:
+    d = get_app_dir() / "presets"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def get_cache_dir() -> Path:
+    return get_app_dir() / ".input_cache"
+
+
+def cleanup_input_cache() -> None:
+    """Safely remove temporary .input_cache directory on exit."""
+    cache_dir = get_cache_dir()
+    if cache_dir.exists():
+        shutil.rmtree(cache_dir, ignore_errors=True)
+
+
+def resolve_asset(filename: str) -> Path | None:
+    """Locate an asset file under app_dir/assets or bundle_dir/assets."""
+    for root in _search_roots():
+        cand = root / "assets" / filename
+        if cand.is_file():
+            return cand.resolve()
+    return None
+
+
+def resolve_bundled_binary(exe_name: str) -> Path | None:
+    """Locate a bundled executable under bin/ or root of app_dir / bundle_dir."""
+    for root in _search_roots():
+        for cand in (root / "bin" / exe_name, root / exe_name):
+            if cand.is_file():
+                return cand.resolve()
+    return None
+
+
+def resolve_yolo_model_path(model_name: str = "yolo11n.pt") -> str:
+    """Resolve YOLO weights path relative to app_dir/models or app_dir."""
+    p = Path(model_name)
+    if p.is_file():
+        return str(p.resolve())
+    for root in _search_roots():
+        for cand in (root / "models" / p.name, root / p.name):
+            if cand.is_file():
+                return str(cand.resolve())
+    return model_name
+
+
+def resolve_insightface_model_dir(model_name: str = "buffalo_l") -> Path | None:
+    """Locate a pre-bundled InsightFace model directory containing *.onnx files."""
+    p = Path(model_name)
+    if p.is_dir() and any(p.glob("*.onnx")):
+        return p.resolve()
+    for root in _search_roots():
+        candidates = (
+            root / "models" / "insightface" / "models" / model_name,
+            root / "models" / "insightface" / model_name,
+            root / "models" / model_name,
+        )
+        for cand in candidates:
+            if cand.is_dir() and any(cand.glob("*.onnx")):
+                return cand.resolve()
+    return None
+
+
+def resolve_reid_mobilenet_weights() -> Path | None:
+    """Locate pre-bundled MobileNetV3-Large Re-ID weights under models/reid."""
+    for root in _search_roots():
+        reid_dir = root / "models" / "reid"
+        if reid_dir.is_dir():
+            for cand in sorted(reid_dir.glob("mobilenet_v3_large*.pth")):
+                if cand.is_file():
+                    return cand.resolve()
+    return None
+
+
+def subprocess_no_window_kwargs() -> dict[str, Any]:
+    """Return subprocess kwargs suppressing console windows on Windows."""
+    if os.name == "nt":
+        flag = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        return {"creationflags": flag}
+    return {}
+
+
+def is_force_cpu() -> bool:
+    """Return True if CPU-only fallback mode is forced via AUTOFANCAM_FORCE_CPU."""
+    return os.environ.get("AUTOFANCAM_FORCE_CPU", "").strip().lower() in {"1", "true", "yes"}
+
+
+def set_force_cpu(enabled: bool) -> None:
+    """Toggle forced CPU mode and clear cached CUDA probe result."""
+    global _CUDA_PROBE_RESULT
+    if enabled:
+        os.environ["AUTOFANCAM_FORCE_CPU"] = "1"
+    else:
+        os.environ.pop("AUTOFANCAM_FORCE_CPU", None)
+    _CUDA_PROBE_RESULT = None
+
+
+def safe_cuda_available(min_vram_gb: float = 1.5) -> tuple[bool, str]:
+    """Safely verify CUDA GPU availability, kernel execution, and minimum VRAM."""
+    global _CUDA_PROBE_RESULT
+    if is_force_cpu():
+        return False, "CPU Fallback (--force-cpu)"
+
+    if _CUDA_PROBE_RESULT is not None:
+        return _CUDA_PROBE_RESULT
+
+    try:
+        import torch
+
+        if not torch.cuda.is_available():
+            _CUDA_PROBE_RESULT = (False, "CPU Fallback (No CUDA GPU)")
+            return _CUDA_PROBE_RESULT
+
+        props = torch.cuda.get_device_properties(0)
+        vram_gb = float(props.total_memory) / float(1024**3)
+        if vram_gb < min_vram_gb:
+            _CUDA_PROBE_RESULT = (
+                False,
+                f"CPU Fallback (Low VRAM: {vram_gb:.1f} GB < {min_vram_gb:.1f} GB)",
+            )
+            return _CUDA_PROBE_RESULT
+
+        # Verify CUDA runtime / driver can actually execute a small kernel
+        a = torch.ones((16, 16), device="cuda:0", dtype=torch.float32)
+        _ = (a @ a).sum().item()
+        torch.cuda.synchronize()
+        gpu_name = torch.cuda.get_device_name(0)
+        _CUDA_PROBE_RESULT = (True, f"GPU ({gpu_name}, {vram_gb:.1f} GB)")
+    except Exception as exc:
+        _CUDA_PROBE_RESULT = (False, f"CPU Fallback ({type(exc).__name__})")
+
+    return _CUDA_PROBE_RESULT
+
+
+def _get_total_ram_gb() -> float | None:
+    if os.name == "nt":
+        try:
+            class _MEMORYSTATUSEX(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("sullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            stat = _MEMORYSTATUSEX()
+            stat.dwLength = ctypes.sizeof(_MEMORYSTATUSEX)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):  # type: ignore[attr-defined]
+                return float(stat.ullTotalPhys) / float(1024**3)
+        except Exception:
+            pass
+    return None
+
+
+def collect_system_info() -> str:
+    """Gather concise OS, GPU, RAM, Python, and bundled binary diagnostics for logs."""
+    cuda_ok, mode_label = safe_cuda_available()
+    ram_gb = _get_total_ram_gb()
+    ram_str = f"{ram_gb:.1f} GB" if ram_gb is not None else "unknown"
+
+    try:
+        import onnxruntime as ort
+
+        ort_provs = ", ".join(ort.get_available_providers())
+    except Exception as exc:
+        ort_provs = f"unavailable ({exc})"
+
+    ff_bin = resolve_bundled_binary("ffmpeg.exe" if os.name == "nt" else "ffmpeg")
+    fp_bin = resolve_bundled_binary("ffprobe.exe" if os.name == "nt" else "ffprobe")
+
+    lines = [
+        f"App        : {APP_NAME} v{APP_VERSION} (frozen={is_frozen()})",
+        f"AppDir     : {get_app_dir()}",
+        f"OS         : {platform.system()} {platform.release()} ({platform.machine()})",
+        f"Python     : {platform.python_version()}",
+        f"CPU/RAM    : {os.cpu_count()} cores | {ram_str} RAM",
+        f"Mode       : {mode_label} (cuda_ok={cuda_ok})",
+        f"ORT        : {ort_provs}",
+        f"FFmpeg     : {ff_bin or 'not bundled'}",
+        f"FFprobe    : {fp_bin or 'not bundled'}",
+    ]
+    return "\n".join(lines)
+
+
+class _LoggerStream(io.TextIOBase):
+    """Stream wrapper routing stdout/stderr writes in windowed builds into logging."""
+
+    def __init__(self, logger: logging.Logger, level: int) -> None:
+        super().__init__()
+        self._logger = logger
+        self._level = level
+        self._buf = ""
+
+    def write(self, s: str) -> int:
+        if not s:
+            return 0
+        self._buf += s
+        while "\n" in self._buf:
+            line, self._buf = self._buf.split("\n", 1)
+            line = line.rstrip("\r")
+            if line:
+                self._logger.log(self._level, line)
+        return len(s)
+
+    def flush(self) -> None:
+        rem = self._buf.strip()
+        if rem:
+            self._logger.log(self._level, rem)
+        self._buf = ""
+
+
+def setup_logging() -> logging.Logger:
+    """Configure UTF-8 file logging to logs/autofancam.log and guard None stdio."""
+    global _LOG_INITIALIZED
+    logger = logging.getLogger("autofancam")
+    if not _LOG_INITIALIZED:
+        logger.setLevel(logging.INFO)
+        logger.propagate = False
+        log_path = get_log_file()
+        fh = logging.FileHandler(log_path, mode="a", encoding="utf-8")
+        fh.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s"))
+        logger.addHandler(fh)
+        _LOG_INITIALIZED = True
+
+    if sys.stdout is None:
+        sys.stdout = _LoggerStream(logger, logging.INFO)  # type: ignore[assignment]
+    if sys.stderr is None:
+        sys.stderr = _LoggerStream(logger, logging.ERROR)  # type: ignore[assignment]
+    return logger
+
+
+def _show_crash_dialog(exc_summary: str, log_path: Path) -> None:
+    try:
+        from PySide6.QtCore import QCoreApplication, QMetaObject, QObject, Qt, Slot
+        from PySide6.QtWidgets import QApplication, QMessageBox
+
+        app = QApplication.instance()
+        if app is None:
+            return
+
+        msg = (
+            f"{APP_NAME} v{APP_VERSION} encountered an unexpected error.\n\n"
+            f"{exc_summary}\n\n"
+            f"Please send the diagnostic log file below for support:\n{log_path}"
+        )
+
+        if threading.current_thread() is threading.main_thread():
+            QMessageBox.critical(None, f"{APP_NAME} - Unexpected Error", msg)
+            return
+
+        class _DialogInvoker(QObject):
+            @Slot()
+            def show(self) -> None:
+                QMessageBox.critical(None, f"{APP_NAME} - Unexpected Error", msg)
+
+        inv = _DialogInvoker()
+        inv.moveToThread(QCoreApplication.instance().thread())  # type: ignore[union-attr]
+        QMetaObject.invokeMethod(inv, "show", Qt.ConnectionType.BlockingQueuedConnection)
+    except Exception:
+        pass
+
+
+def install_exception_hooks() -> None:
+    """Install sys & threading exception hooks to log crash tracebacks and alert the user."""
+    global _HOOKS_INSTALLED
+    if _HOOKS_INSTALLED:
+        return
+    _HOOKS_INSTALLED = True
+
+    logger = setup_logging()
+
+    def _log_and_notify(prefix: str, exc_type, exc_value, exc_tb) -> None:
+        tb_text = "".join(traceback.format_exception(exc_type, exc_value, exc_tb))
+        sys_info = collect_system_info()
+        logger.critical("%s\n--- System Info ---\n%s\n--- Traceback ---\n%s", prefix, sys_info, tb_text)
+        for h in logger.handlers:
+            try:
+                h.flush()
+            except Exception:
+                pass
+        summary = f"{exc_type.__name__}: {exc_value}"
+        if "--smoke-test" not in sys.argv:
+            _show_crash_dialog(summary, get_log_file())
+
+    def _sys_hook(exc_type, exc_value, exc_tb) -> None:
+        if issubclass(exc_type, KeyboardInterrupt):
+            sys.__excepthook__(exc_type, exc_value, exc_tb)
+            return
+        _log_and_notify("Unhandled Python exception", exc_type, exc_value, exc_tb)
+
+    def _thread_hook(args: threading.ExceptHookArgs) -> None:
+        if args.exc_type is SystemExit:
+            return
+        _log_and_notify(
+            f"Unhandled thread exception ({args.thread.name if args.thread else 'unknown'})",
+            args.exc_type,
+            args.exc_value,
+            args.exc_traceback,
+        )
+
+    sys.excepthook = _sys_hook
+    threading.excepthook = _thread_hook
