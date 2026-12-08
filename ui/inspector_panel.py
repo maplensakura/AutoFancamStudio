@@ -1,4 +1,4 @@
-"""Right Inspector Panel with Framing, Color, and Watermark tabs."""
+"""Right Inspector Panel with Framing, Color, Watermark, and Export tabs."""
 
 from __future__ import annotations
 
@@ -21,17 +21,33 @@ from PySide6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSlider,
+    QSpinBox,
     QTabWidget,
     QVBoxLayout,
     QWidget,
 )
 
 from core.color_grade import ColorGradeParams
+from core.exporter import (
+    CQ_TIER_VALUES,
+    QUICK_EXPORT_PRESETS,
+    AutoMatchStrategy,
+    CQTier,
+    ExportCodec,
+    ExportConfig,
+    RateControlMode,
+    codec_container_extension,
+    codec_to_legacy_preset,
+    estimate_export_size,
+    is_audio_copy_compatible,
+    is_mezzanine_codec,
+)
 from core.transform import (
     ANCHOR_BBOX_CENTER,
     ANCHOR_SMART_CORE,
     TrajectoryStabilizationConfig,
 )
+from core.video_io import VideoMetadata
 from core.watermark import WatermarkConfig
 
 
@@ -120,13 +136,15 @@ class PrecisionSliderRow(QWidget):
 
 
 class InspectorPanel(QFrame):
-    """Tabbed right inspector: Framing | Color | Watermark."""
+    """Tabbed right inspector: Framing | Color | Watermark | Export."""
 
     framing_changed = Signal()
     smoothing_changed = Signal()
     color_changed = Signal()
     watermark_changed = Signal()
     eyedropper_toggled = Signal(bool)
+    export_changed = Signal()
+    export_resolution_requested = Signal(str, int, int)  # aspect, width, height
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
@@ -138,6 +156,10 @@ class InspectorPanel(QFrame):
         self._wm_position: str = "bottom-right"
         self._wm_custom_x: float = 0.5
         self._wm_custom_y: float = 0.9
+        self._export_video_meta: VideoMetadata | None = None
+        self._export_out_w: int = 1080
+        self._export_out_h: int = 1920
+        self._encoder_caps: dict[str, bool] | None = None
 
         self._build_ui()
 
@@ -150,6 +172,7 @@ class InspectorPanel(QFrame):
         self.tabs.addTab(self._wrap_scroll(self._build_framing_tab()), "Framing")
         self.tabs.addTab(self._wrap_scroll(self._build_color_tab()), "Color")
         self.tabs.addTab(self._wrap_scroll(self._build_watermark_tab()), "Watermark")
+        self.tabs.addTab(self._wrap_scroll(self._build_export_tab()), "Export")
 
     @staticmethod
     def _wrap_scroll(widget: QWidget) -> QScrollArea:
@@ -383,6 +406,225 @@ class InspectorPanel(QFrame):
         lay.addStretch(1)
         return w
 
+    def _codec_display_label(self, codec: ExportCodec) -> str:
+        caps = self._encoder_caps
+        if codec == ExportCodec.H264_8BIT:
+            tag = (
+                "NVENC"
+                if (caps and caps.get("h264_nvenc"))
+                else ("CPU libx264" if caps is not None else "NVENC / CPU")
+            )
+            return f"H.264 (MP4, 8-bit) [{tag}]"
+        if codec == ExportCodec.HEVC_8BIT:
+            tag = (
+                "NVENC"
+                if (caps and caps.get("hevc_nvenc"))
+                else ("CPU libx265" if caps is not None else "NVENC / CPU")
+            )
+            return f"H.265 / HEVC (MP4, 8-bit) [{tag}]"
+        if codec == ExportCodec.HEVC_10BIT:
+            tag = (
+                "NVENC 10-bit"
+                if (caps and caps.get("hevc_nvenc_10bit"))
+                else ("CPU libx265 10-bit" if caps is not None else "NVENC / CPU")
+            )
+            return f"H.265 / HEVC 10-bit (MP4, main10) [{tag}]"
+        if codec == ExportCodec.PRORES_422_PROXY:
+            return "ProRes 422 Proxy (MOV)"
+        if codec == ExportCodec.PRORES_422_LT:
+            return "ProRes 422 LT (MOV)"
+        if codec == ExportCodec.PRORES_422_STANDARD:
+            return "ProRes 422 Standard (MOV)"
+        if codec == ExportCodec.DNXHR_SQ:
+            return "DNxHR SQ (MOV, 8-bit)"
+        if codec == ExportCodec.DNXHR_HQ:
+            return "DNxHR HQ (MOV, 8-bit)"
+        if codec == ExportCodec.DNXHR_HQX:
+            return "DNxHR HQX 10-bit (MOV)"
+        # AV1: explicitly label CPU libsvtav1 unless runtime probe confirms GPU av1_nvenc
+        if caps and caps.get("av1_nvenc"):
+            return "AV1 (MP4) [NVENC GPU]"
+        return "AV1 (MP4) [CPU libsvtav1]"
+
+    def _build_export_tab(self) -> QWidget:
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        lay.setContentsMargins(10, 10, 10, 10)
+        lay.setSpacing(8)
+
+        # 1) One-Click Export Presets
+        gb_quick = QGroupBox("One-Click Export Presets")
+        ql = QVBoxLayout(gb_quick)
+        ql.setSpacing(5)
+        for key in ("youtube_4k60_master", "social_media", "editing_mezzanine"):
+            spec = QUICK_EXPORT_PRESETS[key]
+            btn = QPushButton(spec.label)
+            btn.setToolTip(spec.description)
+            btn.clicked.connect(lambda _chk=False, k=key: self.apply_quick_export_preset(k))
+            ql.addWidget(btn)
+        lay.addWidget(gb_quick)
+
+        # 2) Codec & Container
+        gb_codec = QGroupBox("Codec & Container")
+        cl = QVBoxLayout(gb_codec)
+        self.combo_codec = QComboBox()
+        for codec in ExportCodec:
+            self.combo_codec.addItem(self._codec_display_label(codec), codec.value)
+        # Default to HEVC 8-bit to match v1 default
+        hevc_idx = self.combo_codec.findData(ExportCodec.HEVC_8BIT.value)
+        if hevc_idx >= 0:
+            self.combo_codec.setCurrentIndex(hevc_idx)
+        self.combo_codec.currentIndexChanged.connect(self._on_export_control_changed)
+        cl.addWidget(self.combo_codec)
+
+        self.lbl_codec_hw_note = QLabel("Probing hardware encoders...")
+        self.lbl_codec_hw_note.setObjectName("MutedLabel")
+        self.lbl_codec_hw_note.setWordWrap(True)
+        cl.addWidget(self.lbl_codec_hw_note)
+        lay.addWidget(gb_codec)
+
+        # 3) Bitrate / Quality Control
+        gb_rc = QGroupBox("Bitrate / Quality Control")
+        rl = QVBoxLayout(gb_rc)
+
+        self.lbl_mezzanine_note = QLabel(
+            "Bitrate is determined automatically by the selected ProRes / DNxHR profile, resolution, and FPS."
+        )
+        self.lbl_mezzanine_note.setObjectName("MutedLabel")
+        self.lbl_mezzanine_note.setWordWrap(True)
+        self.lbl_mezzanine_note.hide()
+        rl.addWidget(self.lbl_mezzanine_note)
+
+        self.combo_rate_control = QComboBox()
+        self.combo_rate_control.addItem(
+            "Auto-Match Source", RateControlMode.AUTO_MATCH_SOURCE.value
+        )
+        self.combo_rate_control.addItem(
+            "Custom Target Bitrate (VBR)", RateControlMode.CUSTOM_VBR.value
+        )
+        self.combo_rate_control.addItem(
+            "Constant Quality (CQ / CRF)", RateControlMode.CONSTANT_QUALITY.value
+        )
+        # Default to Constant Quality (CQ 15) to match v1 default
+        cq_mode_idx = self.combo_rate_control.findData(RateControlMode.CONSTANT_QUALITY.value)
+        if cq_mode_idx >= 0:
+            self.combo_rate_control.setCurrentIndex(cq_mode_idx)
+        self.combo_rate_control.currentIndexChanged.connect(self._on_export_control_changed)
+        rl.addWidget(self.combo_rate_control)
+
+        # Mode A — Auto-Match Source
+        self.w_mode_auto = QWidget()
+        al = QVBoxLayout(self.w_mode_auto)
+        al.setContentsMargins(0, 4, 0, 0)
+        al.setSpacing(4)
+        self.combo_auto_match = QComboBox()
+        self.combo_auto_match.addItem(
+            "Smart Crop-Scaled (Area + Floor)", AutoMatchStrategy.SMART_CROP_SCALED.value
+        )
+        self.combo_auto_match.addItem(
+            "Match Source (100%)", AutoMatchStrategy.MATCH_SOURCE.value
+        )
+        self.combo_auto_match.currentIndexChanged.connect(self._on_export_control_changed)
+        al.addWidget(self.combo_auto_match)
+        self.lbl_auto_match_detail = QLabel("Load a video to inspect source bitrate.")
+        self.lbl_auto_match_detail.setObjectName("MutedLabel")
+        self.lbl_auto_match_detail.setWordWrap(True)
+        al.addWidget(self.lbl_auto_match_detail)
+        rl.addWidget(self.w_mode_auto)
+
+        # Mode B — Custom Target Bitrate (VBR)
+        self.w_mode_vbr = QWidget()
+        vl = QVBoxLayout(self.w_mode_vbr)
+        vl.setContentsMargins(0, 4, 0, 0)
+        vl.setSpacing(4)
+        self.sl_target_bitrate = PrecisionSliderRow(
+            "Target Bitrate", 10.0, 300.0, 50.0, step=1.0, decimals=0, suffix=" Mbps"
+        )
+        self.sl_target_bitrate.value_changed.connect(lambda _v: self._on_export_control_changed())
+        vl.addWidget(self.sl_target_bitrate)
+        self.lbl_vbr_detail = QLabel("VBR: Maxrate 75 Mbps · Bufsize 100 Mbps")
+        self.lbl_vbr_detail.setObjectName("MutedLabel")
+        self.lbl_vbr_detail.setWordWrap(True)
+        vl.addWidget(self.lbl_vbr_detail)
+        rl.addWidget(self.w_mode_vbr)
+
+        # Mode C — Constant Quality (CQ / CRF)
+        self.w_mode_cq = QWidget()
+        cql = QVBoxLayout(self.w_mode_cq)
+        cql.setContentsMargins(0, 4, 0, 0)
+        cql.setSpacing(4)
+        self.combo_cq_tier = QComboBox()
+        self.combo_cq_tier.addItem("Near-Lossless (15)", CQTier.NEAR_LOSSLESS.value)
+        self.combo_cq_tier.addItem("High (18)", CQTier.HIGH.value)
+        self.combo_cq_tier.addItem("Balanced (22)", CQTier.BALANCED.value)
+        self.combo_cq_tier.addItem("Custom", CQTier.CUSTOM.value)
+        self.combo_cq_tier.currentIndexChanged.connect(self._on_cq_tier_changed)
+        cql.addWidget(self.combo_cq_tier)
+
+        cq_row = QHBoxLayout()
+        cq_row.setContentsMargins(0, 0, 0, 0)
+        cq_row.addWidget(QLabel("CQ / CRF Value:"))
+        self.spin_cq_custom = QSpinBox()
+        self.spin_cq_custom.setRange(1, 51)
+        self.spin_cq_custom.setValue(15)
+        self.spin_cq_custom.setEnabled(False)
+        self.spin_cq_custom.valueChanged.connect(lambda _v: self._on_export_control_changed())
+        cq_row.addWidget(self.spin_cq_custom)
+        cql.addLayout(cq_row)
+
+        self.lbl_cq_note = QLabel("NVENC uses -rc vbr -cq Q -b:v 0 (unthrottled peak).")
+        self.lbl_cq_note.setObjectName("MutedLabel")
+        self.lbl_cq_note.setWordWrap(True)
+        cql.addWidget(self.lbl_cq_note)
+        rl.addWidget(self.w_mode_cq)
+
+        lay.addWidget(gb_rc)
+
+        # 4) Color Metadata & Audio Passthrough
+        gb_fid = QGroupBox("Color Metadata & Audio")
+        fl = QVBoxLayout(gb_fid)
+        self.chk_preserve_color = QCheckBox("Preserve Source Color Metadata")
+        self.chk_preserve_color.setChecked(True)
+        self.chk_preserve_color.toggled.connect(lambda _c: self._on_export_control_changed())
+        fl.addWidget(self.chk_preserve_color)
+        self.lbl_color_meta = QLabel("Color: Rec.709 default (load video to inspect)")
+        self.lbl_color_meta.setObjectName("MutedLabel")
+        self.lbl_color_meta.setWordWrap(True)
+        fl.addWidget(self.lbl_color_meta)
+
+        self.chk_copy_audio = QCheckBox("Audio Passthrough (-c:a copy when compatible)")
+        self.chk_copy_audio.setChecked(True)
+        self.chk_copy_audio.setToolTip(
+            "Copies source audio losslessly when container-compatible; falls back to AAC 320k otherwise."
+        )
+        self.chk_copy_audio.toggled.connect(lambda _c: self._on_export_control_changed())
+        fl.addWidget(self.chk_copy_audio)
+        self.lbl_audio_meta = QLabel("Audio: No video loaded")
+        self.lbl_audio_meta.setObjectName("MutedLabel")
+        self.lbl_audio_meta.setWordWrap(True)
+        fl.addWidget(self.lbl_audio_meta)
+        lay.addWidget(gb_fid)
+
+        # 5) Realtime Bitrate & File Size Estimate
+        gb_est = QGroupBox("Estimated Output")
+        el = QVBoxLayout(gb_est)
+        self.lbl_est_encoder = QLabel("Format: MP4")
+        self.lbl_est_encoder.setWordWrap(True)
+        self.lbl_est_bitrate = QLabel("Est. Bitrate: -- Mbps")
+        self.lbl_est_filesize = QLabel("Est. File Size: -- MB")
+        self.lbl_est_note = QLabel("")
+        self.lbl_est_note.setObjectName("MutedLabel")
+        self.lbl_est_note.setWordWrap(True)
+        el.addWidget(self.lbl_est_encoder)
+        el.addWidget(self.lbl_est_bitrate)
+        el.addWidget(self.lbl_est_filesize)
+        el.addWidget(self.lbl_est_note)
+        lay.addWidget(gb_est)
+
+        self._refresh_export_ui()
+        lay.addStretch(1)
+        return w
+
     def _on_text_changed(self, text: str) -> None:
         if text.strip() and not self.chk_wm_enabled.isChecked():
             self.chk_wm_enabled.blockSignals(True)
@@ -598,3 +840,280 @@ class InspectorPanel(QFrame):
         self.edit_wm_text.blockSignals(False)
         self.chk_wm_shadow.blockSignals(False)
         self.watermark_changed.emit()
+
+    # ------------------------------------------------------------------
+    # Phase 2 Export Tab Controls & Live Estimator
+    # ------------------------------------------------------------------
+
+    def _on_cq_tier_changed(self) -> None:
+        tier = CQTier(str(self.combo_cq_tier.currentData() or CQTier.NEAR_LOSSLESS.value))
+        if tier in CQ_TIER_VALUES:
+            self.spin_cq_custom.blockSignals(True)
+            self.spin_cq_custom.setValue(CQ_TIER_VALUES[tier])
+            self.spin_cq_custom.blockSignals(False)
+        self._on_export_control_changed()
+
+    def _on_export_control_changed(self) -> None:
+        self._refresh_export_ui()
+        self.export_changed.emit()
+
+    def set_encoder_capabilities(self, caps: dict[str, bool]) -> None:
+        """Update codec labels with runtime hardware probe results."""
+        self._encoder_caps = dict(caps)
+        self.combo_codec.blockSignals(True)
+        for i in range(self.combo_codec.count()):
+            raw = self.combo_codec.itemData(i)
+            try:
+                codec = ExportCodec(str(raw))
+                self.combo_codec.setItemText(i, self._codec_display_label(codec))
+            except Exception:
+                pass
+        self.combo_codec.blockSignals(False)
+        self._refresh_export_ui()
+
+    def set_export_context(
+        self,
+        video_meta: VideoMetadata | None,
+        out_w: int,
+        out_h: int,
+    ) -> None:
+        """Sync loaded source video metadata and output resolution for live estimation."""
+        self._export_video_meta = video_meta
+        self._export_out_w = max(2, int(out_w))
+        self._export_out_h = max(2, int(out_h))
+        self._refresh_export_ui()
+
+    def set_export_codec(self, codec: ExportCodec, emit: bool = False) -> None:
+        idx = self.combo_codec.findData(codec.value)
+        if idx >= 0:
+            self.combo_codec.blockSignals(True)
+            self.combo_codec.setCurrentIndex(idx)
+            self.combo_codec.blockSignals(False)
+        self._refresh_export_ui()
+        if emit:
+            self.export_changed.emit()
+
+    def apply_quick_export_preset(self, key: str) -> None:
+        """Apply one of the Phase 2 one-click export presets."""
+        spec = QUICK_EXPORT_PRESETS.get(key)
+        if spec is None:
+            return
+        self.set_export_settings(
+            codec=spec.codec,
+            rate_control=spec.rate_control,
+            target_bitrate_mbps=spec.target_bitrate_mbps,
+            cq_tier=spec.cq_tier,
+            cq_value=spec.cq_value,
+            preserve_color_metadata=True,
+            copy_audio=True,
+            emit=False,
+        )
+        if spec.target_aspect and spec.target_resolution:
+            w, h = spec.target_resolution
+            self.export_resolution_requested.emit(spec.target_aspect, w, h)
+        self._refresh_export_ui()
+        self.export_changed.emit()
+
+    def get_export_codec(self) -> ExportCodec:
+        try:
+            return ExportCodec(str(self.combo_codec.currentData()))
+        except Exception:
+            return ExportCodec.HEVC_8BIT
+
+    def get_cq_tier(self) -> CQTier:
+        try:
+            return CQTier(str(self.combo_cq_tier.currentData()))
+        except Exception:
+            return CQTier.NEAR_LOSSLESS
+
+    def get_export_config(self) -> ExportConfig:
+        codec = self.get_export_codec()
+        try:
+            rc = RateControlMode(str(self.combo_rate_control.currentData()))
+        except Exception:
+            rc = RateControlMode.CONSTANT_QUALITY
+        try:
+            am = AutoMatchStrategy(str(self.combo_auto_match.currentData()))
+        except Exception:
+            am = AutoMatchStrategy.SMART_CROP_SCALED
+        cq = int(self.spin_cq_custom.value())
+        return ExportConfig(
+            preset=codec_to_legacy_preset(codec),
+            codec=codec,
+            rate_control=rc,
+            auto_match_strategy=am,
+            target_bitrate_mbps=float(self.sl_target_bitrate.value()),
+            cq_value=cq,
+            hevc_cq=cq,
+            h264_cq=cq,
+            preserve_color_metadata=self.chk_preserve_color.isChecked(),
+            copy_audio=self.chk_copy_audio.isChecked(),
+        )
+
+    def set_export_settings(
+        self,
+        codec: ExportCodec,
+        rate_control: RateControlMode = RateControlMode.CONSTANT_QUALITY,
+        auto_match_strategy: AutoMatchStrategy = AutoMatchStrategy.SMART_CROP_SCALED,
+        target_bitrate_mbps: float = 50.0,
+        cq_tier: CQTier = CQTier.NEAR_LOSSLESS,
+        cq_value: int = 15,
+        preserve_color_metadata: bool = True,
+        copy_audio: bool = True,
+        emit: bool = False,
+    ) -> None:
+        widgets = (
+            self.combo_codec,
+            self.combo_rate_control,
+            self.combo_auto_match,
+            self.combo_cq_tier,
+            self.spin_cq_custom,
+            self.chk_preserve_color,
+            self.chk_copy_audio,
+        )
+        for wd in widgets:
+            wd.blockSignals(True)
+
+        idx = self.combo_codec.findData(codec.value)
+        if idx >= 0:
+            self.combo_codec.setCurrentIndex(idx)
+
+        rc_idx = self.combo_rate_control.findData(rate_control.value)
+        if rc_idx >= 0:
+            self.combo_rate_control.setCurrentIndex(rc_idx)
+
+        am_idx = self.combo_auto_match.findData(auto_match_strategy.value)
+        if am_idx >= 0:
+            self.combo_auto_match.setCurrentIndex(am_idx)
+
+        self.sl_target_bitrate.set_value(max(10.0, min(300.0, float(target_bitrate_mbps))), emit=False)
+
+        tier_idx = self.combo_cq_tier.findData(cq_tier.value)
+        if tier_idx >= 0:
+            self.combo_cq_tier.setCurrentIndex(tier_idx)
+        self.spin_cq_custom.setValue(max(1, min(51, int(cq_value))))
+        self.chk_preserve_color.setChecked(bool(preserve_color_metadata))
+        self.chk_copy_audio.setChecked(bool(copy_audio))
+
+        for wd in widgets:
+            wd.blockSignals(False)
+        self._refresh_export_ui()
+        if emit:
+            self.export_changed.emit()
+
+    def _refresh_export_ui(self) -> None:
+        cfg = self.get_export_config()
+        codec = cfg.effective_codec()
+        mezzanine = is_mezzanine_codec(codec)
+        caps = self._encoder_caps
+
+        # Hardware / backend guidance note
+        if codec == ExportCodec.AV1:
+            if caps and caps.get("av1_nvenc"):
+                hw_note = "Hardware AV1 NVENC confirmed by runtime probe."
+            else:
+                hw_note = "AV1 defaults to CPU libsvtav1 (AV1 NVENC unavailable on this GPU)."
+        elif codec == ExportCodec.HEVC_10BIT:
+            if caps is None:
+                hw_note = "10-bit main10: prefers hevc_nvenc (p010le) with libx265 fallback."
+            elif caps.get("hevc_nvenc_10bit"):
+                hw_note = "Active encoder: hevc_nvenc (-profile:v main10 -pix_fmt p010le)."
+            else:
+                hw_note = "Active encoder: CPU libx265 (-profile:v main10 -pix_fmt yuv420p10le)."
+        elif codec == ExportCodec.HEVC_8BIT:
+            if caps is None:
+                hw_note = "8-bit HEVC: prefers hevc_nvenc with libx265 fallback."
+            elif caps.get("hevc_nvenc"):
+                hw_note = "Active encoder: hevc_nvenc (GPU hardware accelerated)."
+            else:
+                hw_note = "Active encoder: CPU libx265."
+        elif codec == ExportCodec.H264_8BIT:
+            if caps is None:
+                hw_note = "8-bit H.264: prefers h264_nvenc with libx264 fallback."
+            elif caps.get("h264_nvenc"):
+                hw_note = "Active encoder: h264_nvenc (GPU hardware accelerated)."
+            else:
+                hw_note = "Active encoder: CPU libx264."
+        elif codec in (
+            ExportCodec.PRORES_422_PROXY,
+            ExportCodec.PRORES_422_LT,
+            ExportCodec.PRORES_422_STANDARD,
+        ):
+            hw_note = "Active encoder: prores_ks (CPU, 10-bit 4:2:2 MOV)."
+        else:
+            pix = "10-bit 4:2:2" if codec == ExportCodec.DNXHR_HQX else "8-bit 4:2:2"
+            hw_note = f"Active encoder: dnxhd / DNxHR (CPU, {pix} MOV)."
+        self.lbl_codec_hw_note.setText(hw_note)
+
+        # Toggle mezzanine vs bitrate/CQ controls
+        self.lbl_mezzanine_note.setVisible(mezzanine)
+        self.combo_rate_control.setEnabled(not mezzanine)
+        rc = cfg.rate_control
+        self.w_mode_auto.setVisible((not mezzanine) and rc == RateControlMode.AUTO_MATCH_SOURCE)
+        self.w_mode_vbr.setVisible((not mezzanine) and rc == RateControlMode.CUSTOM_VBR)
+        self.w_mode_cq.setVisible((not mezzanine) and rc == RateControlMode.CONSTANT_QUALITY)
+        self.w_mode_auto.setEnabled(not mezzanine)
+        self.w_mode_vbr.setEnabled(not mezzanine)
+        self.w_mode_cq.setEnabled(not mezzanine)
+
+        tier = self.get_cq_tier()
+        self.spin_cq_custom.setEnabled((not mezzanine) and tier == CQTier.CUSTOM)
+
+        vbr_mbps = float(self.sl_target_bitrate.value())
+        self.lbl_vbr_detail.setText(
+            f"VBR: Target {vbr_mbps:.0f}M · Maxrate {vbr_mbps * 1.5:.1f}M · Bufsize {vbr_mbps * 2.0:.0f}M"
+        )
+
+        # Color metadata status
+        meta = self._export_video_meta
+        if meta is not None:
+            c = meta.color
+            self.lbl_color_meta.setText(
+                f"Detected: {c.colorspace or 'bt709*'} / {c.trc or 'bt709*'} / "
+                f"{c.primaries or 'bt709*'} / {c.color_range or 'tv*'}"
+            )
+        else:
+            self.lbl_color_meta.setText("Color: Rec.709 default (load video to inspect)")
+
+        # Audio passthrough status
+        ext = codec_container_extension(codec)
+        if meta is None:
+            self.lbl_audio_meta.setText("Audio: No video loaded")
+        elif not meta.has_audio:
+            self.lbl_audio_meta.setText("Audio: Source has no audio stream")
+        elif not cfg.copy_audio:
+            self.lbl_audio_meta.setText("Audio: Disabled (video only)")
+        else:
+            ac = meta.audio_codec or "unknown"
+            if is_audio_copy_compatible(meta.audio_codec, ext):
+                self.lbl_audio_meta.setText(f"Audio: {ac} -> Stream Copy (-c:a copy) into {ext}")
+            else:
+                self.lbl_audio_meta.setText(
+                    f"Audio: {ac} incompatible with {ext} -> Fallback AAC 320k"
+                )
+
+        # Live bitrate & file size estimate
+        fps = (meta.fps if meta and meta.fps > 1e-3 else 30.0)
+        dur = (meta.duration if meta and meta.duration > 0.0 else 0.0)
+        est = estimate_export_size(
+            config=cfg,
+            out_w=self._export_out_w,
+            out_h=self._export_out_h,
+            target_fps=fps,
+            duration_sec=dur,
+            src_meta=meta,
+        )
+        if rc == RateControlMode.AUTO_MATCH_SOURCE and not mezzanine:
+            self.lbl_auto_match_detail.setText(est.note)
+        prefix = "~" if est.is_approximate else ""
+        self.lbl_est_encoder.setText(
+            f"Output: {ext.upper().lstrip('.')} · {self._export_out_w}×{self._export_out_h} @ {fps:.2f}fps"
+        )
+        self.lbl_est_bitrate.setText(f"Est. Bitrate: {prefix}{est.video_mbps:.1f} Mbps (video)")
+        if dur > 0.0:
+            self.lbl_est_filesize.setText(
+                f"Est. File Size: {prefix}{est.format_size()} ({dur:.1f}s)"
+            )
+        else:
+            self.lbl_est_filesize.setText("Est. File Size: -- (load video to calculate)")
+        self.lbl_est_note.setText(est.note)

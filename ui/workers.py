@@ -10,6 +10,7 @@ import numpy as np
 from PySide6.QtCore import QThread, Signal
 
 from core.color_grade import ColorGradeParams
+from core.env_check import probe_export_capabilities
 from core.exporter import ExportConfig, ExportResult, VideoExporter
 from core.reid import AppearanceReIDExtractor
 from core.sampler import (
@@ -282,3 +283,20 @@ class SingleFrameDetectWorker(QThread):
             self.finished_ok.emit(dets)
         except Exception as exc:
             self.failed.emit(str(exc))
+
+
+class EncoderProbeWorker(QThread):
+    """Background runtime probe of FFmpeg hardware/software export encoders."""
+
+    finished_ok = Signal(object)  # dict[str, bool]
+
+    def __init__(self, ffmpeg_path: str | None = None, parent=None) -> None:
+        super().__init__(parent)
+        self.ffmpeg_path = ffmpeg_path
+
+    def run(self) -> None:
+        try:
+            caps = probe_export_capabilities(ffmpeg_path=self.ffmpeg_path, probe_hw=True)
+            self.finished_ok.emit(caps)
+        except Exception:
+            self.finished_ok.emit({})

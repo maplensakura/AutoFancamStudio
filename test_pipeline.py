@@ -18,8 +18,27 @@ from core.color_grade import (
     apply_grade,
     pick_white_balance,
 )
-from core.env_check import find_ffmpeg, get_environment_report, print_environment_report
-from core.exporter import ExportConfig, ExportPreset, GPUFrameRenderer, VideoExporter
+from core.env_check import (
+    find_ffmpeg,
+    get_environment_report,
+    print_environment_report,
+    probe_export_capabilities,
+)
+from core.exporter import (
+    QUICK_EXPORT_PRESETS,
+    AutoMatchStrategy,
+    CQTier,
+    ExportCodec,
+    ExportConfig,
+    ExportPreset,
+    GPUFrameRenderer,
+    RateControlMode,
+    VideoExporter,
+    compute_auto_match_bitrate_mbps,
+    estimate_export_size,
+    is_audio_copy_compatible,
+    resolve_audio_args,
+)
 from core.reid import AppearanceReIDExtractor
 from core.sampler import (
     IdentityBank,
@@ -47,7 +66,7 @@ from core.transform import (
     solve_stabilized_trajectory,
     transform_frame,
 )
-from core.video_io import FFmpegProxyReader, VideoReader
+from core.video_io import ColorMetadata, FFmpegProxyReader, VideoMetadata, VideoReader
 from core.watermark import WatermarkConfig, WatermarkRenderer
 from ui.preset_io import StudioPreset
 
@@ -532,6 +551,321 @@ def run_phase1_stabilization_tests() -> None:
         f"    OK [Phase 1]: v1_off_diff={max_off_diff:.1f}, lock_std={lock1_xs.std():.4f}, "
         f"smart_core_err={sc_max_dev:.2f}px (vs {bc_max_dev:.1f}px), "
         f"y_std={raw_y_std:.1f}->{damped_y_std:.2f}px, head_top={mean_head_ratio * 100:.1f}%."
+    )
+
+
+def run_phase2_export_tests() -> None:
+    """Verify Phase 2 codecs, NVENC CQ -b:v 0, AV1 safe fallback, bitrate modes, color, audio & v1 presets."""
+    print("\n[Phase 2] Running Advanced Codec, Bitrate/CQ, Color Metadata, Audio & Preset tests...")
+    ffmpeg_path = find_ffmpeg()
+    assert ffmpeg_path is not None, "FFmpeg must be available for Phase 2 tests"
+    exporter = VideoExporter(ffmpeg_path=ffmpeg_path)
+
+    rtx30_caps = {
+        "h264_nvenc": True,
+        "libx264": True,
+        "hevc_nvenc": True,
+        "hevc_nvenc_10bit": True,
+        "libx265": True,
+        "libx265_10bit": True,
+        "prores_ks": True,
+        "dnxhd": True,
+        "av1_nvenc": False,  # RTX 30 series lacks hardware AV1 encode
+        "libsvtav1": True,
+    }
+    rtx40_caps = dict(rtx30_caps, av1_nvenc=True)
+    cpu_caps = {k: (not k.endswith("_nvenc") and k != "hevc_nvenc_10bit") for k in rtx30_caps}
+
+    meta_4k60_aac = VideoMetadata(
+        path="src_4k60.mp4",
+        width=3840,
+        height=2160,
+        coded_width=3840,
+        coded_height=2160,
+        rotation=0,
+        fps=60.0,
+        duration=120.0,
+        frame_count_estimate=7200,
+        time_base=1.0 / 60000.0,
+        color=ColorMetadata(
+            primaries="bt709", trc="bt709", colorspace="bt709", color_range="tv"
+        ),
+        has_audio=True,
+        audio_codec="aac",
+        audio_sample_rate=48000,
+        audio_channels=2,
+        video_bitrate_bps=100_000_000,
+        audio_bitrate_bps=256_000,
+    )
+
+    def _has_seq(cmd: list[str], seq: list[str]) -> bool:
+        n = len(seq)
+        return any(cmd[i : i + n] == seq for i in range(len(cmd) - n + 1))
+
+    # 1) All 10 codecs command construction (NVENC & CPU fallback)
+    # H.264 8-bit CQ
+    cmd, enc, aud, outp = exporter.build_ffmpeg_command(
+        "in.mp4", "out.mp4", meta_4k60_aac, 1080, 1920,
+        ExportConfig(codec=ExportCodec.H264_8BIT, rate_control=RateControlMode.CONSTANT_QUALITY, cq_value=18),
+        capabilities=rtx30_caps,
+    )
+    assert enc == "h264_nvenc" and outp.suffix == ".mp4" and aud == "copy"
+    assert _has_seq(cmd, ["-rc", "vbr", "-cq", "18", "-b:v", "0"]), f"Missing NVENC CQ -b:v 0: {cmd}"
+
+    cmd_cpu, enc_cpu, _, _ = exporter.build_ffmpeg_command(
+        "in.mp4", "out.mp4", meta_4k60_aac, 1080, 1920,
+        ExportConfig(codec=ExportCodec.H264_8BIT, rate_control=RateControlMode.CONSTANT_QUALITY, cq_value=18),
+        capabilities=cpu_caps,
+    )
+    assert enc_cpu == "libx264" and _has_seq(cmd_cpu, ["-crf", "18"])
+
+    # H.265 8-bit CQ
+    cmd, enc, _, _ = exporter.build_ffmpeg_command(
+        "in.mp4", "out.mp4", meta_4k60_aac, 1080, 1920,
+        ExportConfig(codec=ExportCodec.HEVC_8BIT, rate_control=RateControlMode.CONSTANT_QUALITY, cq_value=15),
+        capabilities=rtx30_caps,
+    )
+    assert enc == "hevc_nvenc" and _has_seq(cmd, ["-rc", "vbr", "-cq", "15", "-b:v", "0"])
+    assert _has_seq(cmd, ["-tag:v", "hvc1"]) and _has_seq(cmd, ["-pix_fmt", "yuv420p"])
+
+    # H.265 10-bit main10 (NVENC p010le vs CPU yuv420p10le)
+    cmd_10g, enc_10g, _, _ = exporter.build_ffmpeg_command(
+        "in.mp4", "out.mp4", meta_4k60_aac, 2160, 3840,
+        ExportConfig(codec=ExportCodec.HEVC_10BIT, rate_control=RateControlMode.CONSTANT_QUALITY, cq_value=16),
+        capabilities=rtx30_caps,
+    )
+    assert enc_10g == "hevc_nvenc"
+    assert _has_seq(cmd_10g, ["-rc", "vbr", "-cq", "16", "-b:v", "0"])
+    assert _has_seq(cmd_10g, ["-profile:v", "main10"]) and _has_seq(cmd_10g, ["-pix_fmt", "p010le"])
+    vf_str = cmd_10g[cmd_10g.index("-vf") + 1]
+    assert "format=p010le" in vf_str
+
+    cmd_10c, enc_10c, _, _ = exporter.build_ffmpeg_command(
+        "in.mp4", "out.mp4", meta_4k60_aac, 2160, 3840,
+        ExportConfig(codec=ExportCodec.HEVC_10BIT, rate_control=RateControlMode.CONSTANT_QUALITY, cq_value=16),
+        capabilities=cpu_caps,
+    )
+    assert enc_10c == "libx265" and _has_seq(cmd_10c, ["-crf", "16"])
+    assert _has_seq(cmd_10c, ["-profile:v", "main10"]) and _has_seq(cmd_10c, ["-pix_fmt", "yuv420p10le"])
+    assert "format=yuv420p10le" in cmd_10c[cmd_10c.index("-vf") + 1]
+
+    # ProRes 422 Proxy / LT / Standard (MOV, no bitrate flags)
+    for pr_codec, pr_prof in (
+        (ExportCodec.PRORES_422_PROXY, "0"),
+        (ExportCodec.PRORES_422_LT, "1"),
+        (ExportCodec.PRORES_422_STANDARD, "2"),
+    ):
+        cmd_p, enc_p, _, out_p = exporter.build_ffmpeg_command(
+            "in.mp4", "out.mp4", meta_4k60_aac, 1080, 1920,
+            ExportConfig(codec=pr_codec, rate_control=RateControlMode.CUSTOM_VBR, target_bitrate_mbps=99.0),
+            capabilities=rtx30_caps,
+        )
+        assert enc_p == "prores_ks" and out_p.suffix == ".mov"
+        assert _has_seq(cmd_p, ["-profile:v", pr_prof]) and _has_seq(cmd_p, ["-pix_fmt", "yuv422p10le"])
+        assert "-b:v" not in cmd_p and "-cq" not in cmd_p and "-crf" not in cmd_p
+
+    # DNxHR SQ / HQ / HQX 10-bit (MOV, no bitrate flags)
+    for dnx_codec, dnx_prof, dnx_pix in (
+        (ExportCodec.DNXHR_SQ, "dnxhr_sq", "yuv422p"),
+        (ExportCodec.DNXHR_HQ, "dnxhr_hq", "yuv422p"),
+        (ExportCodec.DNXHR_HQX, "dnxhr_hqx", "yuv422p10le"),
+    ):
+        cmd_d, enc_d, _, out_d = exporter.build_ffmpeg_command(
+            "in.mp4", "out.mp4", meta_4k60_aac, 1080, 1920,
+            ExportConfig(codec=dnx_codec, rate_control=RateControlMode.CUSTOM_VBR, target_bitrate_mbps=120.0),
+            capabilities=rtx30_caps,
+        )
+        assert enc_d == "dnxhd" and out_d.suffix == ".mov"
+        assert _has_seq(cmd_d, ["-profile:v", dnx_prof]) and _has_seq(cmd_d, ["-pix_fmt", dnx_pix])
+        assert "-b:v" not in cmd_d and "-cq" not in cmd_d and "-crf" not in cmd_d
+
+    # AV1 safe fallback on RTX 30 (MUST NOT call av1_nvenc) vs RTX 40 (allows av1_nvenc)
+    cmd_av1_30, enc_av1_30, _, _ = exporter.build_ffmpeg_command(
+        "in.mp4", "out.mp4", meta_4k60_aac, 1080, 1920,
+        ExportConfig(codec=ExportCodec.AV1, rate_control=RateControlMode.CONSTANT_QUALITY, cq_value=22),
+        capabilities=rtx30_caps,
+    )
+    assert enc_av1_30 == "libsvtav1" and "av1_nvenc" not in cmd_av1_30
+    assert _has_seq(cmd_av1_30, ["-crf", "22"])
+
+    cmd_av1_40, enc_av1_40, _, _ = exporter.build_ffmpeg_command(
+        "in.mp4", "out.mp4", meta_4k60_aac, 1080, 1920,
+        ExportConfig(codec=ExportCodec.AV1, rate_control=RateControlMode.CONSTANT_QUALITY, cq_value=22),
+        capabilities=rtx40_caps,
+    )
+    assert enc_av1_40 == "av1_nvenc" and _has_seq(cmd_av1_40, ["-rc", "vbr", "-cq", "22", "-b:v", "0"])
+
+    # 2) Mode A Auto-Match Source (100% & Smart Crop-Scaled + floors) & Mode B Custom VBR
+    mbps_100, _ = compute_auto_match_bitrate_mbps(
+        meta_4k60_aac, 1080, 1920, 60.0, AutoMatchStrategy.MATCH_SOURCE
+    )
+    assert abs(mbps_100 - 100.0) < 1e-6
+
+    # 4K60 100M -> 1080x1920 60fps (25% area = 25M > 20M floor)
+    mbps_crop, _ = compute_auto_match_bitrate_mbps(
+        meta_4k60_aac, 1080, 1920, 60.0, AutoMatchStrategy.SMART_CROP_SCALED
+    )
+    assert abs(mbps_crop - 25.0) < 1e-6
+
+    # 4K60 40M -> 2160x3840 60fps (floor = 50M); -> 1080x1920 60fps (10M -> floor = 20M)
+    meta_low = VideoMetadata(**{**meta_4k60_aac.__dict__, "video_bitrate_bps": 40_000_000})
+    mbps_4k_floor, _ = compute_auto_match_bitrate_mbps(
+        meta_low, 2160, 3840, 60.0, AutoMatchStrategy.SMART_CROP_SCALED
+    )
+    mbps_1080_floor, _ = compute_auto_match_bitrate_mbps(
+        meta_low, 1080, 1920, 60.0, AutoMatchStrategy.SMART_CROP_SCALED
+    )
+    assert mbps_4k_floor >= 50.0 and mbps_1080_floor >= 20.0, (
+        f"Floors violated: 4K60={mbps_4k_floor}, 1080p60={mbps_1080_floor}"
+    )
+
+    cmd_vbr_g, _, _, _ = exporter.build_ffmpeg_command(
+        "in.mp4", "out.mp4", meta_4k60_aac, 2160, 3840,
+        ExportConfig(codec=ExportCodec.HEVC_10BIT, rate_control=RateControlMode.CUSTOM_VBR, target_bitrate_mbps=100.0),
+        capabilities=rtx30_caps,
+    )
+    assert _has_seq(cmd_vbr_g, ["-rc", "vbr", "-b:v", "100M", "-maxrate", "150M", "-bufsize", "200M"])
+
+    cmd_vbr_c, _, _, _ = exporter.build_ffmpeg_command(
+        "in.mp4", "out.mp4", meta_4k60_aac, 2160, 3840,
+        ExportConfig(codec=ExportCodec.HEVC_10BIT, rate_control=RateControlMode.CUSTOM_VBR, target_bitrate_mbps=100.0),
+        capabilities=cpu_caps,
+    )
+    assert _has_seq(cmd_vbr_c, ["-b:v", "100M", "-maxrate", "150M", "-bufsize", "200M"])
+
+    # 3) Color Metadata Preservation (BT.2020 HLG)
+    meta_hdr = VideoMetadata(
+        **{
+            **meta_4k60_aac.__dict__,
+            "color": ColorMetadata(
+                primaries="bt2020", trc="arib-std-b67", colorspace="bt2020nc", color_range="tv"
+            ),
+        }
+    )
+    cmd_hdr, _, _, _ = exporter.build_ffmpeg_command(
+        "in.mp4", "out.mp4", meta_hdr, 2160, 3840,
+        ExportConfig(codec=ExportCodec.HEVC_10BIT, preserve_color_metadata=True),
+        capabilities=rtx30_caps,
+    )
+    assert _has_seq(cmd_hdr, ["-color_primaries", "bt2020"])
+    assert _has_seq(cmd_hdr, ["-color_trc", "arib-std-b67"])
+    assert _has_seq(cmd_hdr, ["-colorspace", "bt2020nc"])
+    assert _has_seq(cmd_hdr, ["-color_range", "tv"])
+
+    # 4) Audio Passthrough vs Container Fallback
+    assert is_audio_copy_compatible("aac", ".mp4") is True
+    assert is_audio_copy_compatible("pcm_s16le", ".mov") is True
+    assert is_audio_copy_compatible("pcm_s16le", ".mp4") is False
+    assert is_audio_copy_compatible("opus", ".mp4") is False
+    assert is_audio_copy_compatible("vorbis", ".mov") is False
+
+    m_copy, a_copy = resolve_audio_args(True, "aac", ".mp4", copy_audio=True)
+    assert m_copy == "copy" and _has_seq(a_copy, ["-c:a", "copy"])
+    m_fb, a_fb = resolve_audio_args(True, "pcm_s16le", ".mp4", copy_audio=True)
+    assert m_fb == "aac_320k" and _has_seq(a_fb, ["-c:a", "aac", "-b:a", "320k"])
+
+    # 5) Realtime Estimator & Quick Export Presets
+    assert QUICK_EXPORT_PRESETS["social_media"].target_resolution == (1080, 1920)
+    assert QUICK_EXPORT_PRESETS["social_media"].target_bitrate_mbps == 25.0
+    assert QUICK_EXPORT_PRESETS["youtube_4k60_master"].codec == ExportCodec.HEVC_10BIT
+    assert QUICK_EXPORT_PRESETS["editing_mezzanine"].codec == ExportCodec.PRORES_422_LT
+
+    est_vbr = estimate_export_size(
+        ExportConfig(codec=ExportCodec.H264_8BIT, rate_control=RateControlMode.CUSTOM_VBR, target_bitrate_mbps=25.0),
+        1080, 1920, 60.0, 120.0, meta_4k60_aac,
+    )
+    assert abs(est_vbr.video_mbps - 25.0) < 1e-6 and est_vbr.estimated_bytes > 350_000_000
+    est_prores = estimate_export_size(
+        ExportConfig(codec=ExportCodec.PRORES_422_LT), 1080, 1920, 60.0, 120.0, meta_4k60_aac
+    )
+    assert est_prores.video_mbps > 150.0 and "GB" in est_prores.format_size()
+
+    # 6) v1 Legacy Preset Backward Compatibility & Phase 2 Round-Trip
+    for v1_key, expected_codec in (
+        (ExportPreset.HEVC_NEAR_LOSSLESS.value, ExportCodec.HEVC_8BIT),
+        (ExportPreset.H264_HIGH_QUALITY.value, ExportCodec.H264_8BIT),
+        (ExportPreset.PRORES_422.value, ExportCodec.PRORES_422_STANDARD),
+    ):
+        p_old = StudioPreset.from_dict({"aspect_ratio": "9:16", "export_preset": v1_key})
+        ecfg = p_old.to_export_config()
+        assert ecfg.effective_codec() == expected_codec
+        assert ecfg.rate_control == RateControlMode.CONSTANT_QUALITY
+        assert ecfg.effective_cq() == 15
+        assert ecfg.preserve_color_metadata is True and ecfg.copy_audio is True
+
+    p_new = StudioPreset(
+        export_preset=ExportPreset.HEVC_NEAR_LOSSLESS.value,
+        export_codec=ExportCodec.HEVC_10BIT.value,
+        rate_control_mode=RateControlMode.CUSTOM_VBR.value,
+        auto_match_strategy=AutoMatchStrategy.MATCH_SOURCE.value,
+        target_bitrate_mbps=120.0,
+        cq_tier=CQTier.CUSTOM.value,
+        cq_value=16,
+        preserve_color_metadata=True,
+        copy_audio=True,
+    )
+    p_new_rt = StudioPreset.from_dict(p_new.to_dict())
+    assert p_new_rt.export_codec == ExportCodec.HEVC_10BIT.value
+    assert p_new_rt.rate_control_mode == RateControlMode.CUSTOM_VBR.value
+    assert abs(p_new_rt.target_bitrate_mbps - 120.0) < 1e-6
+    assert p_new_rt.cq_value == 16
+
+    # 7) Live FFmpeg Hardware Probe & Mini-Encode Smoke Test
+    live_caps = probe_export_capabilities(ffmpeg_path=ffmpeg_path, probe_hw=True)
+    work_dir = Path("test_outputs") / "phase2_test"
+    work_dir.mkdir(parents=True, exist_ok=True)
+
+    # Create tiny 0.5s MOV with PCM audio + Rec.709 color tags to test ffprobe & audio fallback
+    pcm_src = work_dir / "tiny_pcm_src.mov"
+    subprocess.run(
+        [
+            ffmpeg_path, "-y", "-hide_banner", "-loglevel", "error",
+            "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=30:duration=0.5",
+            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=0.5",
+            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "18",
+            "-vf", "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv",
+            "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709", "-color_range", "tv",
+            "-c:a", "pcm_s16le", "-shortest", str(pcm_src),
+        ],
+        check=True,
+    )
+    pcm_meta = VideoReader.probe(pcm_src)
+    assert pcm_meta.video_bitrate_bps is not None and pcm_meta.video_bitrate_bps > 0, (
+        "ffprobe failed to detect source video_bitrate_bps"
+    )
+    assert pcm_meta.color.primaries == "bt709" and pcm_meta.color.colorspace == "bt709"
+    assert pcm_meta.audio_codec == "pcm_s16le"
+
+    # Pipe 15 frames through real FFmpeg for HEVC 10-bit (with PCM->AAC 320k fallback), ProRes LT (PCM copy), DNxHR HQX, and AV1
+    dummy_frame = np.full((512, 288, 3), (80, 120, 180), dtype=np.uint8)
+    raw_bytes = dummy_frame.tobytes() * 15
+    live_cases = [
+        ("hevc10_mp4", ExportConfig(codec=ExportCodec.HEVC_10BIT, rate_control=RateControlMode.CONSTANT_QUALITY, cq_value=16), "aac"),
+        ("hevc10_vbr_mp4", ExportConfig(codec=ExportCodec.HEVC_10BIT, rate_control=RateControlMode.CUSTOM_VBR, target_bitrate_mbps=30.0), "aac"),
+        ("prores_lt_mov", ExportConfig(codec=ExportCodec.PRORES_422_LT), "pcm_s16le"),
+        ("dnxhr_hqx_mov", ExportConfig(codec=ExportCodec.DNXHR_HQX), "pcm_s16le"),
+        ("av1_mp4", ExportConfig(codec=ExportCodec.AV1, rate_control=RateControlMode.CONSTANT_QUALITY, cq_value=30, svtav1_preset=10), "aac"),
+        ("av1_vbr_mp4", ExportConfig(codec=ExportCodec.AV1, rate_control=RateControlMode.CUSTOM_VBR, target_bitrate_mbps=15.0, svtav1_preset=10), "aac"),
+    ]
+    for name, cfg_case, expected_audio in live_cases:
+        cmd_live, enc_live, aud_mode, out_live = exporter.build_ffmpeg_command(
+            pcm_src, work_dir / f"{name}{cfg_case.container_extension()}",
+            pcm_meta, 288, 512, cfg_case,
+        )
+        proc = subprocess.run(cmd_live, input=raw_bytes, capture_output=True, check=False)
+        assert proc.returncode == 0, (
+            f"Live FFmpeg encode failed for {name} ({enc_live}): {proc.stderr.decode('utf-8', 'replace')}"
+        )
+        p_out = VideoReader.probe(out_live)
+        assert p_out.has_audio and p_out.audio_codec == expected_audio, (
+            f"{name}: expected audio={expected_audio} (mode={aud_mode}), got {p_out.audio_codec}"
+        )
+        assert p_out.color.primaries == "bt709", f"{name} lost bt709 primaries: {p_out.color}"
+
+    print(
+        f"    OK [Phase 2]: 10 codecs verified, live caps(hevc10_nvenc={live_caps['hevc_nvenc_10bit']}, "
+        f"av1_nvenc={live_caps['av1_nvenc']}, libsvtav1={live_caps['libsvtav1']}), "
+        f"PCM->MP4 AAC 320k fallback & PCM->MOV copy verified, v1 presets 100% compatible."
     )
 
 
@@ -1038,6 +1372,7 @@ def run_self_test() -> int:
     # 7. FFmpeg Subprocess Pipe Export (HEVC + ProRes 422) & Probe Audit
     # ------------------------------------------------------------------
     print("\n[7/7] Running FFmpeg pipe export (HEVC near-lossless + ProRes 422) with 8.5 deg rotation...")
+    run_phase2_export_tests()
     exporter = VideoExporter(ffmpeg_path=ffmpeg_path)
     export_transform = TransformParams.from_aspect(
         "9:16", zoom=1.10, rotation_deg=8.5, headroom_y=0.08
@@ -1391,6 +1726,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Run Phase 1 Stationary Lock & Y-Damping unit tests only",
     )
+    p.add_argument(
+        "--test-phase2",
+        action="store_true",
+        help="Run Phase 2 Advanced Codec, Bitrate/CQ, Color & Audio tests only",
+    )
     p.add_argument("--video", type=str, help="Input video path")
     p.add_argument("--output", type=str, help="Output video path")
     p.add_argument("--samples", type=int, default=12, help="Number of keyframes (5-20, default 12)")
@@ -1446,6 +1786,10 @@ def main() -> int:
     if args.test_phase1:
         run_phase1_stabilization_tests()
         print("\nPHASE 1 STABILIZATION TESTS PASSED.")
+        return 0
+    if args.test_phase2:
+        run_phase2_export_tests()
+        print("\nPHASE 2 EXPORT TESTS PASSED.")
         return 0
     if args.self_test:
         return run_self_test()

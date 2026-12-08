@@ -111,28 +111,34 @@ def _list_ffmpeg_encoders(ffmpeg_path: str) -> str:
         return ""
 
 
-@lru_cache(maxsize=16)
-def _probe_nvenc_encoder_runtime(ffmpeg_path: str, encoder_name: str) -> bool:
-    """Run a tiny 1-frame lavfi encode to confirm an NVENC encoder initializes on this GPU."""
+@lru_cache(maxsize=32)
+def _probe_nvenc_encoder_runtime(
+    ffmpeg_path: str,
+    encoder_name: str,
+    extra_args: tuple[str, ...] = (),
+) -> bool:
+    """Run a tiny 1-frame lavfi encode to confirm an encoder initializes at runtime."""
     try:
+        cmd = [
+            ffmpeg_path,
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=black:s=256x256:d=0.04",
+            "-frames:v",
+            "1",
+            "-c:v",
+            encoder_name,
+            *extra_args,
+            "-f",
+            "null",
+            "-",
+        ]
         proc = subprocess.run(
-            [
-                ffmpeg_path,
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-f",
-                "lavfi",
-                "-i",
-                "color=c=black:s=256x256:d=0.04",
-                "-frames:v",
-                "1",
-                "-c:v",
-                encoder_name,
-                "-f",
-                "null",
-                "-",
-            ],
+            cmd,
             capture_output=True,
             text=True,
             timeout=15,
@@ -152,11 +158,18 @@ def _probe_h264_nvenc_runtime(ffmpeg_path: str) -> bool:
     return _probe_nvenc_encoder_runtime(ffmpeg_path, "h264_nvenc")
 
 
+def _probe_av1_nvenc_runtime(ffmpeg_path: str) -> bool:
+    return _probe_nvenc_encoder_runtime(ffmpeg_path, "av1_nvenc")
+
+
 def ffmpeg_supports_encoder(
-    ffmpeg_path: str | None, encoder_name: str, probe_hw: bool = False
+    ffmpeg_path: str | None,
+    encoder_name: str,
+    probe_hw: bool = False,
+    extra_args: tuple[str, ...] = (),
 ) -> bool:
-    """Check whether FFmpeg supports the named encoder (and optionally probe NVENC)."""
-    if is_force_cpu() and encoder_name in ("hevc_nvenc", "h264_nvenc"):
+    """Check whether FFmpeg supports the named encoder (and optionally runtime-probe it)."""
+    if is_force_cpu() and encoder_name.endswith("_nvenc"):
         return False
 
     exe = ffmpeg_path or find_ffmpeg()
@@ -170,12 +183,66 @@ def ffmpeg_supports_encoder(
     if not listed:
         return False
 
-    if probe_hw and encoder_name == "hevc_nvenc":
-        return _probe_nvenc_runtime(exe)
-    if probe_hw and encoder_name == "h264_nvenc":
-        return _probe_h264_nvenc_runtime(exe)
+    if probe_hw and (encoder_name.endswith("_nvenc") or extra_args):
+        return _probe_nvenc_encoder_runtime(exe, encoder_name, tuple(extra_args))
 
     return True
+
+
+def probe_export_capabilities(
+    ffmpeg_path: str | None = None, probe_hw: bool = True
+) -> dict[str, bool]:
+    """Return cached runtime availability map for all Phase 2 export encoders."""
+    exe = ffmpeg_path or find_ffmpeg()
+    if not exe:
+        return {
+            "h264_nvenc": False,
+            "libx264": False,
+            "hevc_nvenc": False,
+            "hevc_nvenc_10bit": False,
+            "libx265": False,
+            "libx265_10bit": False,
+            "prores_ks": False,
+            "dnxhd": False,
+            "av1_nvenc": False,
+            "libsvtav1": False,
+        }
+
+    hevc_nvenc_ok = ffmpeg_supports_encoder(exe, "hevc_nvenc", probe_hw=probe_hw)
+    hevc_nvenc_10bit_ok = (
+        ffmpeg_supports_encoder(
+            exe,
+            "hevc_nvenc",
+            probe_hw=probe_hw,
+            extra_args=("-profile:v", "main10", "-pix_fmt", "p010le"),
+        )
+        if hevc_nvenc_ok
+        else False
+    )
+    libx265_ok = ffmpeg_supports_encoder(exe, "libx265", probe_hw=False)
+    libx265_10bit_ok = (
+        ffmpeg_supports_encoder(
+            exe,
+            "libx265",
+            probe_hw=probe_hw,
+            extra_args=("-profile:v", "main10", "-pix_fmt", "yuv420p10le"),
+        )
+        if libx265_ok
+        else False
+    )
+
+    return {
+        "h264_nvenc": ffmpeg_supports_encoder(exe, "h264_nvenc", probe_hw=probe_hw),
+        "libx264": ffmpeg_supports_encoder(exe, "libx264", probe_hw=False),
+        "hevc_nvenc": hevc_nvenc_ok,
+        "hevc_nvenc_10bit": hevc_nvenc_10bit_ok,
+        "libx265": libx265_ok,
+        "libx265_10bit": libx265_10bit_ok,
+        "prores_ks": ffmpeg_supports_encoder(exe, "prores_ks", probe_hw=False),
+        "dnxhd": ffmpeg_supports_encoder(exe, "dnxhd", probe_hw=False),
+        "av1_nvenc": ffmpeg_supports_encoder(exe, "av1_nvenc", probe_hw=probe_hw),
+        "libsvtav1": ffmpeg_supports_encoder(exe, "libsvtav1", probe_hw=False),
+    }
 
 
 def _get_ffmpeg_version(ffmpeg_path: str | None) -> str | None:
@@ -214,15 +281,33 @@ def get_environment_report(probe_hw: bool = True) -> dict[str, Any]:
                 if probe_hw
                 else None
             ),
+            "hevc_nvenc_10bit_usable": (
+                ffmpeg_supports_encoder(
+                    ffmpeg_path,
+                    "hevc_nvenc",
+                    probe_hw=True,
+                    extra_args=("-profile:v", "main10", "-pix_fmt", "p010le"),
+                )
+                if probe_hw
+                else None
+            ),
             "h264_nvenc_listed": ffmpeg_supports_encoder(ffmpeg_path, "h264_nvenc", probe_hw=False),
             "h264_nvenc_usable": (
                 ffmpeg_supports_encoder(ffmpeg_path, "h264_nvenc", probe_hw=True)
                 if probe_hw
                 else None
             ),
+            "av1_nvenc_listed": ffmpeg_supports_encoder(ffmpeg_path, "av1_nvenc", probe_hw=False),
+            "av1_nvenc_usable": (
+                ffmpeg_supports_encoder(ffmpeg_path, "av1_nvenc", probe_hw=True)
+                if probe_hw
+                else None
+            ),
             "libx265": ffmpeg_supports_encoder(ffmpeg_path, "libx265", probe_hw=False),
             "libx264": ffmpeg_supports_encoder(ffmpeg_path, "libx264", probe_hw=False),
+            "libsvtav1": ffmpeg_supports_encoder(ffmpeg_path, "libsvtav1", probe_hw=False),
             "prores_ks": ffmpeg_supports_encoder(ffmpeg_path, "prores_ks", probe_hw=False),
+            "dnxhd": ffmpeg_supports_encoder(ffmpeg_path, "dnxhd", probe_hw=False),
         },
         "torch": {"available": False, "version": None, "cuda_available": False, "gpu_name": None},
         "onnxruntime": {"available": False, "version": None, "providers": []},
@@ -277,8 +362,11 @@ def print_environment_report(report: dict[str, Any] | None = None) -> dict[str, 
     enc = rep["encoders"]
     print(
         "Encoders     : "
-        f"hevc_nvenc={enc['hevc_nvenc_usable']} (listed={enc['hevc_nvenc_listed']}), "
-        f"libx265={enc['libx265']}, prores_ks={enc['prores_ks']}"
+        f"hevc_nvenc={enc['hevc_nvenc_usable']} (10bit={enc.get('hevc_nvenc_10bit_usable')}), "
+        f"h264_nvenc={enc['h264_nvenc_usable']}, "
+        f"av1_nvenc={enc.get('av1_nvenc_usable')}, "
+        f"libx265={enc['libx265']}, libx264={enc['libx264']}, "
+        f"libsvtav1={enc.get('libsvtav1')}, prores_ks={enc['prores_ks']}, dnxhd={enc.get('dnxhd')}"
     )
     t = rep["torch"]
     print(

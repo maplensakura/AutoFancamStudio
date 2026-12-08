@@ -2,18 +2,19 @@
 
 from __future__ import annotations
 
+import json
 import queue
 import subprocess
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Iterator
+from typing import Any, Iterator
 
 import av
 import cv2
 import numpy as np
 
-from .env_check import find_ffmpeg
+from .env_check import find_ffmpeg, find_ffprobe
 from .paths import subprocess_no_window_kwargs
 
 
@@ -33,7 +34,11 @@ _PRIMARIES_MAP = {
     "bt470bg": "bt470bg",
     "smpte170m": "smpte170m",
     "smpte240m": "smpte240m",
+    "film": "film",
     "bt2020": "bt2020",
+    "smpte428": "smpte428",
+    "smpte431": "smpte431",
+    "smpte432": "smpte432",
 }
 
 _TRC_MAP = {
@@ -51,7 +56,13 @@ _TRC_MAP = {
     16: "smpte2084",
     18: "arib-std-b67",
     "bt709": "bt709",
+    "gamma22": "gamma22",
+    "gamma28": "gamma28",
     "smpte170m": "smpte170m",
+    "smpte240m": "smpte240m",
+    "linear": "linear",
+    "iec61966-2-4": "iec61966-2-4",
+    "bt1361e": "bt1361e",
     "iec61966_2_1": "iec61966-2-1",
     "iec61966-2-1": "iec61966-2-1",
     "bt2020_10bit": "bt2020-10",
@@ -75,8 +86,10 @@ _COLORSPACE_MAP = {
     "gbr": "rgb",
     "rgb": "rgb",
     "bt709": "bt709",
+    "fcc": "fcc",
     "bt470bg": "bt470bg",
     "smpte170m": "smpte170m",
+    "smpte240m": "smpte240m",
     "bt2020nc": "bt2020nc",
     "bt2020_ncl": "bt2020nc",
     "bt2020c": "bt2020c",
@@ -187,6 +200,53 @@ class VideoMetadata:
     audio_channels: int | None = None
     pix_fmt: str | None = None
     is_vfr_suspected: bool = False
+    video_bitrate_bps: int | None = None
+    audio_bitrate_bps: int | None = None
+    container_bitrate_bps: int | None = None
+    file_size_bytes: int | None = None
+
+
+def _parse_positive_int(raw: Any) -> int | None:
+    if raw is None:
+        return None
+    try:
+        val = int(round(float(str(raw).strip())))
+        return val if val > 0 else None
+    except Exception:
+        return None
+
+
+def probe_media_with_ffprobe(
+    path: str | Path, ffmpeg_path: str | None = None
+) -> dict[str, Any]:
+    """Inspect video/audio bitrates and color tags using ffprobe JSON output."""
+    ffprobe = find_ffprobe(ffmpeg_path)
+    if not ffprobe:
+        return {}
+    try:
+        proc = subprocess.run(
+            [
+                ffprobe,
+                "-v",
+                "error",
+                "-show_format",
+                "-show_streams",
+                "-of",
+                "json",
+                str(path),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+            **subprocess_no_window_kwargs(),
+        )
+        if proc.returncode != 0 or not proc.stdout.strip():
+            return {}
+        data = json.loads(proc.stdout)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
 
 
 @dataclass
@@ -353,21 +413,51 @@ class VideoReader:
         else:
             disp_w, disp_h = coded_w, coded_h
 
-        primaries = _normalize_color_attr(
-            getattr(first_frame, "color_primaries", None) if first_frame else None, _PRIMARIES_MAP
-        ) or _normalize_color_attr(getattr(cc, "color_primaries", None), _PRIMARIES_MAP)
+        ffp_data = probe_media_with_ffprobe(self.path)
+        ffp_streams = ffp_data.get("streams") or []
+        ffp_format = ffp_data.get("format") or {}
+        ffp_video = next(
+            (st for st in ffp_streams if isinstance(st, dict) and st.get("codec_type") == "video"),
+            {},
+        )
+        ffp_audio = next(
+            (st for st in ffp_streams if isinstance(st, dict) and st.get("codec_type") == "audio"),
+            {},
+        )
 
-        trc = _normalize_color_attr(
-            getattr(first_frame, "color_trc", None) if first_frame else None, _TRC_MAP
-        ) or _normalize_color_attr(getattr(cc, "color_trc", None), _TRC_MAP)
+        primaries = (
+            _normalize_color_attr(ffp_video.get("color_primaries"), _PRIMARIES_MAP)
+            or _normalize_color_attr(
+                getattr(first_frame, "color_primaries", None) if first_frame else None,
+                _PRIMARIES_MAP,
+            )
+            or _normalize_color_attr(getattr(cc, "color_primaries", None), _PRIMARIES_MAP)
+        )
 
-        colorspace = _normalize_color_attr(
-            getattr(first_frame, "colorspace", None) if first_frame else None, _COLORSPACE_MAP
-        ) or _normalize_color_attr(getattr(cc, "colorspace", None), _COLORSPACE_MAP)
+        trc = (
+            _normalize_color_attr(ffp_video.get("color_transfer"), _TRC_MAP)
+            or _normalize_color_attr(
+                getattr(first_frame, "color_trc", None) if first_frame else None, _TRC_MAP
+            )
+            or _normalize_color_attr(getattr(cc, "color_trc", None), _TRC_MAP)
+        )
 
-        color_range = _normalize_color_attr(
-            getattr(first_frame, "color_range", None) if first_frame else None, _RANGE_MAP
-        ) or _normalize_color_attr(getattr(cc, "color_range", None), _RANGE_MAP)
+        colorspace = (
+            _normalize_color_attr(ffp_video.get("color_space"), _COLORSPACE_MAP)
+            or _normalize_color_attr(
+                getattr(first_frame, "colorspace", None) if first_frame else None,
+                _COLORSPACE_MAP,
+            )
+            or _normalize_color_attr(getattr(cc, "colorspace", None), _COLORSPACE_MAP)
+        )
+
+        color_range = (
+            _normalize_color_attr(ffp_video.get("color_range"), _RANGE_MAP)
+            or _normalize_color_attr(
+                getattr(first_frame, "color_range", None) if first_frame else None, _RANGE_MAP
+            )
+            or _normalize_color_attr(getattr(cc, "color_range", None), _RANGE_MAP)
+        )
 
         frame_count_est = int(s.frames or 0)
         if frame_count_est <= 0 and duration > 0 and fps > 0:
@@ -377,12 +467,45 @@ class VideoReader:
         audio_codec = None
         audio_sr = None
         audio_ch = None
+        audio_bitrate_bps = None
         if has_audio:
             ast = self._container.streams.audio[0]
             acc = ast.codec_context
-            audio_codec = getattr(acc, "name", None)
-            audio_sr = getattr(acc, "sample_rate", None)
-            audio_ch = getattr(acc, "channels", None)
+            audio_codec = ffp_audio.get("codec_name") or getattr(acc, "name", None)
+            audio_sr = _parse_positive_int(ffp_audio.get("sample_rate")) or getattr(
+                acc, "sample_rate", None
+            )
+            audio_ch = _parse_positive_int(ffp_audio.get("channels")) or getattr(
+                acc, "channels", None
+            )
+            audio_bitrate_bps = _parse_positive_int(
+                ffp_audio.get("bit_rate")
+            ) or _parse_positive_int(getattr(acc, "bit_rate", None))
+
+        file_size_bytes = _parse_positive_int(ffp_format.get("size"))
+        if file_size_bytes is None:
+            try:
+                st_size = Path(self.path).stat().st_size
+                file_size_bytes = int(st_size) if st_size > 0 else None
+            except Exception:
+                file_size_bytes = None
+
+        container_bitrate_bps = _parse_positive_int(
+            ffp_format.get("bit_rate")
+        ) or _parse_positive_int(getattr(self._container, "bit_rate", None))
+
+        video_bitrate_bps = _parse_positive_int(
+            ffp_video.get("bit_rate")
+        ) or _parse_positive_int(getattr(cc, "bit_rate", None))
+        if video_bitrate_bps is None:
+            est_audio = audio_bitrate_bps or (192_000 if has_audio else 0)
+            if container_bitrate_bps is not None:
+                video_bitrate_bps = max(
+                    int(container_bitrate_bps * 0.5), container_bitrate_bps - est_audio
+                )
+            elif file_size_bytes is not None and duration > 0.1:
+                gross = int((file_size_bytes * 8.0) / duration)
+                video_bitrate_bps = max(100_000, gross - est_audio)
 
         return VideoMetadata(
             path=self.path,
@@ -405,8 +528,12 @@ class VideoReader:
             audio_codec=audio_codec,
             audio_sample_rate=audio_sr,
             audio_channels=audio_ch,
-            pix_fmt=getattr(cc, "pix_fmt", None),
+            pix_fmt=ffp_video.get("pix_fmt") or getattr(cc, "pix_fmt", None),
             is_vfr_suspected=is_vfr,
+            video_bitrate_bps=video_bitrate_bps,
+            audio_bitrate_bps=audio_bitrate_bps,
+            container_bitrate_bps=container_bitrate_bps,
+            file_size_bytes=file_size_bytes,
         )
 
     def _frame_pts(self, frame: av.VideoFrame, fallback_index: int) -> float:

@@ -8,9 +8,25 @@ from pathlib import Path
 from typing import Any
 
 from core.color_grade import ColorGradeParams
-from core.exporter import ExportPreset
+from core.exporter import (
+    AutoMatchStrategy,
+    CQTier,
+    ExportCodec,
+    ExportConfig,
+    ExportPreset,
+    RateControlMode,
+    codec_to_legacy_preset,
+    preset_to_codec,
+)
 from core.transform import ANCHOR_BBOX_CENTER, ANCHOR_SMART_CORE
 from core.watermark import WatermarkConfig
+
+
+def _safe_enum_value(enum_cls, raw: Any, default_member):
+    try:
+        return enum_cls(str(raw)).value
+    except Exception:
+        return default_member.value
 
 
 @dataclass
@@ -33,7 +49,45 @@ class StudioPreset:
     vertical_lock_enabled: bool = False
     color: ColorGradeParams = field(default_factory=ColorGradeParams)
     watermark: WatermarkConfig = field(default_factory=WatermarkConfig)
+    # Legacy v1 export preset key (kept for 100% v1 preset compatibility)
     export_preset: str = ExportPreset.HEVC_NEAR_LOSSLESS.value
+    # Phase 2 advanced export settings (defaults match v1 behavior: HEVC 8-bit CQ 15)
+    export_codec: str = ExportCodec.HEVC_8BIT.value
+    rate_control_mode: str = RateControlMode.CONSTANT_QUALITY.value
+    auto_match_strategy: str = AutoMatchStrategy.SMART_CROP_SCALED.value
+    target_bitrate_mbps: float = 50.0
+    cq_tier: str = CQTier.NEAR_LOSSLESS.value
+    cq_value: int = 15
+    preserve_color_metadata: bool = True
+    copy_audio: bool = True
+
+    def to_export_config(self) -> ExportConfig:
+        """Convert preset export settings into an ExportConfig instance."""
+        try:
+            codec = ExportCodec(self.export_codec)
+        except Exception:
+            codec = preset_to_codec(self.export_preset)
+        try:
+            rc = RateControlMode(self.rate_control_mode)
+        except Exception:
+            rc = RateControlMode.CONSTANT_QUALITY
+        try:
+            am = AutoMatchStrategy(self.auto_match_strategy)
+        except Exception:
+            am = AutoMatchStrategy.SMART_CROP_SCALED
+        cq = max(1, min(51, int(self.cq_value)))
+        return ExportConfig(
+            preset=codec_to_legacy_preset(codec),
+            codec=codec,
+            rate_control=rc,
+            auto_match_strategy=am,
+            target_bitrate_mbps=max(10.0, min(300.0, float(self.target_bitrate_mbps))),
+            cq_value=cq,
+            hevc_cq=cq,
+            h264_cq=cq,
+            preserve_color_metadata=bool(self.preserve_color_metadata),
+            copy_audio=bool(self.copy_audio),
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -53,6 +107,14 @@ class StudioPreset:
             "color": self.color.to_dict(),
             "watermark": self.watermark.to_dict(),
             "export_preset": str(self.export_preset),
+            "export_codec": str(self.export_codec),
+            "rate_control_mode": str(self.rate_control_mode),
+            "auto_match_strategy": str(self.auto_match_strategy),
+            "target_bitrate_mbps": float(self.target_bitrate_mbps),
+            "cq_tier": str(self.cq_tier),
+            "cq_value": int(self.cq_value),
+            "preserve_color_metadata": bool(self.preserve_color_metadata),
+            "copy_audio": bool(self.copy_audio),
         }
 
     @classmethod
@@ -66,6 +128,35 @@ class StudioPreset:
             else ANCHOR_SMART_CORE
         )
         dz_w = max(0.04, min(0.20, float(data.get("stationary_deadzone_width", 0.10))))
+        raw_exp_preset = str(
+            data.get("export_preset", ExportPreset.HEVC_NEAR_LOSSLESS.value)
+        )
+        # Backward compatibility: legacy v1 presets have only export_preset, no export_codec
+        if "export_codec" in data and data.get("export_codec"):
+            export_codec = _safe_enum_value(
+                ExportCodec, data.get("export_codec"), preset_to_codec(raw_exp_preset)
+            )
+        else:
+            export_codec = preset_to_codec(raw_exp_preset).value
+
+        rate_control_mode = _safe_enum_value(
+            RateControlMode,
+            data.get("rate_control_mode", RateControlMode.CONSTANT_QUALITY.value),
+            RateControlMode.CONSTANT_QUALITY,
+        )
+        auto_match_strategy = _safe_enum_value(
+            AutoMatchStrategy,
+            data.get("auto_match_strategy", AutoMatchStrategy.SMART_CROP_SCALED.value),
+            AutoMatchStrategy.SMART_CROP_SCALED,
+        )
+        cq_tier = _safe_enum_value(
+            CQTier,
+            data.get("cq_tier", CQTier.NEAR_LOSSLESS.value),
+            CQTier.NEAR_LOSSLESS,
+        )
+        target_mbps = max(10.0, min(300.0, float(data.get("target_bitrate_mbps", 50.0))))
+        cq_val = max(1, min(51, int(data.get("cq_value", 15))))
+
         return cls(
             aspect_ratio=str(data.get("aspect_ratio", "9:16")),
             output_width=int(data.get("output_width", 1080)),
@@ -82,9 +173,15 @@ class StudioPreset:
             vertical_lock_enabled=bool(data.get("vertical_lock_enabled", False)),
             color=color,
             watermark=watermark,
-            export_preset=str(
-                data.get("export_preset", ExportPreset.HEVC_NEAR_LOSSLESS.value)
-            ),
+            export_preset=raw_exp_preset,
+            export_codec=export_codec,
+            rate_control_mode=rate_control_mode,
+            auto_match_strategy=auto_match_strategy,
+            target_bitrate_mbps=target_mbps,
+            cq_tier=cq_tier,
+            cq_value=cq_val,
+            preserve_color_metadata=bool(data.get("preserve_color_metadata", True)),
+            copy_audio=bool(data.get("copy_audio", True)),
         )
 
     def save_json(self, path: str | Path) -> Path:

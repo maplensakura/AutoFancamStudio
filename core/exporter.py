@@ -16,7 +16,7 @@ import cv2
 import numpy as np
 
 from .color_grade import ColorGradeParams, apply_grade, apply_grade_tensor
-from .env_check import ffmpeg_supports_encoder, find_ffmpeg
+from .env_check import ffmpeg_supports_encoder, find_ffmpeg, probe_export_capabilities
 from .paths import safe_cuda_available, subprocess_no_window_kwargs
 from .tracker import TrackResult
 from .transform import TransformParams, affine_to_torch_theta, compute_clamped_affine, transform_frame
@@ -25,30 +25,407 @@ from .watermark import WatermarkConfig, WatermarkRenderer
 
 
 class ExportPreset(str, Enum):
+    """Legacy v1 export presets (preserved for 100% backward compatibility)."""
+
     HEVC_NEAR_LOSSLESS = "hevc_near_lossless"
     H264_HIGH_QUALITY = "h264_high_quality"
     PRORES_422 = "prores_422"
 
 
+class ExportCodec(str, Enum):
+    """Phase 2 supported video codecs and mezzanine profiles."""
+
+    H264_8BIT = "h264_8bit"
+    HEVC_8BIT = "hevc_8bit"
+    HEVC_10BIT = "hevc_10bit"
+    PRORES_422_PROXY = "prores_422_proxy"
+    PRORES_422_LT = "prores_422_lt"
+    PRORES_422_STANDARD = "prores_422_standard"
+    DNXHR_SQ = "dnxhr_sq"
+    DNXHR_HQ = "dnxhr_hq"
+    DNXHR_HQX = "dnxhr_hqx"
+    AV1 = "av1"
+
+
+class RateControlMode(str, Enum):
+    """Bitrate / quality rate-control modes for H.264, H.265, and AV1."""
+
+    AUTO_MATCH_SOURCE = "auto_match"
+    CUSTOM_VBR = "custom_vbr"
+    CONSTANT_QUALITY = "cq"
+
+
+class AutoMatchStrategy(str, Enum):
+    """Sub-modes for Auto-Match Source bitrate calculation."""
+
+    MATCH_SOURCE = "match_100"
+    SMART_CROP_SCALED = "smart_crop_scaled"
+
+
+class CQTier(str, Enum):
+    """Constant Quality / CRF preset tiers."""
+
+    NEAR_LOSSLESS = "near_lossless"
+    HIGH = "high"
+    BALANCED = "balanced"
+    CUSTOM = "custom"
+
+
+CQ_TIER_VALUES: dict[CQTier, int] = {
+    CQTier.NEAR_LOSSLESS: 15,
+    CQTier.HIGH: 18,
+    CQTier.BALANCED: 22,
+}
+
+MEZZANINE_CODECS: frozenset[ExportCodec] = frozenset(
+    {
+        ExportCodec.PRORES_422_PROXY,
+        ExportCodec.PRORES_422_LT,
+        ExportCodec.PRORES_422_STANDARD,
+        ExportCodec.DNXHR_SQ,
+        ExportCodec.DNXHR_HQ,
+        ExportCodec.DNXHR_HQX,
+    }
+)
+
+MP4_COPY_AUDIO_CODECS: frozenset[str] = frozenset(
+    {"aac", "mp3", "ac3", "eac3", "alac", "mp2"}
+)
+MOV_COPY_AUDIO_CODECS: frozenset[str] = frozenset(
+    {
+        "aac",
+        "mp3",
+        "ac3",
+        "eac3",
+        "alac",
+        "mp2",
+        "pcm_s16le",
+        "pcm_s16be",
+        "pcm_s24le",
+        "pcm_s24be",
+        "pcm_s32le",
+        "pcm_s32be",
+        "pcm_f32le",
+        "pcm_f32be",
+        "pcm_u8",
+    }
+)
+
+
+def is_mezzanine_codec(codec: ExportCodec) -> bool:
+    """Return True for ProRes / DNxHR mezzanine codecs whose bitrate is fixed by profile."""
+    return codec in MEZZANINE_CODECS
+
+
+def codec_container_extension(codec: ExportCodec) -> str:
+    """Return target container extension ('.mov' for ProRes/DNxHR, '.mp4' otherwise)."""
+    return ".mov" if is_mezzanine_codec(codec) else ".mp4"
+
+
+def preset_to_codec(preset: ExportPreset | str) -> ExportCodec:
+    """Map legacy v1 ExportPreset value to its Phase 2 ExportCodec."""
+    val = preset.value if isinstance(preset, ExportPreset) else str(preset)
+    if val == ExportPreset.H264_HIGH_QUALITY.value:
+        return ExportCodec.H264_8BIT
+    if val == ExportPreset.PRORES_422.value:
+        return ExportCodec.PRORES_422_STANDARD
+    return ExportCodec.HEVC_8BIT
+
+
+def codec_to_legacy_preset(codec: ExportCodec) -> ExportPreset:
+    """Map Phase 2 ExportCodec to nearest legacy v1 ExportPreset for backward-compatible JSON."""
+    if codec == ExportCodec.H264_8BIT:
+        return ExportPreset.H264_HIGH_QUALITY
+    if is_mezzanine_codec(codec):
+        return ExportPreset.PRORES_422
+    return ExportPreset.HEVC_NEAR_LOSSLESS
+
+
+def is_audio_copy_compatible(audio_codec: str | None, container_ext: str) -> bool:
+    """Check whether source audio stream can be safely stream-copied into target container."""
+    if not audio_codec:
+        return True
+    codec_low = audio_codec.strip().lower()
+    ext = container_ext.strip().lower()
+    if ext == ".mov":
+        return codec_low in MOV_COPY_AUDIO_CODECS or codec_low.startswith("pcm_")
+    return codec_low in MP4_COPY_AUDIO_CODECS
+
+
+def resolve_audio_args(
+    has_audio: bool,
+    audio_codec: str | None,
+    container_ext: str,
+    copy_audio: bool = True,
+    allow_fallback: bool = True,
+) -> tuple[str, list[str]]:
+    """Return (audio_mode, ffmpeg_args): stream-copy when compatible, else AAC 320k fallback."""
+    if not (copy_audio and has_audio):
+        return ("none", [])
+    if is_audio_copy_compatible(audio_codec, container_ext) or not allow_fallback:
+        return ("copy", ["-map", "1:a?", "-c:a", "copy", "-shortest"])
+    return ("aac_320k", ["-map", "1:a?", "-c:a", "aac", "-b:a", "320k", "-shortest"])
+
+
+def _fmt_mbps(mbps: float) -> str:
+    """Format Mbps cleanly for FFmpeg CLI flags (e.g. 50.0 -> '50M', 37.5 -> '37.5M')."""
+    val = max(0.5, round(float(mbps), 1))
+    if abs(val - round(val)) < 1e-6:
+        return f"{int(round(val))}M"
+    return f"{val:.1f}M"
+
+
+def min_bitrate_floor_mbps(out_w: int, out_h: int, target_fps: float) -> float:
+    """Compute resolution/FPS-aware minimum bitrate floor (e.g. 4K60 >= 50 Mbps, 1080p60 >= 20 Mbps)."""
+    px_rate = max(1.0, float(out_w) * float(out_h) * max(1.0, float(target_fps)))
+    knots = (
+        (27_648_000.0, 10.0),   # 720p30
+        (62_208_000.0, 12.0),   # 1080p30
+        (124_416_000.0, 20.0),  # 1080p60
+        (248_832_000.0, 35.0),  # 4K30
+        (497_664_000.0, 50.0),  # 4K60
+        (995_328_000.0, 90.0),  # 4K120 / 8K30
+    )
+    if px_rate <= knots[0][0]:
+        return knots[0][1]
+    for (r0, b0), (r1, b1) in zip(knots, knots[1:]):
+        if px_rate <= r1:
+            t = (px_rate - r0) / (r1 - r0)
+            return round(b0 + (b1 - b0) * t, 1)
+    # Extrapolate linearly above highest knot, capped at 300 Mbps
+    extra_ratio = px_rate / knots[-1][0]
+    return round(min(300.0, knots[-1][1] * extra_ratio), 1)
+
+
+def compute_auto_match_bitrate_mbps(
+    src_meta: VideoMetadata | None,
+    out_w: int,
+    out_h: int,
+    target_fps: float,
+    strategy: AutoMatchStrategy = AutoMatchStrategy.SMART_CROP_SCALED,
+) -> tuple[float, str]:
+    """Compute target Mbps and human-readable explanation for Auto-Match Source mode."""
+    floor_mbps = min_bitrate_floor_mbps(out_w, out_h, target_fps)
+    src_bps = src_meta.video_bitrate_bps if src_meta is not None else None
+    src_mbps = (src_bps / 1_000_000.0) if (src_bps and src_bps > 0) else None
+
+    if src_mbps is None or src_mbps < 0.2:
+        fallback = round(max(floor_mbps, 20.0), 1)
+        return fallback, f"Source bitrate unavailable; using {fallback:.1f} Mbps floor"
+
+    if strategy == AutoMatchStrategy.MATCH_SOURCE:
+        clamped = round(max(1.0, min(300.0, src_mbps)), 1)
+        return clamped, f"Matched 100% of source ({src_mbps:.1f} Mbps)"
+
+    src_area = (
+        max(1.0, float(src_meta.width * src_meta.height))
+        if (src_meta is not None and src_meta.width > 0 and src_meta.height > 0)
+        else max(1.0, float(out_w * out_h))
+    )
+    out_area = max(1.0, float(out_w * out_h))
+    area_ratio = min(1.5, out_area / src_area)
+    fps_ratio = (
+        min(1.5, max(0.5, float(target_fps) / float(src_meta.fps)))
+        if (src_meta is not None and src_meta.fps > 1.0)
+        else 1.0
+    )
+    scaled = src_mbps * area_ratio * fps_ratio
+    final_mbps = round(max(floor_mbps, min(300.0, scaled)), 1)
+    if scaled < floor_mbps:
+        note = (
+            f"Source {src_mbps:.1f} Mbps × {area_ratio * 100:.0f}% area = "
+            f"{scaled:.1f} Mbps -> clamped to {floor_mbps:.1f} Mbps floor"
+        )
+    else:
+        note = (
+            f"Source {src_mbps:.1f} Mbps × {area_ratio * 100:.0f}% area -> "
+            f"{final_mbps:.1f} Mbps"
+        )
+    return final_mbps, note
+
+
+@dataclass(frozen=True)
+class QuickExportPreset:
+    """One-click export preset specification."""
+
+    key: str
+    label: str
+    description: str
+    codec: ExportCodec
+    rate_control: RateControlMode
+    target_bitrate_mbps: float = 50.0
+    cq_tier: CQTier = CQTier.NEAR_LOSSLESS
+    cq_value: int = 15
+    target_aspect: str | None = None
+    target_resolution: tuple[int, int] | None = None
+
+
+QUICK_EXPORT_PRESETS: dict[str, QuickExportPreset] = {
+    "youtube_4k60_master": QuickExportPreset(
+        key="youtube_4k60_master",
+        label="YouTube 4K60 Master",
+        description="H.265 10-bit (main10) · CQ 16 · Source Color + Lossless Audio",
+        codec=ExportCodec.HEVC_10BIT,
+        rate_control=RateControlMode.CONSTANT_QUALITY,
+        cq_tier=CQTier.CUSTOM,
+        cq_value=16,
+    ),
+    "social_media": QuickExportPreset(
+        key="social_media",
+        label="Social Media (IG Reels / TikTok)",
+        description="H.264 8-bit · 1080×1920 (9:16) · 25 Mbps VBR",
+        codec=ExportCodec.H264_8BIT,
+        rate_control=RateControlMode.CUSTOM_VBR,
+        target_bitrate_mbps=25.0,
+        target_aspect="9:16",
+        target_resolution=(1080, 1920),
+    ),
+    "editing_mezzanine": QuickExportPreset(
+        key="editing_mezzanine",
+        label="Editing Mezzanine (DaVinci Resolve)",
+        description="ProRes 422 LT (.mov) · 10-bit 4:2:2 Editing Intermediate",
+        codec=ExportCodec.PRORES_422_LT,
+        rate_control=RateControlMode.CONSTANT_QUALITY,
+    ),
+}
+
+
+@dataclass
+class ExportEstimate:
+    """Realtime output bitrate and file size estimate for the Export panel."""
+
+    video_mbps: float
+    audio_kbps: float
+    total_mbps: float
+    estimated_bytes: float
+    is_approximate: bool
+    note: str
+
+    def format_size(self) -> str:
+        mb = self.estimated_bytes / (1024.0 * 1024.0)
+        if mb >= 1024.0:
+            return f"{mb / 1024.0:.2f} GB"
+        return f"{mb:.1f} MB"
+
+
 @dataclass
 class ExportConfig:
-    """FFmpeg export configuration."""
+    """FFmpeg export configuration (100% backward compatible with v1 ExportConfig)."""
 
     preset: ExportPreset = ExportPreset.HEVC_NEAR_LOSSLESS
+    codec: ExportCodec | None = None
+    rate_control: RateControlMode = RateControlMode.CONSTANT_QUALITY
+    auto_match_strategy: AutoMatchStrategy = AutoMatchStrategy.SMART_CROP_SCALED
+    target_bitrate_mbps: float = 50.0
+    cq_value: int | None = None
     target_fps: float | None = None  # Defaults to source metadata fps
     hevc_cq: int = 15
     h264_cq: int = 15
     nvenc_preset: str = "p5"
     x265_preset: str = "medium"
     x264_preset: str = "medium"
+    svtav1_preset: int = 6
     preserve_color_metadata: bool = True
     copy_audio: bool = True
+    allow_audio_fallback: bool = True
     use_gpu_grade: bool = True
     use_gpu_pipeline: bool = True
     use_hw_decode: bool = True
     queue_size: int = 8
     verbose: bool = True
     ffmpeg_path: str | None = None
+
+    def effective_codec(self) -> ExportCodec:
+        if self.codec is not None:
+            return self.codec
+        return preset_to_codec(self.preset)
+
+    def effective_cq(self) -> int:
+        if self.cq_value is not None:
+            return max(1, min(51, int(self.cq_value)))
+        if self.effective_codec() == ExportCodec.H264_8BIT:
+            return max(1, min(51, int(self.h264_cq)))
+        return max(1, min(51, int(self.hevc_cq)))
+
+    def container_extension(self) -> str:
+        return codec_container_extension(self.effective_codec())
+
+
+def estimate_export_size(
+    config: ExportConfig,
+    out_w: int,
+    out_h: int,
+    target_fps: float,
+    duration_sec: float,
+    src_meta: VideoMetadata | None = None,
+) -> ExportEstimate:
+    """Estimate output video bitrate (Mbps) and file size (MB/GB) for Export panel display."""
+    codec = config.effective_codec()
+    fps = max(1.0, float(target_fps or (src_meta.fps if src_meta else 30.0) or 30.0))
+    dur = max(0.0, float(duration_sec))
+    norm_1080p30 = (float(out_w) * float(out_h) * fps) / (1920.0 * 1080.0 * 29.97)
+    is_approx = False
+
+    if is_mezzanine_codec(codec):
+        # Official Apple ProRes & Avid DNxHR reference rates @ 1080p29.97
+        ref_mbps = {
+            ExportCodec.PRORES_422_PROXY: 45.0,
+            ExportCodec.PRORES_422_LT: 102.0,
+            ExportCodec.PRORES_422_STANDARD: 147.0,
+            ExportCodec.DNXHR_SQ: 145.0,
+            ExportCodec.DNXHR_HQ: 220.0,
+            ExportCodec.DNXHR_HQX: 220.0,
+        }[codec]
+        video_mbps = round(max(5.0, ref_mbps * norm_1080p30), 1)
+        note = "Profile-determined mezzanine bitrate"
+    elif config.rate_control == RateControlMode.CUSTOM_VBR:
+        video_mbps = round(max(10.0, min(300.0, float(config.target_bitrate_mbps))), 1)
+        note = f"Target VBR {video_mbps:.1f} Mbps (max {1.5 * video_mbps:.1f} Mbps)"
+    elif config.rate_control == RateControlMode.AUTO_MATCH_SOURCE:
+        video_mbps, note = compute_auto_match_bitrate_mbps(
+            src_meta=src_meta,
+            out_w=out_w,
+            out_h=out_h,
+            target_fps=fps,
+            strategy=config.auto_match_strategy,
+        )
+    else:
+        # Empirical Constant Quality estimate scaled by pixel rate, codec efficiency & CQ curve
+        cq = config.effective_cq()
+        codec_factor = {
+            ExportCodec.H264_8BIT: 1.00,
+            ExportCodec.HEVC_8BIT: 0.68,
+            ExportCodec.HEVC_10BIT: 0.78,
+            ExportCodec.AV1: 0.55,
+        }.get(codec, 0.75)
+        # Anchor: H.264 1080p29.97 CQ18 ~ 14 Mbps -> 1080p60 CQ18 ~ 28 Mbps, HEVC 10-bit 4K60 CQ16 ~ 109 Mbps
+        cq_scale = 2.0 ** ((18.0 - float(cq)) / 6.0)
+        video_mbps = round(max(2.0, 14.0 * norm_1080p30 * codec_factor * cq_scale), 1)
+        is_approx = True
+        note = f"Constant Quality CQ/CRF {cq} (content-dependent)"
+
+    audio_kbps = 0.0
+    if config.copy_audio and src_meta is not None and src_meta.has_audio:
+        ext = config.container_extension()
+        if is_audio_copy_compatible(src_meta.audio_codec, ext):
+            audio_kbps = (
+                src_meta.audio_bitrate_bps / 1000.0
+                if (src_meta.audio_bitrate_bps and src_meta.audio_bitrate_bps > 0)
+                else 192.0
+            )
+        else:
+            audio_kbps = 320.0
+
+    total_mbps = video_mbps + (audio_kbps / 1000.0)
+    est_bytes = ((video_mbps * 1_000_000.0 + audio_kbps * 1000.0) / 8.0) * dur
+    return ExportEstimate(
+        video_mbps=video_mbps,
+        audio_kbps=audio_kbps,
+        total_mbps=total_mbps,
+        estimated_bytes=est_bytes,
+        is_approximate=is_approx,
+        note=note,
+    )
 
 
 @dataclass
@@ -82,6 +459,8 @@ class ExportResult:
     elapsed_sec: float
     has_audio: bool
     timing: ExportTiming | None = None
+    audio_mode_used: str = ""
+    codec_used: str = ""
 
 
 def _yuv_matrix_coeffs(color_meta: ColorMetadata | None) -> tuple[float, float, float, float, float]:
@@ -451,41 +830,125 @@ class VideoExporter:
                 "FFmpeg executable not found. Install Gyan.FFmpeg or set AUTOFANCAM_FFMPEG."
             )
 
-    def resolve_encoder(self, config: ExportConfig) -> tuple[str, list[str]]:
-        """Select optimal available FFmpeg video encoder and codec arguments."""
+    def _rate_control_args(
+        self,
+        encoder_name: str,
+        config: ExportConfig,
+        out_w: int,
+        out_h: int,
+        target_fps: float,
+        src_meta: VideoMetadata | None = None,
+    ) -> list[str]:
+        """Build rate-control CLI flags for NVENC or CPU encoders."""
+        is_nvenc = encoder_name.endswith("_nvenc")
+        mode = config.rate_control
+
+        if mode == RateControlMode.AUTO_MATCH_SOURCE:
+            target_mbps, _ = compute_auto_match_bitrate_mbps(
+                src_meta=src_meta,
+                out_w=out_w,
+                out_h=out_h,
+                target_fps=target_fps,
+                strategy=config.auto_match_strategy,
+            )
+        elif mode == RateControlMode.CUSTOM_VBR:
+            target_mbps = max(10.0, min(300.0, float(config.target_bitrate_mbps)))
+        else:
+            cq = config.effective_cq()
+            if is_nvenc:
+                # CRITICAL: -b:v 0 is required for NVENC CQ/VBR so NVENC does not clamp to ~20-30 Mbps
+                return ["-rc", "vbr", "-cq", str(cq), "-b:v", "0"]
+            return ["-crf", str(cq)]
+
+        b_str = _fmt_mbps(target_mbps)
+        max_str = _fmt_mbps(target_mbps * 1.5)
+        buf_str = _fmt_mbps(target_mbps * 2.0)
+        if is_nvenc:
+            return ["-rc", "vbr", "-b:v", b_str, "-maxrate", max_str, "-bufsize", buf_str]
+        if encoder_name == "libsvtav1":
+            # SVT-AV1 rejects -maxrate in VBR mode ("Max Bitrate only supported with CRF mode")
+            return ["-b:v", b_str, "-svtav1-params", "rc=1"]
+        return ["-b:v", b_str, "-maxrate", max_str, "-bufsize", buf_str]
+
+    def resolve_encoder_spec(
+        self,
+        config: ExportConfig,
+        out_w: int = 1080,
+        out_h: int = 1920,
+        target_fps: float = 30.0,
+        src_meta: VideoMetadata | None = None,
+        capabilities: dict[str, bool] | None = None,
+    ) -> tuple[str, list[str], str]:
+        """Select optimal FFmpeg video encoder, codec flags, and target pixel format."""
         ff = config.ffmpeg_path or self.ffmpeg_path
         assert ff is not None
+        codec = config.effective_codec()
 
-        if config.preset == ExportPreset.PRORES_422:
-            if not ffmpeg_supports_encoder(ff, "prores_ks", probe_hw=False):
+        def _cap(key: str, enc: str, probe_hw: bool = False, extra: tuple[str, ...] = ()) -> bool:
+            if capabilities is not None:
+                return bool(capabilities.get(key, False))
+            return ffmpeg_supports_encoder(ff, enc, probe_hw=probe_hw, extra_args=extra)
+
+        # --- Mezzanine: ProRes 422 (MOV) ---
+        if codec in (
+            ExportCodec.PRORES_422_PROXY,
+            ExportCodec.PRORES_422_LT,
+            ExportCodec.PRORES_422_STANDARD,
+        ):
+            if not _cap("prores_ks", "prores_ks", probe_hw=False):
                 raise RuntimeError("FFmpeg does not support 'prores_ks' encoder.")
+            profile_id = {
+                ExportCodec.PRORES_422_PROXY: "0",
+                ExportCodec.PRORES_422_LT: "1",
+                ExportCodec.PRORES_422_STANDARD: "2",
+            }[codec]
             return (
                 "prores_ks",
                 [
                     "-c:v",
                     "prores_ks",
                     "-profile:v",
-                    "2",
+                    profile_id,
                     "-vendor",
                     "apl0",
                     "-pix_fmt",
                     "yuv422p10le",
                 ],
+                "yuv422p10le",
             )
 
-        if config.preset == ExportPreset.H264_HIGH_QUALITY:
-            if ffmpeg_supports_encoder(ff, "h264_nvenc", probe_hw=True):
+        # --- Mezzanine: DNxHR (MOV) ---
+        if codec in (ExportCodec.DNXHR_SQ, ExportCodec.DNXHR_HQ, ExportCodec.DNXHR_HQX):
+            if not _cap("dnxhd", "dnxhd", probe_hw=False):
+                raise RuntimeError("FFmpeg does not support 'dnxhd' (DNxHR) encoder.")
+            dnx_profile, dnx_pix = {
+                ExportCodec.DNXHR_SQ: ("dnxhr_sq", "yuv422p"),
+                ExportCodec.DNXHR_HQ: ("dnxhr_hq", "yuv422p"),
+                ExportCodec.DNXHR_HQX: ("dnxhr_hqx", "yuv422p10le"),
+            }[codec]
+            return (
+                "dnxhd",
+                [
+                    "-c:v",
+                    "dnxhd",
+                    "-profile:v",
+                    dnx_profile,
+                    "-pix_fmt",
+                    dnx_pix,
+                ],
+                dnx_pix,
+            )
+
+        # --- H.264 8-bit (MP4) ---
+        if codec == ExportCodec.H264_8BIT:
+            if _cap("h264_nvenc", "h264_nvenc", probe_hw=True):
+                rc = self._rate_control_args("h264_nvenc", config, out_w, out_h, target_fps, src_meta)
                 return (
                     "h264_nvenc",
                     [
                         "-c:v",
                         "h264_nvenc",
-                        "-rc",
-                        "vbr",
-                        "-cq",
-                        str(int(config.h264_cq)),
-                        "-b:v",
-                        "0",
+                        *rc,
                         "-preset",
                         config.nvenc_preset,
                         "-profile:v",
@@ -493,15 +956,16 @@ class VideoExporter:
                         "-pix_fmt",
                         "yuv420p",
                     ],
+                    "yuv420p",
                 )
-            if ffmpeg_supports_encoder(ff, "libx264", probe_hw=False):
+            if _cap("libx264", "libx264", probe_hw=False):
+                rc = self._rate_control_args("libx264", config, out_w, out_h, target_fps, src_meta)
                 return (
                     "libx264",
                     [
                         "-c:v",
                         "libx264",
-                        "-crf",
-                        str(int(config.h264_cq)),
+                        *rc,
                         "-preset",
                         config.x264_preset,
                         "-profile:v",
@@ -509,22 +973,100 @@ class VideoExporter:
                         "-pix_fmt",
                         "yuv420p",
                     ],
+                    "yuv420p",
                 )
             raise RuntimeError("Neither 'h264_nvenc' nor 'libx264' is available in FFmpeg.")
 
-        # Near-lossless H.265 / HEVC: prefer NVENC CQ 15, fallback to libx265 CRF 15
-        if ffmpeg_supports_encoder(ff, "hevc_nvenc", probe_hw=True):
+        # --- H.265 / HEVC 10-bit main10 (MP4) ---
+        if codec == ExportCodec.HEVC_10BIT:
+            if _cap(
+                "hevc_nvenc_10bit",
+                "hevc_nvenc",
+                probe_hw=True,
+                extra=("-profile:v", "main10", "-pix_fmt", "p010le"),
+            ):
+                rc = self._rate_control_args("hevc_nvenc", config, out_w, out_h, target_fps, src_meta)
+                return (
+                    "hevc_nvenc",
+                    [
+                        "-c:v",
+                        "hevc_nvenc",
+                        *rc,
+                        "-preset",
+                        config.nvenc_preset,
+                        "-profile:v",
+                        "main10",
+                        "-pix_fmt",
+                        "p010le",
+                        "-tag:v",
+                        "hvc1",
+                    ],
+                    "p010le",
+                )
+            if _cap("libx265", "libx265", probe_hw=False):
+                rc = self._rate_control_args("libx265", config, out_w, out_h, target_fps, src_meta)
+                return (
+                    "libx265",
+                    [
+                        "-c:v",
+                        "libx265",
+                        *rc,
+                        "-preset",
+                        config.x265_preset,
+                        "-profile:v",
+                        "main10",
+                        "-pix_fmt",
+                        "yuv420p10le",
+                        "-tag:v",
+                        "hvc1",
+                    ],
+                    "yuv420p10le",
+                )
+            raise RuntimeError("Neither 10-bit 'hevc_nvenc' nor 'libx265' is available in FFmpeg.")
+
+        # --- AV1 (MP4): CPU libsvtav1 default; av1_nvenc ONLY when runtime probe passes ---
+        if codec == ExportCodec.AV1:
+            if _cap("av1_nvenc", "av1_nvenc", probe_hw=True):
+                rc = self._rate_control_args("av1_nvenc", config, out_w, out_h, target_fps, src_meta)
+                return (
+                    "av1_nvenc",
+                    [
+                        "-c:v",
+                        "av1_nvenc",
+                        *rc,
+                        "-preset",
+                        config.nvenc_preset,
+                        "-pix_fmt",
+                        "yuv420p",
+                    ],
+                    "yuv420p",
+                )
+            if _cap("libsvtav1", "libsvtav1", probe_hw=False):
+                rc = self._rate_control_args("libsvtav1", config, out_w, out_h, target_fps, src_meta)
+                return (
+                    "libsvtav1",
+                    [
+                        "-c:v",
+                        "libsvtav1",
+                        *rc,
+                        "-preset",
+                        str(int(config.svtav1_preset)),
+                        "-pix_fmt",
+                        "yuv420p",
+                    ],
+                    "yuv420p",
+                )
+            raise RuntimeError("Neither 'av1_nvenc' nor 'libsvtav1' is available in FFmpeg.")
+
+        # --- H.265 / HEVC 8-bit (MP4, default) ---
+        if _cap("hevc_nvenc", "hevc_nvenc", probe_hw=True):
+            rc = self._rate_control_args("hevc_nvenc", config, out_w, out_h, target_fps, src_meta)
             return (
                 "hevc_nvenc",
                 [
                     "-c:v",
                     "hevc_nvenc",
-                    "-rc",
-                    "vbr",
-                    "-cq",
-                    str(int(config.hevc_cq)),
-                    "-b:v",
-                    "0",
+                    *rc,
                     "-preset",
                     config.nvenc_preset,
                     "-pix_fmt",
@@ -532,16 +1074,16 @@ class VideoExporter:
                     "-tag:v",
                     "hvc1",
                 ],
+                "yuv420p",
             )
-
-        if ffmpeg_supports_encoder(ff, "libx265", probe_hw=False):
+        if _cap("libx265", "libx265", probe_hw=False):
+            rc = self._rate_control_args("libx265", config, out_w, out_h, target_fps, src_meta)
             return (
                 "libx265",
                 [
                     "-c:v",
                     "libx265",
-                    "-crf",
-                    str(int(config.hevc_cq)),
+                    *rc,
                     "-preset",
                     config.x265_preset,
                     "-pix_fmt",
@@ -549,9 +1091,94 @@ class VideoExporter:
                     "-tag:v",
                     "hvc1",
                 ],
+                "yuv420p",
             )
-
         raise RuntimeError("Neither 'hevc_nvenc' nor 'libx265' is available in FFmpeg.")
+
+    def resolve_encoder(self, config: ExportConfig) -> tuple[str, list[str]]:
+        """Backward-compatible wrapper returning (encoder_name, codec_args)."""
+        enc, args, _ = self.resolve_encoder_spec(config)
+        return enc, args
+
+    def build_ffmpeg_command(
+        self,
+        source_video: str | Path,
+        output_path: str | Path,
+        meta: VideoMetadata,
+        out_w: int,
+        out_h: int,
+        config: ExportConfig,
+        capabilities: dict[str, bool] | None = None,
+    ) -> tuple[list[str], str, str, Path]:
+        """Build complete FFmpeg CLI command; returns (cmd, encoder_name, audio_mode, final_out_path)."""
+        ff = config.ffmpeg_path or self.ffmpeg_path
+        assert ff is not None
+
+        target_fps = float(config.target_fps or meta.fps or 30.0)
+        if target_fps <= 0.0:
+            target_fps = 30.0
+
+        req_ext = config.container_extension()
+        out_path = Path(output_path)
+        if out_path.suffix.lower() != req_ext:
+            out_path = out_path.with_suffix(req_ext)
+
+        encoder_name, codec_args, target_pix_fmt = self.resolve_encoder_spec(
+            config=config,
+            out_w=out_w,
+            out_h=out_h,
+            target_fps=target_fps,
+            src_meta=meta,
+            capabilities=capabilities,
+        )
+
+        audio_mode, audio_args = resolve_audio_args(
+            has_audio=meta.has_audio,
+            audio_codec=meta.audio_codec,
+            container_ext=out_path.suffix.lower(),
+            copy_audio=config.copy_audio,
+            allow_fallback=config.allow_audio_fallback,
+        )
+        use_audio = audio_mode != "none"
+
+        cmd: list[str] = [
+            ff,
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "warning",
+            "-f",
+            "rawvideo",
+            "-vcodec",
+            "rawvideo",
+            "-pix_fmt",
+            "bgr24",
+            "-s",
+            f"{out_w}x{out_h}",
+            "-r",
+            f"{target_fps:.6f}",
+            "-i",
+            "-",
+        ]
+
+        if use_audio:
+            cmd.extend(["-i", str(Path(source_video))])
+
+        cmd.extend(["-map", "0:v:0"])
+        if use_audio:
+            cmd.extend(audio_args)
+
+        if config.preserve_color_metadata:
+            cmd.extend(["-vf", meta.color.to_ffmpeg_filter(target_pix_fmt, default_bt709=True)])
+            cmd.extend(meta.color.to_ffmpeg_args(default_bt709=True))
+
+        cmd.extend(codec_args)
+
+        if out_path.suffix.lower() in (".mp4", ".mov"):
+            cmd.extend(["-movflags", "+faststart"])
+
+        cmd.append(str(out_path))
+        return cmd, encoder_name, audio_mode, out_path
 
     def _render_frame(
         self,
@@ -617,15 +1244,6 @@ class VideoExporter:
         grade = grade_params or ColorGradeParams()
         wm_renderer = WatermarkRenderer()
 
-        ff = cfg.ffmpeg_path or self.ffmpeg_path
-        assert ff is not None
-        encoder_name, codec_args = self.resolve_encoder(cfg)
-
-        out_path = Path(output_path)
-        if cfg.preset == ExportPreset.PRORES_422 and out_path.suffix.lower() != ".mov":
-            out_path = out_path.with_suffix(".mov")
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-
         meta: VideoMetadata = track_result.video_meta
         target_fps = float(cfg.target_fps or meta.fps or 30.0)
         if target_fps <= 0.0:
@@ -634,46 +1252,17 @@ class VideoExporter:
 
         out_w = int(transform_params.output_width)
         out_h = int(transform_params.output_height)
-        use_audio = bool(cfg.copy_audio and meta.has_audio)
 
-        cmd: list[str] = [
-            ff,
-            "-y",
-            "-hide_banner",
-            "-loglevel",
-            "warning",
-            "-f",
-            "rawvideo",
-            "-vcodec",
-            "rawvideo",
-            "-pix_fmt",
-            "bgr24",
-            "-s",
-            f"{out_w}x{out_h}",
-            "-r",
-            f"{target_fps:.6f}",
-            "-i",
-            "-",
-        ]
-
-        if use_audio:
-            cmd.extend(["-i", str(Path(source_video))])
-
-        cmd.extend(["-map", "0:v:0"])
-        if use_audio:
-            cmd.extend(["-map", "1:a?", "-c:a", "copy", "-shortest"])
-
-        target_pix_fmt = "yuv422p10le" if cfg.preset == ExportPreset.PRORES_422 else "yuv420p"
-        if cfg.preserve_color_metadata:
-            cmd.extend(["-vf", meta.color.to_ffmpeg_filter(target_pix_fmt, default_bt709=True)])
-            cmd.extend(meta.color.to_ffmpeg_args(default_bt709=True))
-
-        cmd.extend(codec_args)
-
-        if out_path.suffix.lower() in (".mp4", ".mov"):
-            cmd.extend(["-movflags", "+faststart"])
-
-        cmd.append(str(out_path))
+        cmd, encoder_name, audio_mode, out_path = self.build_ffmpeg_command(
+            source_video=source_video,
+            output_path=output_path,
+            meta=meta,
+            out_w=out_w,
+            out_h=out_h,
+            config=cfg,
+        )
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        use_audio = audio_mode != "none"
 
         proc = subprocess.Popen(
             cmd,
@@ -1060,4 +1649,6 @@ class VideoExporter:
             elapsed_sec=elapsed,
             has_audio=use_audio,
             timing=timing,
+            audio_mode_used=audio_mode,
+            codec_used=cfg.effective_codec().value,
         )

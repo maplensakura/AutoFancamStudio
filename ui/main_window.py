@@ -28,7 +28,17 @@ from PySide6.QtWidgets import (
 )
 
 from core.env_check import find_ffmpeg, find_ffprobe
-from core.exporter import ExportConfig, ExportPreset, ExportResult
+from core.exporter import (
+    AutoMatchStrategy,
+    CQTier,
+    ExportCodec,
+    ExportConfig,
+    ExportPreset,
+    ExportResult,
+    RateControlMode,
+    codec_to_legacy_preset,
+    preset_to_codec,
+)
 from core.paths import (
     APP_NAME,
     APP_VERSION,
@@ -57,7 +67,7 @@ from ui.preview_canvas import PreviewCanvas
 from ui.relock_dialog import ReLockDialog
 from ui.target_picker_dialog import TargetPickerDialog
 from ui.timeline_bar import TimelineBar
-from ui.workers import ExportWorker, KeyframeExtractWorker
+from ui.workers import EncoderProbeWorker, ExportWorker, KeyframeExtractWorker
 
 _VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".avi", ".webm", ".m4v", ".ts", ".mts"}
 
@@ -89,6 +99,7 @@ class MainWindow(QMainWindow):
 
         self._extract_worker: KeyframeExtractWorker | None = None
         self._export_worker: ExportWorker | None = None
+        self._probe_worker: EncoderProbeWorker | None = None
 
         self._play_timer = QTimer(self)
         self._play_timer.timeout.connect(self._on_play_tick)
@@ -101,6 +112,8 @@ class MainWindow(QMainWindow):
         self._build_ui()
         self._connect_signals()
         self._populate_resolutions("9:16")
+        self._sync_export_context()
+        self._start_encoder_probe()
 
         if initial_video:
             QTimer.singleShot(150, lambda: self.load_video(initial_video))
@@ -168,9 +181,8 @@ class MainWindow(QMainWindow):
         tl.addStretch(1)
 
         self.combo_export_preset = QComboBox()
-        self.combo_export_preset.addItem("H.265 Near-Lossless (CQ15)", ExportPreset.HEVC_NEAR_LOSSLESS.value)
-        self.combo_export_preset.addItem("H.264 High Quality (CQ15, Max Compat)", ExportPreset.H264_HIGH_QUALITY.value)
-        self.combo_export_preset.addItem("ProRes 422 (.mov)", ExportPreset.PRORES_422.value)
+        self.combo_export_preset.setToolTip("Quick codec selector (synced with Export tab)")
+        self._populate_top_export_combo()
         tl.addWidget(self.combo_export_preset)
 
         self.export_progress = QProgressBar()
@@ -257,6 +269,9 @@ class MainWindow(QMainWindow):
         self.inspector.smoothing_changed.connect(self._on_smoothing_changed)
         self.inspector.color_changed.connect(self._render_current_frame)
         self.inspector.watermark_changed.connect(self._render_current_frame)
+        self.inspector.export_changed.connect(self._on_inspector_export_changed)
+        self.inspector.export_resolution_requested.connect(self._on_export_resolution_requested)
+        self.combo_export_preset.currentIndexChanged.connect(self._on_top_export_combo_changed)
 
         # Timeline bindings
         self.timeline.play_toggled.connect(self.toggle_playback)
@@ -321,6 +336,7 @@ class MainWindow(QMainWindow):
         self.btn_pick_target.setEnabled(True)
         self.btn_export.setEnabled(False)
         self.timeline.set_track_result(None, meta.frame_count_estimate, meta.fps)
+        self._sync_export_context()
         self._render_current_frame()
 
         if auto_open_picker:
@@ -439,6 +455,7 @@ class MainWindow(QMainWindow):
             track_result.video_meta.fps,
         )
         self.btn_export.setEnabled(True)
+        self._sync_export_context()
         self.seek_to_frame(0)
 
     def _recompute_trajectory(self) -> None:
@@ -463,9 +480,82 @@ class MainWindow(QMainWindow):
             self.stabilization_states = []
 
     def _on_framing_changed(self) -> None:
+        self._sync_export_context()
         if self.track_result is not None and self.inspector.get_stabilization_config().is_active():
             self._recompute_trajectory()
         self._render_current_frame()
+
+    def _populate_top_export_combo(self) -> None:
+        self.combo_export_preset.blockSignals(True)
+        self.combo_export_preset.clear()
+        labels = [
+            ("H.264 8-bit (.mp4)", ExportCodec.H264_8BIT.value),
+            ("H.265 8-bit (.mp4)", ExportCodec.HEVC_8BIT.value),
+            ("H.265 10-bit (.mp4)", ExportCodec.HEVC_10BIT.value),
+            ("ProRes 422 Proxy (.mov)", ExportCodec.PRORES_422_PROXY.value),
+            ("ProRes 422 LT (.mov)", ExportCodec.PRORES_422_LT.value),
+            ("ProRes 422 Std (.mov)", ExportCodec.PRORES_422_STANDARD.value),
+            ("DNxHR SQ (.mov)", ExportCodec.DNXHR_SQ.value),
+            ("DNxHR HQ (.mov)", ExportCodec.DNXHR_HQ.value),
+            ("DNxHR HQX 10-bit (.mov)", ExportCodec.DNXHR_HQX.value),
+            ("AV1 (.mp4)", ExportCodec.AV1.value),
+        ]
+        for label, val in labels:
+            self.combo_export_preset.addItem(label, val)
+        idx = self.combo_export_preset.findData(ExportCodec.HEVC_8BIT.value)
+        if idx >= 0:
+            self.combo_export_preset.setCurrentIndex(idx)
+        self.combo_export_preset.blockSignals(False)
+
+    def _start_encoder_probe(self) -> None:
+        if self._probe_worker is not None:
+            return
+        self._probe_worker = EncoderProbeWorker(parent=self)
+        self._probe_worker.finished_ok.connect(self._on_encoder_probe_done)
+        self._probe_worker.start()
+
+    def _on_encoder_probe_done(self, caps: dict[str, bool]) -> None:
+        self._probe_worker = None
+        self.inspector.set_encoder_capabilities(caps)
+
+    def _sync_export_context(self) -> None:
+        w, h = self.get_output_resolution()
+        self.inspector.set_export_context(self.video_meta, w, h)
+
+    def _on_top_export_combo_changed(self) -> None:
+        raw = str(self.combo_export_preset.currentData() or ExportCodec.HEVC_8BIT.value)
+        try:
+            codec = ExportCodec(raw)
+        except Exception:
+            codec = preset_to_codec(raw)
+        self.inspector.set_export_codec(codec, emit=False)
+
+    def _on_inspector_export_changed(self) -> None:
+        codec_val = self.inspector.get_export_codec().value
+        idx = self.combo_export_preset.findData(codec_val)
+        if idx >= 0 and self.combo_export_preset.currentIndex() != idx:
+            self.combo_export_preset.blockSignals(True)
+            self.combo_export_preset.setCurrentIndex(idx)
+            self.combo_export_preset.blockSignals(False)
+
+    def _on_export_resolution_requested(self, aspect: str, width: int, height: int) -> None:
+        idx_ar = self.combo_aspect.findData(aspect)
+        if idx_ar >= 0:
+            self.combo_aspect.setCurrentIndex(idx_ar)
+        matched = False
+        for i in range(self.combo_res.count()):
+            data = self.combo_res.itemData(i)
+            if isinstance(data, tuple) and data == (width, height):
+                self.combo_res.setCurrentIndex(i)
+                matched = True
+                break
+        if not matched:
+            custom_idx = self.combo_res.findData(None)
+            if custom_idx >= 0:
+                self.combo_res.setCurrentIndex(custom_idx)
+            self.spin_custom_w.setValue(int(width))
+            self.spin_custom_h.setValue(int(height))
+        self._sync_export_context()
 
     def _on_smoothing_changed(self) -> None:
         if self.track_result is None:
@@ -675,6 +765,8 @@ class MainWindow(QMainWindow):
     def get_current_preset(self) -> StudioPreset:
         w, h = self.get_output_resolution()
         stab = self.inspector.get_stabilization_config()
+        exp_cfg = self.inspector.get_export_config()
+        codec = exp_cfg.effective_codec()
         return StudioPreset(
             aspect_ratio=str(self.combo_aspect.currentData()),
             output_width=w,
@@ -691,7 +783,15 @@ class MainWindow(QMainWindow):
             vertical_lock_enabled=stab.vertical_lock,
             color=self.inspector.get_color_params(),
             watermark=self.inspector.get_watermark_config(),
-            export_preset=str(self.combo_export_preset.currentData()),
+            export_preset=codec_to_legacy_preset(codec).value,
+            export_codec=codec.value,
+            rate_control_mode=exp_cfg.rate_control.value,
+            auto_match_strategy=exp_cfg.auto_match_strategy.value,
+            target_bitrate_mbps=float(exp_cfg.target_bitrate_mbps),
+            cq_tier=self.inspector.get_cq_tier().value,
+            cq_value=exp_cfg.effective_cq(),
+            preserve_color_metadata=exp_cfg.preserve_color_metadata,
+            copy_audio=exp_cfg.copy_audio,
         )
 
     def apply_preset(self, preset: StudioPreset) -> None:
@@ -732,9 +832,36 @@ class MainWindow(QMainWindow):
         self.inspector.set_color_params(preset.color)
         self.inspector.set_watermark_config(preset.watermark)
 
-        exp_idx = self.combo_export_preset.findData(preset.export_preset)
-        if exp_idx >= 0:
-            self.combo_export_preset.setCurrentIndex(exp_idx)
+        try:
+            exp_codec = ExportCodec(preset.export_codec)
+        except Exception:
+            exp_codec = preset_to_codec(preset.export_preset)
+        try:
+            exp_rc = RateControlMode(preset.rate_control_mode)
+        except Exception:
+            exp_rc = RateControlMode.CONSTANT_QUALITY
+        try:
+            exp_am = AutoMatchStrategy(preset.auto_match_strategy)
+        except Exception:
+            exp_am = AutoMatchStrategy.SMART_CROP_SCALED
+        try:
+            exp_cq_tier = CQTier(preset.cq_tier)
+        except Exception:
+            exp_cq_tier = CQTier.NEAR_LOSSLESS
+
+        self.inspector.set_export_settings(
+            codec=exp_codec,
+            rate_control=exp_rc,
+            auto_match_strategy=exp_am,
+            target_bitrate_mbps=preset.target_bitrate_mbps,
+            cq_tier=exp_cq_tier,
+            cq_value=preset.cq_value,
+            preserve_color_metadata=preset.preserve_color_metadata,
+            copy_audio=preset.copy_audio,
+            emit=False,
+        )
+        self._on_inspector_export_changed()
+        self._sync_export_context()
 
         self._on_smoothing_changed()
         self._render_current_frame()
@@ -786,9 +913,9 @@ class MainWindow(QMainWindow):
             return
 
         self._stop_playback()
-        preset_enum = ExportPreset(str(self.combo_export_preset.currentData()))
+        export_cfg = self.inspector.get_export_config()
         src = Path(self.video_path)
-        ext = ".mov" if preset_enum == ExportPreset.PRORES_422 else ".mp4"
+        ext = export_cfg.container_extension()
         default_name = str(src.with_name(f"{src.stem}_fancam{ext}"))
         flt = "MOV Video (*.mov)" if ext == ".mov" else "MP4 Video (*.mp4)"
 
@@ -812,7 +939,7 @@ class MainWindow(QMainWindow):
             transform_params=self.get_transform_params(),
             grade_params=self.inspector.get_color_params(),
             watermark_cfg=self.inspector.get_watermark_config(),
-            export_config=ExportConfig(preset=preset_enum),
+            export_config=export_cfg,
             parent=self,
         )
         self._export_worker.progress.connect(self._on_export_progress)
@@ -838,12 +965,13 @@ class MainWindow(QMainWindow):
 
     def _on_export_ok(self, res: ExportResult) -> None:
         self._reset_export_ui()
+        audio_desc = res.audio_mode_used or ("copy" if res.has_audio else "none")
         QMessageBox.information(
             self,
             "Export Complete",
             f"Saved: {res.output_path}\n"
             f"Encoder: {res.encoder_used}  |  {res.width}x{res.height} @ {res.target_fps:.2f}fps\n"
-            f"Frames: {res.cfr_frames_written}  |  Audio copied: {res.has_audio}  |  Time: {res.elapsed_sec:.1f}s",
+            f"Frames: {res.cfr_frames_written}  |  Audio: {audio_desc}  |  Time: {res.elapsed_sec:.1f}s",
         )
 
     def _on_export_cancelled(self) -> None:
@@ -890,6 +1018,8 @@ class MainWindow(QMainWindow):
             self._export_worker.wait()
         if self._extract_worker is not None:
             self._extract_worker.wait()
+        if self._probe_worker is not None:
+            self._probe_worker.wait(2000)
         self._close_proxy_reader()
         cleanup_input_cache()
         super().closeEvent(event)
