@@ -28,6 +28,7 @@ hiddenimports = [
     "core.watermark",
     "core.exporter",
     "ui",
+    "ui.i18n",
     "ui.theme",
     "ui.preset_io",
     "ui.preview_canvas",
