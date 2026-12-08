@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import errno
+import logging
 import queue
+import re
 import subprocess
 import threading
 import time
@@ -22,6 +25,97 @@ from .tracker import TrackResult
 from .transform import TransformParams, affine_to_torch_theta, compute_clamped_affine, transform_frame
 from .video_io import ColorMetadata, VideoMetadata, VideoReader, _apply_rotation
 from .watermark import WatermarkConfig, WatermarkRenderer
+
+logger = logging.getLogger(__name__)
+
+SVTAV1_MAX_BITRATE_MBPS: float = 100.0
+_PIPE_CHUNK_BYTES: int = 4 << 20
+_INVALID_WIN_FILENAME_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+_RESERVED_WIN_NAMES: frozenset[str] = frozenset(
+    {
+        "CON",
+        "PRN",
+        "AUX",
+        "NUL",
+        *(f"COM{i}" for i in range(1, 10)),
+        *(f"LPT{i}" for i in range(1, 10)),
+    }
+)
+
+
+def _sanitize_output_path(output_path: str | Path, req_ext: str) -> Path:
+    """Validate and sanitize output filename for Windows/POSIX while preserving directory."""
+    raw = str(output_path).strip()
+    if not raw:
+        raise ValueError("Output path must not be empty.")
+    out_path = Path(raw)
+    if out_path.exists() and out_path.is_dir():
+        raise ValueError(f"Output path points to a directory: {out_path}")
+
+    raw_name = out_path.name
+    if not raw_name or raw_name in (".", ".."):
+        raise ValueError(f"Invalid output filename: {output_path}")
+
+    p_tmp = Path(raw_name)
+    stem = _INVALID_WIN_FILENAME_RE.sub("_", p_tmp.stem).rstrip(" .")
+    if not stem or stem.upper() in _RESERVED_WIN_NAMES:
+        raise ValueError(f"Invalid or reserved output filename: {raw_name}")
+
+    ext = p_tmp.suffix.lower()
+    if ext != req_ext.lower():
+        ext = req_ext
+    else:
+        ext = p_tmp.suffix
+    return out_path.with_name(f"{stem}{ext}")
+
+
+def _tail_lines(text: str, max_lines: int = 20) -> str:
+    """Return the last `max_lines` lines of text cleanly stripped."""
+    lines = [ln for ln in text.splitlines() if ln.strip()]
+    if not lines:
+        return "<empty>"
+    return "\n".join(lines[-max_lines:])
+
+
+def _format_ffmpeg_failure(
+    cmd: list[str],
+    returncode: int | None,
+    encoder_name: str,
+    stderr_text: str,
+    pipe_error: BaseException | None = None,
+) -> str:
+    """Build detailed diagnostic message with full FFmpeg command and stderr tail."""
+    cmd_str = subprocess.list2cmdline(cmd)
+    stderr_tail = _tail_lines(stderr_text, max_lines=20)
+    parts = [
+        f"FFmpeg export failed (rc={returncode}, encoder={encoder_name})",
+        f"Command: {cmd_str}",
+    ]
+    if pipe_error is not None:
+        parts.append(f"Pipe error: {type(pipe_error).__name__}: {pipe_error}")
+    parts.append(f"Stderr (last 20 lines):\n{stderr_tail}")
+    return "\n".join(parts)
+
+
+def _write_pipe_frame(pipe_stdin: object, arr: np.ndarray, proc: subprocess.Popen) -> None:
+    """Write a contiguous frame buffer to FFmpeg stdin in bounded chunks."""
+    mv = memoryview(np.ascontiguousarray(arr)).cast("B")
+    total = len(mv)
+    offset = 0
+    while offset < total:
+        if proc.poll() is not None:
+            raise BrokenPipeError(
+                errno.EPIPE,
+                f"FFmpeg process exited early with returncode={proc.returncode}",
+            )
+        end = min(total, offset + _PIPE_CHUNK_BYTES)
+        written = pipe_stdin.write(mv[offset:end])  # type: ignore[attr-defined]
+        if written is None:
+            offset = end
+        elif written == 0:
+            raise BrokenPipeError(errno.EPIPE, "FFmpeg stdin pipe accepted 0 bytes")
+        else:
+            offset += written
 
 
 class ExportPreset(str, Enum):
@@ -860,14 +954,24 @@ class VideoExporter:
                 return ["-rc", "vbr", "-cq", str(cq), "-b:v", "0"]
             return ["-crf", str(cq)]
 
+        if encoder_name == "libsvtav1":
+            # SVT-AV1 rejects >100,000 kbps and -maxrate in VBR mode
+            if target_mbps > SVTAV1_MAX_BITRATE_MBPS:
+                msg = (
+                    f"[Exporter] libsvtav1 VBR target bitrate {target_mbps:.1f} Mbps exceeds "
+                    f"SVT-AV1 limit ({SVTAV1_MAX_BITRATE_MBPS:.0f} Mbps); clamping to "
+                    f"{SVTAV1_MAX_BITRATE_MBPS:.0f}M."
+                )
+                logger.warning(msg)
+                if config.verbose:
+                    print(msg, flush=True)
+                target_mbps = SVTAV1_MAX_BITRATE_MBPS
+            return ["-b:v", _fmt_mbps(target_mbps), "-svtav1-params", "rc=1"]
         b_str = _fmt_mbps(target_mbps)
         max_str = _fmt_mbps(target_mbps * 1.5)
         buf_str = _fmt_mbps(target_mbps * 2.0)
         if is_nvenc:
             return ["-rc", "vbr", "-b:v", b_str, "-maxrate", max_str, "-bufsize", buf_str]
-        if encoder_name == "libsvtav1":
-            # SVT-AV1 rejects -maxrate in VBR mode ("Max Bitrate only supported with CRF mode")
-            return ["-b:v", b_str, "-svtav1-params", "rc=1"]
         return ["-b:v", b_str, "-maxrate", max_str, "-bufsize", buf_str]
 
     def resolve_encoder_spec(
@@ -1119,9 +1223,7 @@ class VideoExporter:
             target_fps = 30.0
 
         req_ext = config.container_extension()
-        out_path = Path(output_path)
-        if out_path.suffix.lower() != req_ext:
-            out_path = out_path.with_suffix(req_ext)
+        out_path = _sanitize_output_path(output_path, req_ext)
 
         encoder_name, codec_args, target_pix_fmt = self.resolve_encoder_spec(
             config=config,
@@ -1269,7 +1371,7 @@ class VideoExporter:
             stdin=subprocess.PIPE,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
-            bufsize=max(out_w * out_h * 3 * 2, 4 << 20),
+            bufsize=_PIPE_CHUNK_BYTES,
             **subprocess_no_window_kwargs(),
         )
         assert proc.stdin is not None and proc.stderr is not None
@@ -1325,6 +1427,7 @@ class VideoExporter:
         stop_event = threading.Event()
         errors: list[BaseException] = []
         broken_pipe = False
+        pipe_write_error: BaseException | None = None
         cancelled = False
 
         source_frames_read = 0
@@ -1436,7 +1539,7 @@ class VideoExporter:
                                 pass
 
         def _writer_worker() -> None:
-            nonlocal cfr_frames_written, broken_pipe
+            nonlocal cfr_frames_written, broken_pipe, pipe_write_error
             last_out_np: np.ndarray | None = None
             last_out_pin = None
             try:
@@ -1450,12 +1553,12 @@ class VideoExporter:
                     if kind == "dup":
                         if last_out_np is not None:
                             t_w0 = time.perf_counter()
-                            proc.stdin.write(memoryview(last_out_np))  # type: ignore[union-attr]
+                            _write_pipe_frame(proc.stdin, last_out_np, proc)  # type: ignore[arg-type]
                             timing.pipe_write_sec += time.perf_counter() - t_w0
                             cfr_frames_written += 1
                     else:
                         t_w0 = time.perf_counter()
-                        proc.stdin.write(memoryview(out_np))  # type: ignore[union-attr]
+                        _write_pipe_frame(proc.stdin, out_np, proc)  # type: ignore[arg-type]
                         timing.pipe_write_sec += time.perf_counter() - t_w0
                         cfr_frames_written += 1
                         if last_out_pin is not None:
@@ -1465,8 +1568,10 @@ class VideoExporter:
 
                     if progress_callback is not None:
                         progress_callback(cfr_frames_written, est_total_cfr)
-            except BrokenPipeError:
+            except (BrokenPipeError, OSError) as exc:
+                # On Windows, writing to an exited child's stdin pipe often raises OSError(EINVAL)
                 broken_pipe = True
+                pipe_write_error = exc
                 stop_event.set()
             except BaseException as exc:
                 errors.append(exc)
@@ -1602,13 +1707,20 @@ class VideoExporter:
         stderr_thread.join(timeout=5.0)
         stderr_text = b"".join(stderr_chunks).decode("utf-8", errors="replace").strip()
 
+        if broken_pipe or returncode != 0:
+            err_msg = _format_ffmpeg_failure(
+                cmd=cmd,
+                returncode=returncode,
+                encoder_name=encoder_name,
+                stderr_text=stderr_text,
+                pipe_error=pipe_write_error,
+            )
+            logger.error(err_msg)
+            print(f"[Exporter] {err_msg}", flush=True)
+            raise RuntimeError(err_msg) from pipe_write_error
+
         if errors:
             raise errors[0]
-
-        if broken_pipe or returncode != 0:
-            raise RuntimeError(
-                f"FFmpeg export failed (rc={returncode}, encoder={encoder_name}):\n{stderr_text}"
-            )
 
         elapsed = time.perf_counter() - t_start
         timing.total_sec = elapsed

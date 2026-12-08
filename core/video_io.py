@@ -137,12 +137,19 @@ class ColorMetadata:
     colorspace: str | None = None
     color_range: str | None = None
 
-    def to_ffmpeg_args(self, default_bt709: bool = True) -> list[str]:
-        """Build FFmpeg CLI color tags preserving source metadata or defaulting to Rec.709."""
+    def _resolved_tags(self, default_bt709: bool = True) -> tuple[str | None, str | None, str | None, str | None]:
         primaries = self.primaries or ("bt709" if default_bt709 else None)
         trc = self.trc or ("bt709" if default_bt709 else None)
         colorspace = self.colorspace or ("bt709" if default_bt709 else None)
+        # Export targets YUV pixel formats; 'rgb' is invalid in setparams and mismatched after RGB->YUV scale
+        if colorspace == "rgb":
+            colorspace = "bt709"
         color_range = self.color_range or ("tv" if default_bt709 else None)
+        return primaries, trc, colorspace, color_range
+
+    def to_ffmpeg_args(self, default_bt709: bool = True) -> list[str]:
+        """Build FFmpeg CLI color tags preserving source metadata or defaulting to Rec.709."""
+        primaries, trc, colorspace, color_range = self._resolved_tags(default_bt709=default_bt709)
 
         args: list[str] = []
         if primaries:
@@ -157,10 +164,8 @@ class ColorMetadata:
 
     def to_ffmpeg_filter(self, pix_fmt: str, default_bt709: bool = True) -> str:
         """Build an FFmpeg -vf filter chain for accurate RGB->YUV matrix & color tags."""
-        primaries = self.primaries or ("bt709" if default_bt709 else "bt709")
-        trc = self.trc or ("bt709" if default_bt709 else "bt709")
-        colorspace = self.colorspace or ("bt709" if default_bt709 else "bt709")
-        color_range = self.color_range or ("tv" if default_bt709 else "tv")
+        primaries, trc, colorspace, color_range = self._resolved_tags(default_bt709=True)
+        assert primaries and trc and colorspace and color_range
 
         matrix_map = {
             "bt709": "bt709",

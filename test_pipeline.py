@@ -862,6 +862,56 @@ def run_phase2_export_tests() -> None:
         )
         assert p_out.color.primaries == "bt709", f"{name} lost bt709 primaries: {p_out.color}"
 
+    # 8) libsvtav1 100 Mbps cap, ColorMetadata rgb->bt709 guard, path sanitization & pipe stderr surfacing
+    meta_rgb_pc = VideoMetadata(
+        **{
+            **meta_4k60_aac.__dict__,
+            "video_bitrate_bps": 333_000_000,
+            "color": ColorMetadata(primaries="bt709", trc="bt709", colorspace="rgb", color_range="pc"),
+        }
+    )
+    cmd_av1_300, enc_av1_300, _, out_sanitized = exporter.build_ffmpeg_command(
+        "in.mp4", work_dir / 'bad:name*?.mov',
+        meta_rgb_pc, 2160, 3840,
+        ExportConfig(codec=ExportCodec.AV1, rate_control=RateControlMode.AUTO_MATCH_SOURCE),
+        capabilities=rtx30_caps,
+    )
+    assert enc_av1_300 == "libsvtav1"
+    assert _has_seq(cmd_av1_300, ["-b:v", "100M"]), f"libsvtav1 >100M must clamp to 100M: {cmd_av1_300}"
+    assert "colorspace=bt709" in cmd_av1_300[cmd_av1_300.index("-vf") + 1]
+    assert _has_seq(cmd_av1_300, ["-colorspace", "bt709"]) and _has_seq(cmd_av1_300, ["-color_range", "pc"])
+    assert out_sanitized.name == "bad_name__.mp4"
+
+    # Simulated early FFmpeg exit must raise RuntimeError with full command + stderr tail (never raw Errno 22)
+    from core.tracker import TrackResult
+    from core.transform import TransformParams
+    bad_out = work_dir / "should_fail_stderr.mp4"
+    # Force an invalid encoder/flag by wrapping build_ffmpeg_command on a temporary instance
+    class _FailCmdExporter(VideoExporter):
+        def build_ffmpeg_command(self, *a, **kw):
+            c, e, am, op = super().build_ffmpeg_command(*a, **kw)
+            # Inject an invalid svtav1-params option so FFmpeg immediately errors & exits
+            return c[:-1] + ["-invalid_ffmpeg_flag_test", "1", c[-1]], e, am, op
+
+    fail_exp = _FailCmdExporter(ffmpeg_path=ffmpeg_path)
+    try:
+        fail_exp.export(
+            pcm_src,
+            bad_out,
+            TrackResult(video_meta=pcm_meta, frames=[], warnings=[], config=None),
+            TransformParams(output_width=288, output_height=512),
+            export_config=ExportConfig(codec=ExportCodec.H264_8BIT, verbose=False),
+        )
+        raise AssertionError("Expected RuntimeError when FFmpeg fails early")
+    except RuntimeError as exc:
+        msg = str(exc)
+        assert "Command:" in msg and "Stderr (last 20 lines):" in msg and "rc=" in msg, (
+            f"Missing command/stderr diagnostics in error: {msg}"
+        )
+    finally:
+        if bad_out.exists():
+            bad_out.unlink()
+
     print(
         f"    OK [Phase 2]: 10 codecs verified, live caps(hevc10_nvenc={live_caps['hevc_nvenc_10bit']}, "
         f"av1_nvenc={live_caps['av1_nvenc']}, libsvtav1={live_caps['libsvtav1']}), "
