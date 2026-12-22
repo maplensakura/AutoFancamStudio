@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QBrush, QColor, QMouseEvent, QPainter, QPen
+from PySide6.QtCore import QPointF, Qt, Signal
+from PySide6.QtGui import QBrush, QColor, QMouseEvent, QPainter, QPen, QPolygonF
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
@@ -92,7 +92,7 @@ class TimelineScrubber(QWidget):
 
         # Base groove
         p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QColor("#2E2E36"))
+        p.setBrush(QColor("#1E2330"))
         p.drawRoundedRect(pad, y0, w, track_h, 4, 4)
 
         if self.total_frames <= 1:
@@ -101,7 +101,7 @@ class TimelineScrubber(QWidget):
         denom = float(self.total_frames - 1)
         cur_x = pad + int(round((self.current_frame / denom) * w))
 
-        # Segment-aware painting (enabled blue/teal blocks, hatched dark gray skipped blocks)
+        # Segment-aware painting (enabled deep-blue blocks, hatched slate skipped blocks)
         if self.segments and self.duration_sec > 1e-4:
             dur = self.duration_sec
             active_idx = -1
@@ -116,7 +116,7 @@ class TimelineScrubber(QWidget):
                 seg_w = max(2, x1 - x0)
                 if seg.enabled:
                     p.setPen(Qt.PenStyle.NoPen)
-                    p.setBrush(QColor("#1E3A5F"))
+                    p.setBrush(QColor("#1D3557"))
                     p.drawRoundedRect(x0, y0, seg_w, track_h, 3, 3)
                     # Played progress highlight strictly inside enabled spans
                     if cur_x > x0:
@@ -129,12 +129,12 @@ class TimelineScrubber(QWidget):
                         p.drawRoundedRect(x0, y0, seg_w, track_h, 3, 3)
                 else:
                     p.setPen(Qt.PenStyle.NoPen)
-                    p.setBrush(QColor("#232329"))
+                    p.setBrush(QColor("#171B24"))
                     p.drawRoundedRect(x0, y0, seg_w, track_h, 3, 3)
-                    p.setBrush(QBrush(QColor(113, 113, 122, 105), Qt.BrushStyle.BDiagPattern))
+                    p.setBrush(QBrush(QColor(100, 116, 139, 95), Qt.BrushStyle.BDiagPattern))
                     p.drawRoundedRect(x0, y0, seg_w, track_h, 3, 3)
                     if i == active_idx:
-                        p.setPen(QPen(QColor("#A1A1AA"), 1.0))
+                        p.setPen(QPen(QColor("#94A3B8"), 1.0))
                         p.setBrush(Qt.BrushStyle.NoBrush)
                         p.drawRoundedRect(x0, y0, seg_w, track_h, 3, 3)
 
@@ -164,10 +164,27 @@ class TimelineScrubber(QWidget):
             mx = pad + int(round((m_idx / denom) * w))
             p.drawLine(mx, y0 - 4, mx, y0 + track_h + 4)
 
-        # Playhead handle
-        p.setPen(QPen(QColor("#FFFFFF"), 2))
-        p.setBrush(QColor("#3B82F6"))
-        p.drawEllipse(cur_x - 6, cy - 6, 12, 12)
+        # Precision NLE playhead: slim vertical line + inverted top triangle pointer
+        fx = float(cur_x)
+        line_top = float(y0 - 2)
+        line_bot = float(y0 + track_h + 5)
+        p.setPen(QPen(QColor(14, 16, 21, 185), 3.6))
+        p.drawLine(QPointF(fx, line_top), QPointF(fx, line_bot))
+        p.setPen(QPen(QColor("#F8FAFC"), 1.8))
+        p.drawLine(QPointF(fx, line_top), QPointF(fx, line_bot))
+
+        head = QPolygonF(
+            [
+                QPointF(fx - 5.0, float(y0 - 8)),
+                QPointF(fx + 5.0, float(y0 - 8)),
+                QPointF(fx + 5.0, float(y0 - 4)),
+                QPointF(fx, float(y0 + 1)),
+                QPointF(fx - 5.0, float(y0 - 4)),
+            ]
+        )
+        p.setPen(QPen(QColor("#F8FAFC"), 1.0))
+        p.setBrush(QColor("#60A5FA"))
+        p.drawPolygon(head)
 
 
 class TimelineBar(QFrame):
@@ -224,13 +241,16 @@ class TimelineBar(QFrame):
         ctrl.addWidget(self.btn_next_frame)
 
         self.lbl_timecode = QLabel("00:00.00 / 00:00.00  |  Frame 0 / 0")
-        self.lbl_timecode.setStyleSheet("font-family: Consolas, monospace; font-size: 12px;")
+        self.lbl_timecode.setObjectName("TimecodeLabel")
+        self.lbl_timecode.setStyleSheet(
+            'font-family: "Cascadia Mono", "Consolas", "Courier New", monospace; font-size: 12px; font-weight: 600;'
+        )
         ctrl.addWidget(self.lbl_timecode)
 
         # Compact inline trim buttons (detailed segment list & transitions live in [Trim] tab)
         sep = QFrame()
         sep.setFrameShape(QFrame.Shape.VLine)
-        sep.setStyleSheet("color: #3F3F46;")
+        sep.setStyleSheet("color: #293040;")
         ctrl.addWidget(sep)
 
         self.btn_set_in = QPushButton()

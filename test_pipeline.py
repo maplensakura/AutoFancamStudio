@@ -3564,6 +3564,523 @@ def run_v33_tests() -> None:
 run_v33a_tests = run_v33_tests
 
 
+def run_v34a_tests() -> None:
+    print("\n[v3.4-A] Testing Re-Lock Real Re-Track Fix & Smart Cut Advisor...")
+    import os
+    import shutil
+    import subprocess
+    from core.reid import BodyFeature, _l2_normalize
+    from core.sampler import IdentityBank, PersonDetection
+    from core.segments import ExportMode, SegmentPlan, TransitionType
+    from core.smart_cut import (
+        CutAdvisorParams,
+        analyze_track_for_smart_cuts,
+        merge_presence_intervals,
+    )
+    from core.tracker import (
+        DualLockTracker,
+        TrackFrame,
+        TrackResult,
+        TrackerConfig,
+        WarningMarker,
+        relock_at_frame,
+    )
+    from core.transform import (
+        TransformParams,
+        apply_stabilization_to_track,
+        default_handheld_stabilization_config,
+    )
+    from core.video_io import ColorMetadata, VideoMetadata, VideoReader
+
+    out_dir = Path("test_outputs") / "v34a"
+    if out_dir.exists():
+        shutil.rmtree(out_dir, ignore_errors=True)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    # ------------------------------------------------------------------
+    # 1) Smart Cut Advisor anti-fragmentation math (zero AI cost)
+    # ------------------------------------------------------------------
+    def _make_meta(dur: float, fps: float = 10.0) -> VideoMetadata:
+        return VideoMetadata(
+            path="synth.mp4",
+            width=1280,
+            height=720,
+            coded_width=1280,
+            coded_height=720,
+            rotation=0,
+            fps=fps,
+            duration=dur,
+            frame_count_estimate=int(round(dur * fps)),
+            time_base=1.0 / 1000.0,
+            color=ColorMetadata(),
+        )
+
+    def _make_track_from_spans(
+        dur: float, fps: float, present_spans: list[tuple[float, float]]
+    ) -> TrackResult:
+        n = int(round(dur * fps))
+        frames: list[TrackFrame] = []
+        for i in range(n):
+            t = i / fps
+            is_present = any(s <= t < e for s, e in present_spans)
+            frames.append(
+                TrackFrame(
+                    frame_index=i,
+                    pts=t,
+                    raw_center=(640.0, 360.0),
+                    smoothed_center=(640.0, 360.0),
+                    bbox=(560.0, 180.0, 720.0, 620.0) if is_present else None,
+                    state="locked_body" if is_present else "bridged",
+                    confidence=0.85 if is_present else 0.0,
+                    face_similarity=0.0,
+                    body_similarity=0.85 if is_present else 0.0,
+                )
+            )
+        return TrackResult(
+            video_meta=_make_meta(dur, fps),
+            frames=frames,
+            warnings=[],
+            config=TrackerConfig(verbose=False),
+        )
+
+    # 1a) Short 2.5s occlusions MUST NOT trigger cuts under default 10s gap
+    short_occ_tr = _make_track_from_spans(
+        60.0, 4.0, [(0.0, 15.0), (17.5, 35.0), (37.5, 60.0)]
+    )
+    s_short = analyze_track_for_smart_cuts(short_occ_tr, CutAdvisorParams(10.0, 3.0, 0.5))
+    assert not s_short.has_suggestion and len(s_short.keep_ranges) == 1, (
+        f"Short 2.5s occlusions should not split: {s_short}"
+    )
+
+    # 1b) Two long absences [20..45] (with 1.0s false blip [32..33]) & [70..100] in 120s track
+    long_gap_tr = _make_track_from_spans(
+        120.0, 4.0, [(0.0, 20.0), (32.0, 33.0), (45.0, 70.0), (100.0, 120.0)]
+    )
+    base_plan = SegmentPlan.full_video(120.0)
+    base_plan.set_transition(TransitionType.CROSS_DISSOLVE, 0.6)
+    base_plan.set_export_mode(ExportMode.BATCH_SPLIT)
+    s_long = analyze_track_for_smart_cuts(
+        long_gap_tr, CutAdvisorParams(10.0, 3.0, 0.5), base_plan=base_plan
+    )
+    assert s_long.has_suggestion, f"Expected Smart Cut suggestion for long absences: {s_long}"
+    assert len(s_long.keep_ranges) == 3, f"Expected 3 keep ranges, got {s_long.keep_ranges}"
+    assert len(s_long.missing_ranges) == 2, f"Expected 2 missing ranges, got {s_long.missing_ranges}"
+    assert abs(s_long.keep_ranges[0][0] - 0.0) < 0.05 and abs(s_long.keep_ranges[0][1] - 20.5) < 0.30
+    assert abs(s_long.keep_ranges[1][0] - 44.5) < 0.30 and abs(s_long.keep_ranges[1][1] - 70.5) < 0.30
+    assert abs(s_long.keep_ranges[2][0] - 99.5) < 0.30 and abs(s_long.keep_ranges[2][1] - 120.0) < 0.05
+    assert s_long.suggested_plan.transition_type == TransitionType.CROSS_DISSOLVE
+    assert abs(s_long.suggested_plan.transition_duration_sec - 0.6) < 1e-4
+    assert s_long.suggested_plan.export_mode == ExportMode.BATCH_SPLIT
+    assert len(s_long.suggested_plan.enabled_segments()) == 3
+    assert len([seg for seg in s_long.suggested_plan.segments if not seg.enabled]) == 2
+
+    # 1c) Padding overlap merge & edge clamp
+    s_pad = merge_presence_intervals(
+        [(0.3, 10.0), (11.5, 29.7)],
+        duration_sec=30.0,
+        merge_gap_sec=1.0,
+        min_clip_sec=3.0,
+        padding_sec=1.0,
+    )
+    assert not s_pad.has_suggestion and s_pad.keep_ranges == [(0.0, 30.0)], (
+        f"Padding should merge close clips and clamp to edges: {s_pad}"
+    )
+
+    # 1d) All-missing safe fallback
+    empty_tr = _make_track_from_spans(20.0, 4.0, [])
+    s_empty = analyze_track_for_smart_cuts(empty_tr, CutAdvisorParams(10.0, 3.0, 0.5))
+    assert not s_empty.has_suggestion and len(s_empty.suggested_plan.enabled_segments()) == 1
+
+    # ------------------------------------------------------------------
+    # 2) Re-Lock real forward re-track + IdentityBank enrichment + stabilization
+    # ------------------------------------------------------------------
+    ffmpeg_path = find_ffmpeg()
+    assert ffmpeg_path is not None, "FFmpeg required for v3.4-A synthetic video"
+    synth_mp4 = out_dir / "relock_synth.mp4"
+    fps_s = 30.0
+    dur_s = 4.0
+    w_s, h_s = 1280, 720
+    n_frames = int(round(dur_s * fps_s))
+
+    def _target_box_at(t: float) -> tuple[float, float, float, float]:
+        # Target moves cleanly left->center while staying well separated from impostor
+        cx = 240.0 + 90.0 * t
+        return (cx - 60.0, 140.0, cx + 60.0, 560.0)
+
+    def _impostor_box_at(_t: float) -> tuple[float, float, float, float]:
+        return (900.0, 140.0, 1020.0, 560.0)
+
+    enc_cmd = [
+        ffmpeg_path,
+        "-y",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "bgr24",
+        "-s",
+        f"{w_s}x{h_s}",
+        "-r",
+        f"{fps_s:.0f}",
+        "-i",
+        "-",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-pix_fmt",
+        "yuv420p",
+        str(synth_mp4),
+    ]
+    proc = subprocess.Popen(enc_cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
+    assert proc.stdin is not None
+    for fi in range(n_frames):
+        t = fi / fps_s
+        canvas = np.full((h_s, w_s, 3), 24, dtype=np.uint8)
+        tb = [int(round(v)) for v in _target_box_at(t)]
+        ib = [int(round(v)) for v in _impostor_box_at(t)]
+        cv2.rectangle(canvas, (tb[0], tb[1]), (tb[2], tb[3]), (40, 220, 40), -1)  # Green = target
+        cv2.rectangle(canvas, (ib[0], ib[1]), (ib[2], ib[3]), (40, 40, 230), -1)  # Red = impostor
+        proc.stdin.write(canvas.tobytes())
+    proc.stdin.close()
+    assert proc.wait() == 0, "Failed to encode synthetic Re-Lock video"
+
+    # Synthetic deterministic models keyed by image color (Green = target, Red = impostor)
+    pos_face = np.zeros(512, dtype=np.float32)
+    pos_face[:256] = 1.0 / math.sqrt(256.0)
+    neg_face = np.zeros(512, dtype=np.float32)
+    neg_face[256:] = 1.0 / math.sqrt(256.0)
+
+    pos_deep = np.zeros(960, dtype=np.float32)
+    pos_deep[:480] = 1.0 / math.sqrt(480.0)
+    neg_deep = np.zeros(960, dtype=np.float32)
+    neg_deep[480:] = 1.0 / math.sqrt(480.0)
+
+    pos_col = np.zeros(176, dtype=np.float32)
+    pos_col[:88] = 1.0 / math.sqrt(88.0)
+    neg_col = np.zeros(176, dtype=np.float32)
+    neg_col[88:] = 1.0 / math.sqrt(88.0)
+
+    def _is_green_crop(frame_bgr: np.ndarray, box: Sequence[float]) -> bool:
+        h_f, w_f = frame_bgr.shape[:2]
+        x1 = max(0, min(w_f - 1, int(round(box[0]))))
+        y1 = max(0, min(h_f - 1, int(round(box[1]))))
+        x2 = max(x1 + 1, min(w_f, int(round(box[2]))))
+        y2 = max(y1 + 1, min(h_f, int(round(box[3]))))
+        roi = frame_bgr[y1:y2, x1:x2]
+        mean_bgr = roi.mean(axis=(0, 1))
+        return float(mean_bgr[1]) > float(mean_bgr[2]) + 20.0
+
+    class _ColorBoxDetector:
+        device = "cpu"
+        device_summary = "cpu (mock)"
+
+        def _det_one(self, frame_bgr: np.ndarray, scale_to: tuple[int, int] | None):
+            h_f, w_f = frame_bgr.shape[:2]
+            sx = (scale_to[0] / float(w_f)) if scale_to else 1.0
+            sy = (scale_to[1] / float(h_f)) if scale_to else 1.0
+            dets: list[PersonDetection] = []
+            # Green target mask
+            g_mask = (frame_bgr[:, :, 1].astype(np.int16) - frame_bgr[:, :, 2].astype(np.int16)) > 60
+            ys, xs = np.nonzero(g_mask)
+            if len(xs) > 10:
+                bx1, bx2 = float(xs.min()) * sx, float(xs.max() + 1) * sx
+                by1, by2 = float(ys.min()) * sy, float(ys.max() + 1) * sy
+                dets.append(
+                    PersonDetection(0, (bx1, by1, bx2, by2), 0.95, (bx2 - bx1) * (by2 - by1))
+                )
+            # Red impostor mask
+            r_mask = (frame_bgr[:, :, 2].astype(np.int16) - frame_bgr[:, :, 1].astype(np.int16)) > 60
+            ys, xs = np.nonzero(r_mask)
+            if len(xs) > 10:
+                bx1, bx2 = float(xs.min()) * sx, float(xs.max() + 1) * sx
+                by1, by2 = float(ys.min()) * sy, float(ys.max() + 1) * sy
+                dets.append(
+                    PersonDetection(1, (bx1, by1, bx2, by2), 0.95, (bx2 - bx1) * (by2 - by1))
+                )
+            dets.sort(key=lambda d: d.bbox[0])
+            return [
+                PersonDetection(i, d.bbox, d.confidence, d.area) for i, d in enumerate(dets)
+            ]
+
+        def detect(self, frame_bgr, conf=None, scale_to=None):
+            return self._det_one(frame_bgr, scale_to)
+
+        def detect_batch(self, frames_bgr, conf=None, scale_to=None):
+            return [self._det_one(fr, scale_to) for fr in frames_bgr]
+
+    class _ColorMockReID:
+        device_summary = "cpu (mock)"
+
+        def extract_batch(self, frames_bgr, bboxes_per_frame):
+            res = []
+            for fr, boxes in zip(frames_bgr, bboxes_per_frame):
+                row = []
+                for box in boxes:
+                    if _is_green_crop(fr, box):
+                        row.append(BodyFeature(pos_deep.copy(), pos_col.copy()))
+                    else:
+                        row.append(BodyFeature(neg_deep.copy(), neg_col.copy()))
+                res.append(row)
+            return res
+
+        def extract(self, frame_bgr, bboxes):
+            return self.extract_batch([frame_bgr], [bboxes])[0]
+
+    class _ColorMockFace:
+        device_summary = "cpu (mock)"
+
+        def extract_in_person_crop_detailed(self, frame_bgr, person_bbox):
+            emb = pos_face.copy() if _is_green_crop(frame_bgr, person_bbox) else neg_face.copy()
+            x1, y1, x2, y2 = person_bbox[:4]
+            fbox = (x1 + 20.0, y1 + 10.0, x2 - 20.0, y1 + 60.0)
+            return emb, fbox, True
+
+        def extract_in_person_crop_with_box(self, frame_bgr, person_bbox):
+            emb, fbox, _ = self.extract_in_person_crop_detailed(frame_bgr, person_bbox)
+            return emb, fbox
+
+        def extract_in_person_crop(self, frame_bgr, person_bbox):
+            return self.extract_in_person_crop_detailed(frame_bgr, person_bbox)[0]
+
+    meta_s = VideoReader.probe(synth_mp4)
+    # Build corrupted TrackResult: frames 0..24 on green target, 25..119 snapped onto red impostor!
+    bad_frames: list[TrackFrame] = []
+    for fi in range(n_frames):
+        t = fi / fps_s
+        if fi < 25:
+            bb = _target_box_at(t)
+            st = "locked_face"
+            conf = 0.9
+        else:
+            bb = _impostor_box_at(t)
+            st = "bridged" if fi <= 40 else "locked_body"
+            conf = 0.2 if fi <= 40 else 0.72
+        cx = 0.5 * (bb[0] + bb[2])
+        cy = bb[1] + 0.42 * (bb[3] - bb[1])
+        bad_frames.append(
+            TrackFrame(
+                frame_index=fi,
+                pts=t,
+                raw_center=(cx, cy),
+                smoothed_center=(cx, cy),
+                bbox=bb,
+                state=st,
+                confidence=conf,
+                face_similarity=0.8 if fi < 25 else 0.0,
+                body_similarity=0.8,
+            )
+        )
+    corrupted_tr = TrackResult(
+        video_meta=meta_s,
+        frames=bad_frames,
+        warnings=[
+            WarningMarker(
+                start_frame=25,
+                end_frame=40,
+                start_pts=25 / fps_s,
+                end_pts=40 / fps_s,
+                duration=15 / fps_s,
+                reason="crossing_occlusion",
+                min_confidence=0.2,
+            )
+        ],
+        config=TrackerConfig(detect_stride=2, verbose=False),
+    )
+
+    relock_idx = 30  # t = 1.0s
+    with VideoReader(synth_mp4) as vr:
+        relock_fdata = vr.read_frame_at_time(relock_idx / fps_s, proxy_max_dim=None)
+    assert relock_fdata is not None and relock_fdata.bgr is not None
+    mock_det = _ColorBoxDetector()
+    relock_dets = mock_det.detect(relock_fdata.bgr)
+    assert len(relock_dets) == 2
+    target_det = relock_dets[0]  # left = green target
+    sel_center = (
+        0.5 * (target_det.bbox[0] + target_det.bbox[2]),
+        target_det.bbox[1] + 0.42 * (target_det.bbox[3] - target_det.bbox[1]),
+    )
+
+    # Start with an empty IdentityBank so enrichment is strictly verified
+    init_bank = IdentityBank()
+    rl_tracker = DualLockTracker(
+        config=TrackerConfig(detect_stride=2, verbose=False, use_hw_decode=False),
+        detector=mock_det,  # type: ignore[arg-type]
+        reid_extractor=_ColorMockReID(),  # type: ignore[arg-type]
+        face_extractor=_ColorMockFace(),  # type: ignore[arg-type]
+        enable_face=True,
+    )
+    fixed_tr, updated_bank = rl_tracker.relock_and_retrack(
+        video_path=synth_mp4,
+        track_result=corrupted_tr,
+        identity_bank=init_bank,
+        frame_index=relock_idx,
+        frame_bgr=relock_fdata.bgr,
+        selected_center=sel_center,
+        selected_bbox=target_det.bbox,
+        frame_detections=relock_dets,
+        mode="forward",
+    )
+
+    assert len(updated_bank.face_embeddings) >= 1, "IdentityBank missing positive face sample"
+    assert len(updated_bank.body_embeddings) >= 1, "IdentityBank missing positive body sample"
+    assert len(updated_bank.negative_face_embeddings) >= 1, "IdentityBank missing negative face sample"
+    assert len(updated_bank.negative_body_embeddings) >= 1, "IdentityBank missing negative body sample"
+    assert fixed_tr.frames[relock_idx].state == "locked_manual"
+    assert len(fixed_tr.warnings) == 0, f"Expected warning cleared, got {fixed_tr.warnings}"
+
+    # Verify target truly stays locked well past 0.8s (up to t=3.8s!)
+    max_raw_err = 0.0
+    for fi in range(relock_idx, n_frames - 2):
+        exp_bb = _target_box_at(fixed_tr.frames[fi].pts)
+        exp_cx = 0.5 * (exp_bb[0] + exp_bb[2])
+        err = abs(fixed_tr.frames[fi].raw_center[0] - exp_cx)
+        max_raw_err = max(max_raw_err, err)
+    assert max_raw_err < 35.0, (
+        f"Re-Lock snapped back off target! max_raw_err={max_raw_err:.1f}px"
+    )
+
+    # Verify stabilization (Stationary Lock + Vertical Lock + Auto Zoom) respects re-lock
+    stab_cfg = default_handheld_stabilization_config()
+    stab_cfg.auto_zoom = True
+    tp_s = TransformParams(output_width=1080, output_height=1920)
+    stab_res = apply_stabilization_to_track(fixed_tr, tp_s, stab_cfg)
+    assert stab_res is not None and len(stab_res.centers) == n_frames
+    late_cx = fixed_tr.frames[95].smoothed_center[0]
+    exp_late_cx = 0.5 * (_target_box_at(95 / fps_s)[0] + _target_box_at(95 / fps_s)[2])
+    assert abs(late_cx - exp_late_cx) < 120.0 and late_cx < 720.0, (
+        f"Stabilization snapped back to impostor: late_cx={late_cx:.1f} vs exp={exp_late_cx:.1f}"
+    )
+
+    # Verify untracked_disabled boundary is respected
+    for fi in range(85, n_frames):
+        fixed_tr.frames[fi].state = "untracked_disabled"
+        fixed_tr.frames[fi].raw_center = (1111.0, 222.0)
+        fixed_tr.frames[fi].bbox = None
+    rl_tracker.relock_and_retrack(
+        video_path=synth_mp4,
+        track_result=fixed_tr,
+        identity_bank=updated_bank,
+        frame_index=relock_idx,
+        frame_bgr=relock_fdata.bgr,
+        selected_center=sel_center,
+        selected_bbox=target_det.bbox,
+        frame_detections=relock_dets,
+        mode="forward",
+    )
+    assert fixed_tr.frames[90].state == "untracked_disabled"
+    assert abs(fixed_tr.frames[90].raw_center[0] - 1111.0) < 1e-3, (
+        "relock_and_retrack crossed an untracked_disabled segment boundary!"
+    )
+
+    # Verify legacy relock_at_frame() clears/shifts stale bboxes so stabilization respects it
+    legacy_frames = [
+        TrackFrame(
+            frame_index=i,
+            pts=i / 30.0,
+            raw_center=(950.0, 350.0),
+            smoothed_center=(950.0, 350.0),
+            bbox=(890.0, 140.0, 1010.0, 560.0),
+            state="locked_body",
+            confidence=0.8,
+            face_similarity=0.0,
+            body_similarity=0.8,
+        )
+        for i in range(60)
+    ]
+    legacy_tr = TrackResult(
+        video_meta=_make_meta(2.0, 30.0),
+        frames=legacy_frames,
+        warnings=[WarningMarker(20, 40, 20 / 30.0, 40 / 30.0, 20 / 30.0, "occlusion", 0.1)],
+        config=TrackerConfig(verbose=False),
+    )
+    relock_at_frame(legacy_tr, 30, (300.0, 350.0), new_bbox=(240.0, 140.0, 360.0, 560.0))
+    assert legacy_tr.frames[28].bbox is not None and legacy_tr.frames[28].bbox[0] < 600.0, (
+        f"Legacy relock left stale distractor bbox on bridged frame: {legacy_tr.frames[28].bbox}"
+    )
+
+    # ------------------------------------------------------------------
+    # 3) Headless Qt UI Smoke: coordinate mapping, Smart Cut Undo, 4-lang
+    # ------------------------------------------------------------------
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication
+    from ui.i18n import SUPPORTED_LANGUAGES, get_language, set_language
+    from ui.main_window import MainWindow
+    from ui.relock_dialog import ReLockDialog, _ReLockCanvas
+
+    app = QApplication.instance() or QApplication([])
+    assert app is not None
+
+    # 3a) 4K coordinate normalization on 1280x720 proxy image
+    dummy_720 = np.zeros((720, 1280, 3), dtype=np.uint8)
+    rcanvas = _ReLockCanvas(dummy_720, src_full_size=(3840, 2160))
+    mapped_x, mapped_y = rcanvas.canvas_to_full_coords(rcanvas.disp_w * 0.5, rcanvas.disp_h * 0.25)
+    assert abs(mapped_x - 1920.0) < 4.0 and abs(mapped_y - 540.0) < 4.0, (
+        f"4K coordinate mapping mismatch: ({mapped_x}, {mapped_y})"
+    )
+
+    prev_lang = get_language()
+    try:
+        dlg = ReLockDialog(
+            frame_bgr=dummy_720,
+            frame_index=10,
+            pts=0.33,
+            detector=mock_det,  # type: ignore[arg-type]
+            src_full_size=(3840, 2160),
+        )
+        assert dlg.combo_mode.currentData() == "forward"
+        for code, _ in SUPPORTED_LANGUAGES:
+            set_language(code, persist=False)
+            dlg.retranslate_ui()
+        dlg.close()
+        app.processEvents()
+
+        mw = MainWindow()
+        mw.load_video(str(synth_mp4), auto_open_picker=False)
+        assert not mw.inspector.gb_smart_cut.isVisible()
+
+        # Apply synthetic long-gap track -> Smart Cut visible & enabled (no auto-apply!)
+        gap_tr = _make_track_from_spans(60.0, 4.0, [(0.0, 15.0), (40.0, 60.0)])
+        gap_tr.video_meta.path = str(synth_mp4)
+        mw.apply_track_result(gap_tr)
+        assert mw.inspector.gb_smart_cut.isVisibleTo(mw.inspector) or not mw.inspector.gb_smart_cut.isHidden()
+        assert mw.inspector.btn_apply_smart_cut.isEnabled()
+        assert mw.segment_plan is not None and mw.segment_plan.is_full_single_segment()
+
+        # Sliding Smart Cut threshold sliders MUST NOT push Undo stack
+        undo_before = mw._undo_mgr.can_undo()
+        mw.inspector.sl_sc_min_gap.set_value(12.0, emit=True)
+        mw.inspector.sl_sc_min_clip.set_value(4.0, emit=True)
+        mw.inspector.sl_sc_padding.set_value(0.8, emit=True)
+        assert mw._undo_mgr.can_undo() == undo_before, (
+            "Smart Cut analysis sliders must not pollute Undo stack"
+        )
+
+        # Clicking Apply applies 2 keep segments & Undo restores full video
+        mw.inspector.btn_apply_smart_cut.click()
+        assert mw.segment_plan is not None and len(mw.segment_plan.enabled_segments()) == 2
+        assert mw.undo()
+        assert mw.segment_plan is not None and mw.segment_plan.is_full_single_segment()
+
+        for code, _ in SUPPORTED_LANGUAGES:
+            mw.set_language_code(code, persist=False)
+        mw.close()
+        if mw._probe_worker is not None:
+            mw._probe_worker.wait(10000)
+        app.processEvents()
+    finally:
+        set_language(prev_lang, persist=False)
+
+    print(
+        f"    OK [v3.4-A]: Smart Cut anti-fragmentation (3 keep / 2 gaps, blip filtered), "
+        f"Re-Lock real forward re-track (max_raw_err={max_raw_err:.1f}px, warnings=0, "
+        f"bank +{len(updated_bank.face_embeddings)}/-{len(updated_bank.negative_face_embeddings)}), "
+        f"stabilization & disabled-gap respected, 4K coord mapping & UI Undo smoke passed."
+    )
+
+
 def run_self_test() -> int:
     print("\n[1/7] Checking environment & core imports...")
     rep = print_environment_report(get_environment_report(probe_hw=True))
@@ -4076,6 +4593,8 @@ def run_self_test() -> int:
     run_v32a_tests()
     run_v32b_tests()
     run_v33_tests()
+    run_v34a_tests()
+    run_v30_polish_tests()
     exporter = VideoExporter(ffmpeg_path=ffmpeg_path)
     export_transform = TransformParams.from_aspect(
         "9:16", zoom=1.10, rotation_deg=8.5, headroom_y=0.08
@@ -4421,6 +4940,477 @@ def run_video_pipeline(args: argparse.Namespace) -> int:
     return 0
 
 
+def run_v30_polish_tests() -> None:
+    """Offline tests for v3.0.0 polish: Anti-LED Guard, real-time preview transitions & dark UI."""
+    import os
+    from types import SimpleNamespace
+
+    from core.segments import ExportMode, SegmentPlan, TransitionType, VideoSegment
+    from core.tracker import (
+        BodyFeature,
+        DualLockTracker,
+        TrackerConfig,
+        WarningMarker,
+        _TargetGeometryBaseline,
+        _TrackletManager,
+    )
+
+    print("\n=== v3.0.0 Pre-Release Polish Verification ===")
+
+    # ------------------------------------------------------------------
+    # A. Anti-LED Jumbotron Guard (core/tracker.py)
+    # ------------------------------------------------------------------
+    print("[A] Testing Anti-LED Jumbotron Guard (Scale Jump, Continuity, Floor Gate, Recovery)...")
+
+    def _unit(seed: int, dim: int) -> np.ndarray:
+        vec = np.zeros(dim, dtype=np.float32)
+        vec[seed % dim] = 1.0
+        return vec
+
+    class _StubReID:
+        def extract(self, _img: np.ndarray, boxes: Sequence[Sequence[float]]) -> list[BodyFeature]:
+            return [BodyFeature(_unit(0, 16), _unit(0, 16)) for _ in boxes]
+
+    class _StubFace:
+        def __init__(self, map_fn):
+            self._map_fn = map_fn
+
+        def extract_in_person_crop_detailed(
+            self, _img: np.ndarray, box: Sequence[float]
+        ) -> tuple[np.ndarray, tuple[float, float, float, float], bool] | None:
+            return self._map_fn(box)
+
+    src_w, src_h = 1920, 1080
+    proxy_bgr = np.zeros((720, 1280, 3), dtype=np.uint8)
+    sx, sy = src_w / 1280.0, src_h / 720.0
+
+    def _make_det_pair(full_boxes: list[tuple[float, float, float, float]]):
+        p_dets = [
+            PersonDetection(
+                det_id=i,
+                bbox=(b[0] / sx, b[1] / sy, b[2] / sx, b[3] / sy),
+                confidence=0.95,
+                area=((b[2] - b[0]) * (b[3] - b[1])) / (sx * sy),
+            )
+            for i, b in enumerate(full_boxes)
+        ]
+        f_dets = [
+            PersonDetection(
+                det_id=i,
+                bbox=b,
+                confidence=0.95,
+                area=(b[2] - b[0]) * (b[3] - b[1]),
+            )
+            for i, b in enumerate(full_boxes)
+        ]
+        return p_dets, f_dets
+
+    target_face = _unit(0, 64)
+    impostor_face = _unit(1, 64)
+    target_body = BodyFeature(_unit(0, 16), _unit(0, 16))
+    side_body = BodyFeature(0.76 * _unit(0, 16) + 0.65 * _unit(2, 16), _unit(0, 16))
+
+    bank = IdentityBank()
+    bank.face_embeddings.append(target_face)
+    bank.negative_face_embeddings.append(impostor_face)
+    bank.body_embeddings.append(target_body.deep_embedding)
+    bank.color_descriptors.append(target_body.color_descriptor)
+    bank.samples.append(
+        SimpleNamespace(bbox=(400.0, 720.0, 520.0, 960.0), timestamp=0.0)  # type: ignore[arg-type]
+    )
+
+    real_box = (400.0, 720.0, 520.0, 960.0)  # h=240, y2=960
+    giant_led_box = (1200.0, 120.0, 1440.0, 600.0)  # h=480 (2.0x), area=4.0x
+    med_led_box = (1250.0, 560.0, 1418.0, 896.0)  # h=336 (1.4x), distant
+    elevated_led_box = (1300.0, 260.0, 1430.0, 520.0)  # y2=520 (elevated floor_lift=1.83)
+    distant_real_box = (1100.0, 720.0, 1220.0, 960.0)  # stage height/floor
+
+    def _new_tracker(face_fn) -> DualLockTracker:
+        return DualLockTracker(
+            config=TrackerConfig(verbose=False),
+            detector=SimpleNamespace(),  # type: ignore[arg-type]
+            reid_extractor=_StubReID(),  # type: ignore[arg-type]
+            face_extractor=_StubFace(face_fn),  # type: ignore[arg-type]
+            enable_face=True,
+        )
+
+    # 1) Scale Jump Guard: giant 2.0x LED with high face score must NOT beat real performer (and rejected alone)
+    p_dets, f_dets = _make_det_pair([real_box, giant_led_box])
+    tm = _TrackletManager(max_age_sec=1.0)
+    tids = tm.update(f_dets, 0.5, src_w, src_h)
+    tm.tracklets[tids[0]].is_target_confirmed = True
+    gb = _TargetGeometryBaseline()
+    gb.seed_from_boxes([real_box], src_w, src_h)
+
+    def _face_all_target(pbox):
+        cx = 0.5 * (pbox[0] + pbox[2]) * sx
+        fbox = (pbox[0] + 5.0, pbox[1] + 5.0, pbox[0] + 35.0, pbox[1] + 35.0)
+        if cx > 900.0:
+            return (0.95 * target_face + 0.05 * _unit(3, 64), fbox, True)
+        return (0.55 * target_face + 0.83 * _unit(4, 64), fbox, True)
+
+    tr1 = _new_tracker(_face_all_target)
+    best_idx, *_rest = tr1._score_candidates(
+        proxy_bgr=proxy_bgr,
+        proxy_dets=p_dets,
+        full_dets=f_dets,
+        det_tids=tids,
+        tracklets=tm.tracklets,
+        active_target_tid=tids[0],
+        identity_bank=bank,
+        last_confident_bbox=real_box,
+        last_confident_pts=0.4,
+        current_pts=0.5,
+        src_w=src_w,
+        src_h=src_h,
+        body_feats=[target_body, target_body],
+        force_face_check=True,
+        geom_baseline=gb,
+        has_causal_lock=True,
+    )
+    assert best_idx == 0, f"Scale Jump Guard failed: picked {best_idx} instead of real performer (0)"
+    assert not tm.tracklets[tids[1]].is_target_confirmed, "Giant LED must not confirm tracklet"
+
+    # Giant LED alone on frame must also be rejected
+    p_alone, f_alone = _make_det_pair([giant_led_box])
+    tm_a = _TrackletManager(max_age_sec=1.0)
+    tids_a = tm_a.update(f_alone, 0.8, src_w, src_h)
+    best_alone, *_ = tr1._score_candidates(
+        proxy_bgr=proxy_bgr,
+        proxy_dets=p_alone,
+        full_dets=f_alone,
+        det_tids=tids_a,
+        tracklets=tm_a.tracklets,
+        active_target_tid=None,
+        identity_bank=bank,
+        last_confident_bbox=real_box,
+        last_confident_pts=0.4,
+        current_pts=0.8,
+        src_w=src_w,
+        src_h=src_h,
+        body_feats=[target_body],
+        force_face_check=True,
+        geom_baseline=gb,
+        has_causal_lock=True,
+    )
+    assert best_alone is None, f"Giant LED alone should be rejected, got {best_alone}"
+
+    # 2) Same-Frame Continuity Priority: sideways local performer (no face) vs distant 1.4x high-score LED
+    p_dual, f_dual = _make_det_pair([real_box, med_led_box])
+    tm2 = _TrackletManager(max_age_sec=1.0)
+    tids2 = tm2.update(f_dual, 0.5, src_w, src_h)
+    tm2.tracklets[tids2[0]].is_target_confirmed = True
+
+    def _face_only_led(pbox):
+        cx = 0.5 * (pbox[0] + pbox[2]) * sx
+        if cx > 900.0:
+            fbox = (pbox[0] + 5.0, pbox[1] + 5.0, pbox[0] + 35.0, pbox[1] + 35.0)
+            return (0.92 * target_face + 0.08 * _unit(3, 64), fbox, True)
+        return None
+
+    tr2 = _new_tracker(_face_only_led)
+    best_dual, *_ = tr2._score_candidates(
+        proxy_bgr=proxy_bgr,
+        proxy_dets=p_dual,
+        full_dets=f_dual,
+        det_tids=tids2,
+        tracklets=tm2.tracklets,
+        active_target_tid=tids2[0],
+        identity_bank=bank,
+        last_confident_bbox=real_box,
+        last_confident_pts=0.4,
+        current_pts=0.5,
+        src_w=src_w,
+        src_h=src_h,
+        body_feats=[side_body, target_body],
+        force_face_check=True,
+        geom_baseline=gb,
+        has_causal_lock=True,
+    )
+    assert best_dual == 0, f"Same-frame continuity failed: jumped to LED ({best_dual})"
+
+    # 3) Stage-Floor & Spatial Gate during 1.5s occlusion -> reject elevated LED, then recover performer
+    p_occ, f_occ = _make_det_pair([elevated_led_box])
+    tm3 = _TrackletManager(max_age_sec=1.0)
+    tids3 = tm3.update(f_occ, 1.9, src_w, src_h)
+    tr3 = _new_tracker(_face_only_led)
+    best_occ, *_ = tr3._score_candidates(
+        proxy_bgr=proxy_bgr,
+        proxy_dets=p_occ,
+        full_dets=f_occ,
+        det_tids=tids3,
+        tracklets=tm3.tracklets,
+        active_target_tid=None,
+        identity_bank=bank,
+        last_confident_bbox=real_box,
+        last_confident_pts=0.4,
+        current_pts=1.9,  # 1.5s occlusion gap
+        src_w=src_w,
+        src_h=src_h,
+        body_feats=[target_body],
+        force_face_check=True,
+        geom_baseline=gb,
+        has_causal_lock=True,
+    )
+    assert best_occ is None, f"Elevated LED during 1.5s occlusion must be rejected, got {best_occ}"
+
+    # Performer reappears near stage floor
+    reappear_box = (450.0, 720.0, 570.0, 960.0)
+    p_ret, f_ret = _make_det_pair([reappear_box, elevated_led_box])
+    tids3r = tm3.update(f_ret, 2.0, src_w, src_h)
+    best_ret, *_ = tr3._score_candidates(
+        proxy_bgr=proxy_bgr,
+        proxy_dets=p_ret,
+        full_dets=f_ret,
+        det_tids=tids3r,
+        tracklets=tm3.tracklets,
+        active_target_tid=None,
+        identity_bank=bank,
+        last_confident_bbox=real_box,
+        last_confident_pts=0.4,
+        current_pts=2.0,
+        src_w=src_w,
+        src_h=src_h,
+        body_feats=[target_body, target_body],
+        force_face_check=True,
+        geom_baseline=gb,
+        has_causal_lock=True,
+    )
+    assert best_ret == 0, f"Failed to re-lock returning performer, got {best_ret}"
+
+    # 4) Impostor Recovery Sanity: local impostor vetoed -> still recovers true performer across stage
+    p_rec, f_rec = _make_det_pair([real_box, distant_real_box])
+    tm4 = _TrackletManager(max_age_sec=1.0)
+    tids4 = tm4.update(f_rec, 0.5, src_w, src_h)
+
+    def _face_imp_vs_real(pbox):
+        cx = 0.5 * (pbox[0] + pbox[2]) * sx
+        fbox = (pbox[0] + 5.0, pbox[1] + 5.0, pbox[0] + 35.0, pbox[1] + 35.0)
+        if cx > 800.0:
+            return (0.90 * target_face + 0.10 * _unit(3, 64), fbox, True)
+        return (0.85 * impostor_face + 0.15 * _unit(5, 64), fbox, True)
+
+    tr4 = _new_tracker(_face_imp_vs_real)
+    best_rec, *_ = tr4._score_candidates(
+        proxy_bgr=proxy_bgr,
+        proxy_dets=p_rec,
+        full_dets=f_rec,
+        det_tids=tids4,
+        tracklets=tm4.tracklets,
+        active_target_tid=tids4[0],
+        identity_bank=bank,
+        last_confident_bbox=real_box,
+        last_confident_pts=0.4,
+        current_pts=0.5,
+        src_w=src_w,
+        src_h=src_h,
+        body_feats=[target_body, target_body],
+        force_face_check=True,
+        geom_baseline=gb,
+        has_causal_lock=True,
+    )
+    assert best_rec == 1, f"Impostor recovery failed: expected 1, got {best_rec}"
+    print("    OK: Anti-LED Guard (scale jump, continuity, floor gate, recovery) passed.")
+
+    # ------------------------------------------------------------------
+    # B. Real-Time Preview Transitions & Watermark Isolation
+    # ------------------------------------------------------------------
+    print("[B] Testing Preview real-time transitions (Dip Black/White, Cross Dissolve, Hard Cut)...")
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication
+    from ui.i18n import LANG_EN, LANG_JA, LANG_KO, LANG_ZH_TW, STRINGS, TOOLTIPS
+    from ui.main_window import MainWindow
+    from ui.preview_canvas import (
+        PreviewCanvas,
+        PreviewTransitionEffect,
+        evaluate_preview_dip,
+    )
+    from ui.theme import DARK_STUDIO_QSS
+
+    app = QApplication.instance() or QApplication([])
+    app.setStyleSheet(DARK_STUDIO_QSS)
+
+    canvas = PreviewCanvas(proxy_max_dim=640)
+    tp = TransformParams(output_width=360, output_height=640, zoom=1.0)
+    strong_grade = ColorGradeParams(exposure=1.5, temperature=80.0)
+    wm_cfg = WatermarkConfig(
+        enabled=True,
+        mode="text",
+        text="TEST",
+        font_size_ratio=0.06,
+        opacity=1.0,
+        position="bottom-right",
+    )
+    frame_a = np.full((640, 360, 3), (20, 20, 220), dtype=np.uint8)
+    frame_b = np.full((640, 360, 3), (220, 40, 20), dtype=np.uint8)
+
+    plan = SegmentPlan(
+        duration_sec=6.0,
+        segments=[
+            VideoSegment("seg_1", 0.0, 2.0, enabled=True),
+            VideoSegment("seg_2", 2.0, 4.0, enabled=False),
+            VideoSegment("seg_3", 4.0, 6.0, enabled=True),
+        ],
+        transition_type=TransitionType.DIP_BLACK,
+        transition_duration_sec=0.40,
+        export_mode=ExportMode.MERGE,
+    )
+
+    def _wm_peak_diff(img_a: np.ndarray, img_b: np.ndarray) -> float:
+        # Compare brightest text watermark pixels in bottom-right corner ROI
+        h, w = img_a.shape[:2]
+        roi_a = img_a[int(h * 0.80):, int(w * 0.50):]
+        roi_b = img_b[int(h * 0.80):, int(w * 0.50):]
+        lum_a = roi_a.mean(axis=2)
+        mask = lum_a >= 245.0
+        assert int(mask.sum()) > 20, "Watermark text pixels not found in bottom-right ROI"
+        return float(np.abs(roi_a[mask].astype(np.float32) - roi_b[mask].astype(np.float32)).mean())
+
+    # Mid-segment baseline (no dip)
+    eff_mid = evaluate_preview_dip(plan, 1.0)
+    assert eff_mid.kind == "none"
+    canvas.render_frame(frame_a, 360, 640, (180.0, 320.0), tp, strong_grade, wm_cfg, transition_effect=eff_mid)
+    base_mid = canvas.last_rendered_bgr.copy()  # type: ignore[union-attr]
+    clean_a = canvas.last_clean_graded_bgr.copy()  # type: ignore[union-attr]
+
+    # Dip to Black at cut point (pts=2.0 -> alpha=1.0)
+    eff_blk = evaluate_preview_dip(plan, 2.0)
+    assert eff_blk.kind == "dip_black" and eff_blk.alpha > 0.99
+    canvas.render_frame(frame_a, 360, 640, (180.0, 320.0), tp, strong_grade, wm_cfg, transition_effect=eff_blk)
+    out_blk = canvas.last_rendered_bgr.copy()  # type: ignore[union-attr]
+    blk_mean = float(out_blk[100:400, 60:300].mean())
+    wm_diff_blk = _wm_peak_diff(base_mid, out_blk)
+    assert blk_mean < 8.0, f"Dip to Black not black under +1.5EV grade: mean={blk_mean:.2f}"
+    assert wm_diff_blk <= 1.0, f"Watermark drifted during Dip to Black: diff={wm_diff_blk:.2f}"
+
+    # Dip to White at cut point (pts=2.0 -> alpha=1.0)
+    plan.transition_type = TransitionType.DIP_WHITE
+    eff_wht = evaluate_preview_dip(plan, 2.0)
+    assert eff_wht.kind == "dip_white" and eff_wht.alpha > 0.99
+    canvas.render_frame(frame_a, 360, 640, (180.0, 320.0), tp, strong_grade, wm_cfg, transition_effect=eff_wht)
+    out_wht = canvas.last_rendered_bgr.copy()  # type: ignore[union-attr]
+    wht_mean = float(out_wht[100:400, 60:300].mean())
+    wm_diff_wht = _wm_peak_diff(base_mid, out_wht)
+    assert wht_mean > 247.0, f"Dip to White not white: mean={wht_mean:.2f}"
+    assert wm_diff_wht <= 1.0, f"Watermark drifted during Dip to White: diff={wm_diff_wht:.2f}"
+
+    # Cross Dissolve (clean_a -> graded frame_b)
+    canvas.render_frame(frame_b, 360, 640, (180.0, 320.0), tp, strong_grade, wm_cfg)
+    clean_b = canvas.last_clean_graded_bgr.copy()  # type: ignore[union-attr]
+    out_b = canvas.last_rendered_bgr.copy()  # type: ignore[union-attr]
+
+    canvas.render_frame(
+        frame_b, 360, 640, (180.0, 320.0), tp, strong_grade, wm_cfg,
+        transition_effect=PreviewTransitionEffect("cross_dissolve", 0.5),
+        dissolve_from_bgr=clean_a,
+    )
+    out_diss = canvas.last_rendered_bgr.copy()  # type: ignore[union-attr]
+    expected_mid = 0.5 * clean_a[100:400, 60:300].astype(np.float32) + 0.5 * clean_b[100:400, 60:300].astype(np.float32)
+    diss_err = float(np.abs(out_diss[100:400, 60:300].astype(np.float32) - expected_mid).mean())
+    wm_diff_diss = _wm_peak_diff(out_b, out_diss)
+    assert diss_err < 3.0, f"Cross Dissolve 50% blend error too high: {diss_err:.2f}"
+    assert wm_diff_diss <= 1.0, f"Watermark drifted during Cross Dissolve: diff={wm_diff_diss:.2f}"
+
+    # Hard Cut -> exact match with unblended graded B
+    canvas.render_frame(
+        frame_b, 360, 640, (180.0, 320.0), tp, strong_grade, wm_cfg,
+        transition_effect=PreviewTransitionEffect("hard_cut", 0.5),
+        dissolve_from_bgr=clean_a,
+    )
+    out_hc = canvas.last_rendered_bgr.copy()  # type: ignore[union-attr]
+    assert int(np.abs(out_hc.astype(np.int16) - out_b.astype(np.int16)).max()) == 0
+    print(
+        f"    OK: Preview transitions passed (black={blk_mean:.2f}, white={wht_mean:.2f}, "
+        f"diss_err={diss_err:.2f}, wm_diff<=1.0)."
+    )
+
+    # ------------------------------------------------------------------
+    # C. Headless UI Polish, Ghost Buttons, 5-Tab Width, Pill & 4-Lang
+    # ------------------------------------------------------------------
+    print("[C] Testing Pro Dark QSS, Ghost buttons, 360px 5-tab bar, status pill & 4 languages...")
+    for tok in ("#0E1015", "#151820", "#1C202B", "#293040", "GhostButton", "TimecodeLabel"):
+        assert tok in DARK_STUDIO_QSS, f"Missing theme token {tok} in DARK_STUDIO_QSS"
+
+    # 4-language key alignment check
+    ref_s = set(STRINGS[LANG_ZH_TW].keys())
+    ref_t = set(TOOLTIPS[LANG_ZH_TW].keys())
+    for lc in (LANG_EN, LANG_JA, LANG_KO):
+        assert set(STRINGS[lc].keys()) == ref_s, f"STRINGS mismatch for {lc}"
+        assert set(TOOLTIPS[lc].keys()) == ref_t, f"TOOLTIPS mismatch for {lc}"
+
+    win = MainWindow()
+    try:
+        for ghost_btn in (
+            win.btn_save_preset,
+            win.btn_load_preset,
+            win.btn_undo,
+            win.btn_redo,
+            win.btn_about,
+        ):
+            assert ghost_btn.objectName() == "GhostButton", f"Expected GhostButton on {ghost_btn.text()}"
+        assert win.btn_open.objectName() == "PrimaryButton"
+        assert win.btn_export.objectName() == "SuccessButton"
+
+        # Verify 5 tabs fit within 360px across all 4 languages without scroll buttons
+        from PySide6.QtCore import Qt as _Qt
+        tb = win.inspector.tabs.tabBar()
+        assert tb.count() == 5
+        assert not tb.usesScrollButtons()
+        assert tb.elideMode() == _Qt.TextElideMode.ElideNone
+        tab_widths: dict[str, int] = {}
+        for lc in (LANG_ZH_TW, LANG_EN, LANG_JA, LANG_KO):
+            win.set_language_code(lc, persist=False)
+            win.inspector.resize(360, 720)
+            app.processEvents()
+            if lc == LANG_EN:
+                # Qt offscreen uses a 12px/char fixed bitmap fallback font; measure real Segoe UI width on Windows
+                en_w: int | None = None
+                for fp in (r"C:\Windows\Fonts\seguisb.ttf", r"C:\Windows\Fonts\segoeui.ttf"):
+                    if Path(fp).is_file():
+                        from PIL import ImageFont
+                        pil_font = ImageFont.truetype(fp, 12)
+                        en_w = int(
+                            sum(
+                                round(pil_font.getlength(tb.tabText(i))) + 11
+                                for i in range(5)
+                            )
+                        )
+                        break
+                if en_w is not None:
+                    tab_widths[lc] = en_w
+                    assert en_w <= 344, f"5 tabs overflow 344px in en (Segoe UI): total_w={en_w}px"
+                else:
+                    joined = "".join(tb.tabText(i) for i in range(5))
+                    tab_widths[lc] = len(joined)
+                    assert len(joined) <= 40, f"5 tab titles too long in en: {joined!r}"
+            else:
+                tot_w = sum(tb.tabRect(i).width() for i in range(5))
+                tab_widths[lc] = tot_w
+                assert tot_w <= 360, f"5 tabs overflow 360px in {lc}: total_w={tot_w}px"
+        win.set_language_code(LANG_ZH_TW, persist=False)
+
+        # Verify status pill renders cleanly across all states
+        win.preview.render_frame(frame_b, 360, 640, (180.0, 320.0), tp, ColorGradeParams(), WatermarkConfig(), tracking_status="locked")
+        for st in ("locked", "following", "lost", ""):
+            win.preview.display.set_tracking_status(st)
+            pm = win.preview.display.grab()
+            assert not pm.isNull() and pm.width() > 0
+
+        # Verify monospace timecode & new NLE playhead render
+        tc_style = win.timeline.lbl_timecode.styleSheet()
+        assert "Cascadia Mono" in tc_style or "Consolas" in tc_style
+        win.timeline.scrubber.set_segments(plan.segments, 6.0)
+        win.timeline.scrubber.set_track_data(180, [WarningMarker(40, 60, 1.33, 2.0, 0.67, "occlusion", 0.1)], [100])
+        win.timeline.scrubber.set_current_frame(50, pts=1.67)
+        sc_pm = win.timeline.scrubber.grab()
+        assert not sc_pm.isNull() and sc_pm.width() > 0
+
+        print(f"    OK: UI polish passed (5-tab widths @ 360px: {tab_widths}).")
+    finally:
+        win.close()
+        app.processEvents()
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="AutoFancam Studio Phase 1 Pipeline CLI")
     p.add_argument("--self-test", action="store_true", help="Run full automated self-test suite")
@@ -4478,6 +5468,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--test-v33a",
         action="store_true",
         help="Legacy alias for --test-v33",
+    )
+    p.add_argument(
+        "--test-v34a",
+        action="store_true",
+        help="Run v3.4-A tests (Re-Lock real forward re-track fix, Smart Cut Advisor & UI)",
+    )
+    p.add_argument(
+        "--test-v30-polish",
+        action="store_true",
+        help="Run v3.0.0 polish tests (Anti-LED Guard, real-time preview transitions, dark UI & 4-lang)",
     )
     p.add_argument("--video", type=str, help="Input video path")
     p.add_argument("--output", type=str, help="Output video path")
@@ -4570,6 +5570,14 @@ def main() -> int:
     if args.test_v33 or args.test_v33a:
         run_v33_tests()
         print("\nV3.3 TESTS PASSED.")
+        return 0
+    if args.test_v34a:
+        run_v34a_tests()
+        print("\nV3.4-A TESTS PASSED.")
+        return 0
+    if args.test_v30_polish:
+        run_v30_polish_tests()
+        print("\nV3.0.0 POLISH TESTS PASSED.")
         return 0
     if args.self_test:
         return run_self_test()

@@ -517,6 +517,12 @@ class TrackerConfig:
     online_appearance_maxlen: int = 8
     online_appearance_update_interval: int = 3
     neg_body_veto_threshold: float = 0.78
+    led_guard_enabled: bool = True
+    led_scale_jump_ratio: float = 1.70
+    led_area_jump_ratio: float = 2.60
+    led_elevated_floor_ratio: float = 0.35
+    led_spatial_jump_width_ratio: float = 0.20
+    led_occlusion_hold_sec: float = 3.5
     verbose: bool = True
 
 
@@ -794,6 +800,7 @@ def relock_at_frame(
         # Smoothstep bridge [left_idx -> idx]
         if idx > left_idx:
             p0 = frames[left_idx].raw_center
+            b0 = frames[left_idx].bbox
             t0 = frames[left_idx].pts
             span = max(1e-6, frames[idx].pts - t0)
             for k in range(left_idx + 1, idx):
@@ -805,10 +812,17 @@ def relock_at_frame(
                 )
                 if frames[k].state != "locked_manual":
                     frames[k].state = "bridged"
+                    if b0 is not None and new_bbox is not None:
+                        frames[k].bbox = tuple(
+                            b0[m] + (new_bbox[m] - b0[m]) * s for m in range(4)
+                        )  # type: ignore[assignment]
+                    else:
+                        frames[k].bbox = None
 
         # Smoothstep bridge [idx -> right_idx]
         if right_idx > idx:
             p1 = frames[right_idx].raw_center
+            b1 = frames[right_idx].bbox
             t0 = frames[idx].pts
             span = max(1e-6, frames[right_idx].pts - t0)
             for k in range(idx + 1, right_idx):
@@ -820,6 +834,12 @@ def relock_at_frame(
                 )
                 if frames[k].state != "locked_manual":
                     frames[k].state = "bridged"
+                    if new_bbox is not None and b1 is not None:
+                        frames[k].bbox = tuple(
+                            new_bbox[m] + (b1[m] - new_bbox[m]) * s for m in range(4)
+                        )  # type: ignore[assignment]
+                    else:
+                        frames[k].bbox = None
 
         track_result.warnings = remaining_warnings
     else:
@@ -833,20 +853,34 @@ def relock_at_frame(
             u = float(k - left_bound) / float(max(1, idx - left_bound))
             w = 0.5 * (1.0 - math.cos(math.pi * u))
             cur = frames[k].raw_center
-            frames[k].raw_center = (
-                cur[0] + (anchor[0] - cur[0]) * w,
-                cur[1] + (anchor[1] - cur[1]) * w,
-            )
+            nx = cur[0] + (anchor[0] - cur[0]) * w
+            ny = cur[1] + (anchor[1] - cur[1]) * w
+            dx = nx - cur[0]
+            dy = ny - cur[1]
+            frames[k].raw_center = (nx, ny)
+            if frames[k].bbox is not None:
+                if new_bbox is None and w > 0.25:
+                    frames[k].bbox = None
+                else:
+                    bx1, by1, bx2, by2 = frames[k].bbox  # type: ignore[misc]
+                    frames[k].bbox = (bx1 + dx, by1 + dy, bx2 + dx, by2 + dy)
         for k in range(idx + 1, right_bound + 1):
             if frames[k].state == "locked_manual":
                 continue
             u = float(right_bound - k) / float(max(1, right_bound - idx))
             w = 0.5 * (1.0 - math.cos(math.pi * u))
             cur = frames[k].raw_center
-            frames[k].raw_center = (
-                cur[0] + (anchor[0] - cur[0]) * w,
-                cur[1] + (anchor[1] - cur[1]) * w,
-            )
+            nx = cur[0] + (anchor[0] - cur[0]) * w
+            ny = cur[1] + (anchor[1] - cur[1]) * w
+            dx = nx - cur[0]
+            dy = ny - cur[1]
+            frames[k].raw_center = (nx, ny)
+            if frames[k].bbox is not None:
+                if new_bbox is None and w > 0.25:
+                    frames[k].bbox = None
+                else:
+                    bx1, by1, bx2, by2 = frames[k].bbox  # type: ignore[misc]
+                    frames[k].bbox = (bx1 + dx, by1 + dy, bx2 + dx, by2 + dy)
 
     return recompute_smoothing(track_result)
 
@@ -980,6 +1014,70 @@ def _tracking_anchor(
     return (float(cx), float(cy))
 
 
+class _TargetGeometryBaseline:
+    """Sliding median geometry baseline for Anti-LED Jumbotron Guard."""
+
+    def __init__(self, maxlen: int = 30) -> None:
+        self._heights: deque[float] = deque(maxlen=max(3, int(maxlen)))
+        self._areas: deque[float] = deque(maxlen=max(3, int(maxlen)))
+        self._y2s: deque[float] = deque(maxlen=max(3, int(maxlen)))
+
+    @property
+    def ref_h(self) -> float | None:
+        return float(np.median(self._heights)) if self._heights else None
+
+    @property
+    def ref_area(self) -> float | None:
+        return float(np.median(self._areas)) if self._areas else None
+
+    @property
+    def ref_y2(self) -> float | None:
+        return float(np.median(self._y2s)) if self._y2s else None
+
+    def seed_from_boxes(
+        self,
+        boxes: Sequence[Sequence[float] | None],
+        src_w: int,
+        src_h: int,
+    ) -> None:
+        for box in boxes:
+            if box is None or len(box) < 4:
+                continue
+            x1, y1, x2, y2 = float(box[0]), float(box[1]), float(box[2]), float(box[3])
+            bw = x2 - x1
+            bh = y2 - y1
+            if bw <= 4.0 or bh <= 4.0:
+                continue
+            if x1 < -2.0 or y1 < -2.0 or x2 > float(src_w) + 2.0 or y2 > float(src_h) + 2.0:
+                continue
+            self._heights.append(bh)
+            self._areas.append(bw * bh)
+            self._y2s.append(y2)
+
+    def update(self, bbox: Sequence[float]) -> None:
+        if len(bbox) < 4:
+            return
+        bw = float(bbox[2]) - float(bbox[0])
+        bh = float(bbox[3]) - float(bbox[1])
+        if bw <= 4.0 or bh <= 4.0:
+            return
+        area = bw * bh
+        y2 = float(bbox[3])
+        if not self._heights:
+            self._heights.append(bh)
+            self._areas.append(area)
+            self._y2s.append(y2)
+            return
+        rh = self.ref_h
+        ra = self.ref_area
+        if rh is None or ra is None or rh <= 1.0 or ra <= 1.0:
+            return
+        if (0.65 * rh <= bh <= 1.45 * rh) and (0.45 * ra <= area <= 2.10 * ra):
+            self._heights.append(bh)
+            self._areas.append(area)
+            self._y2s.append(y2)
+
+
 class DualLockTracker:
     """Dual-Lock (Face + Appearance Re-ID) anti-occlusion tracker with tracklet continuity."""
 
@@ -1070,6 +1168,8 @@ class DualLockTracker:
         force_face_check: bool = True,
         timing: TrackingTiming | None = None,
         online_body_gallery: Sequence[BodyFeature] | None = None,
+        geom_baseline: _TargetGeometryBaseline | None = None,
+        has_causal_lock: bool = False,
     ) -> tuple[
         int | None,
         float,
@@ -1269,18 +1369,98 @@ class DualLockTracker:
                 if len(indices) > 1:
                     raw_faces = self._deduplicate_frame_faces(proxy_dets, raw_faces)  # type: ignore[assignment]
 
-        best_idx: int | None = None
-        best_tier_score = -1.0
-        best_conf = 0.0
-        best_face = 0.0
-        best_body = 0.0
-        best_face_box_full: tuple[float, float, float, float] | None = None
+        candidates: list[dict[str, Any]] = []
         vetoed_count = 0
+
+        ref_h: float | None = geom_baseline.ref_h if geom_baseline is not None else None
+        ref_area: float | None = geom_baseline.ref_area if geom_baseline is not None else None
+        ref_y2: float | None = geom_baseline.ref_y2 if geom_baseline is not None else None
+        if ref_h is None and last_confident_bbox is not None:
+            lbw_fb = max(1.0, last_confident_bbox[2] - last_confident_bbox[0])
+            lbh_fb = max(1.0, last_confident_bbox[3] - last_confident_bbox[1])
+            ref_h = lbh_fb
+            ref_area = lbw_fb * lbh_fb
+            ref_y2 = float(last_confident_bbox[3])
+
+        causal_spatial_valid = bool(
+            last_confident_bbox is not None
+            and (has_causal_lock or active_target_tid is not None)
+            and (
+                last_confident_pts is None
+                or (-0.1 <= (current_pts - last_confident_pts) <= 6.0)
+            )
+        )
 
         for i, (pdet, fdet, static_body_sim, tid) in enumerate(
             zip(proxy_dets, full_dets, body_sims, det_tids)
         ):
             tr = tracklets[tid]
+
+            cur_bw = max(1.0, fdet.bbox[2] - fdet.bbox[0])
+            cur_bh = max(1.0, fdet.bbox[3] - fdet.bbox[1])
+            cur_area = cur_bw * cur_bh
+            h_ratio = (cur_bh / max(1.0, ref_h)) if ref_h is not None else 1.0
+            area_ratio = (cur_area / max(1.0, ref_area)) if ref_area is not None else 1.0
+
+            # Precompute spatial continuity relative to last confident box
+            continuity_bonus = 0.0
+            dist_from_last = 0.0
+            scale_ok = True
+            within_gate = True
+            iou_with_last = 0.0
+            dt_gap_signed = 0.0
+            if last_confident_bbox is not None:
+                cx0, cy0 = _bbox_center(last_confident_bbox)
+                cx1, cy1 = _bbox_center(fdet.bbox)
+                dist_from_last = math.hypot(cx1 - cx0, cy1 - cy0)
+                continuity_bonus = max(0.0, 1.0 - (dist_from_last / diag) * 4.0) * 0.12
+                iou_with_last = _bbox_iou(fdet.bbox, last_confident_bbox)
+
+                last_bw = max(1.0, last_confident_bbox[2] - last_confident_bbox[0])
+                last_bh = max(1.0, last_confident_bbox[3] - last_confident_bbox[1])
+                scale_ratio = cur_bh / last_bh
+                scale_ok = 0.55 <= scale_ratio <= 1.85
+
+                dt_gap_signed = max(0.0, current_pts - (last_confident_pts if last_confident_pts is not None else current_pts))
+                dt_gap = max(0.05, dt_gap_signed)
+                gate_px = min(0.25 * src_w, max(1.1 * last_bw, 0.16 * src_w) * min(1.8, 1.0 + dt_gap))
+                within_gate = dist_from_last <= gate_px
+
+            # Anti-LED Jumbotron Guard A & C (must run BEFORE confirming tracklet identity!)
+            scale_jump_penalty = 0.0
+            disallow_face_lock_led = False
+            if cfg.led_guard_enabled and ref_h is not None and ref_area is not None:
+                is_scale_jump = (
+                    h_ratio >= cfg.led_scale_jump_ratio
+                    or area_ratio >= cfg.led_area_jump_ratio
+                )
+                if is_scale_jump:
+                    if iou_with_last < 0.30:
+                        vetoed_count += 1
+                        continue
+                    disallow_face_lock_led = True
+                    scale_jump_penalty = 1.8
+
+            if (
+                cfg.led_guard_enabled
+                and causal_spatial_valid
+                and ref_y2 is not None
+                and ref_h is not None
+            ):
+                floor_lift = (ref_y2 - float(fdet.bbox[3])) / max(1.0, ref_h)
+                is_elevated = floor_lift >= cfg.led_elevated_floor_ratio
+                is_big_spatial_jump = (
+                    (not within_gate)
+                    and (iou_with_last < 0.20)
+                    and (dist_from_last > max(1.35 * ref_h, cfg.led_spatial_jump_width_ratio * src_w))
+                )
+                if is_elevated and is_big_spatial_jump and (
+                    dt_gap_signed <= cfg.led_occlusion_hold_sec
+                    or h_ratio >= 1.25
+                    or float(fdet.bbox[3]) < 0.62 * src_h
+                ):
+                    vetoed_count += 1
+                    continue
 
             overlaps_any_crowd = any(
                 j != i and _bbox_iou(fdet.bbox, full_dets[j].bbox) > cfg.face_crowd_iou_threshold
@@ -1339,7 +1519,7 @@ class DualLockTracker:
                     and neg_face_sim >= 0.42
                     and neg_face_sim > (face_sim + 0.08)
                 )
-                if face_sim >= cfg.face_lock_threshold and not neg_beats_pos:
+                if face_sim >= cfg.face_lock_threshold and not neg_beats_pos and not disallow_face_lock_led:
                     tr.face_hits += 1
                     tr.face_ema = (
                         face_sim if tr.face_hits == 1 else (0.5 * face_sim + 0.5 * tr.face_ema)
@@ -1400,39 +1580,20 @@ class DualLockTracker:
 
             # Hard Veto 2: remembered impostor tracklet (unless overridden by very strong face lock)
             strong_override = (
-                face_checked and face_sim >= (cfg.face_lock_threshold + 0.08) and not neg_veto
+                face_checked
+                and face_sim >= (cfg.face_lock_threshold + 0.08)
+                and not neg_veto
+                and not disallow_face_lock_led
             )
             if tr.is_impostor_confirmed and not strong_override:
                 vetoed_count += 1
                 continue
 
-            # Continuity bonus relative to last confident box
-            continuity_bonus = 0.0
-            dist_from_last = 0.0
-            scale_ok = True
-            within_gate = True
-            iou_with_last = 0.0
-            if last_confident_bbox is not None:
-                cx0, cy0 = _bbox_center(last_confident_bbox)
-                cx1, cy1 = _bbox_center(fdet.bbox)
-                dist_from_last = math.hypot(cx1 - cx0, cy1 - cy0)
-                continuity_bonus = max(0.0, 1.0 - (dist_from_last / diag) * 4.0) * 0.12
-                iou_with_last = _bbox_iou(fdet.bbox, last_confident_bbox)
-
-                last_bw = max(1.0, last_confident_bbox[2] - last_confident_bbox[0])
-                last_bh = max(1.0, last_confident_bbox[3] - last_confident_bbox[1])
-                cur_bh = max(1.0, fdet.bbox[3] - fdet.bbox[1])
-                scale_ratio = cur_bh / last_bh
-                scale_ok = 0.55 <= scale_ratio <= 1.85
-
-                dt_gap = max(0.05, current_pts - (last_confident_pts or current_pts))
-                gate_px = min(0.25 * src_w, max(1.1 * last_bw, 0.16 * src_w) * min(1.8, 1.0 + dt_gap))
-                within_gate = dist_from_last <= gate_px
-
             face_locked = bool(
                 identity_bank.face_embeddings
                 and face_checked
                 and face_sim >= cfg.face_lock_threshold
+                and not disallow_face_lock_led
             )
 
             # Tier 1: Confirmed Face Match (ALWAYS outranks any body-only candidate!)
@@ -1446,7 +1607,7 @@ class DualLockTracker:
                     and face_sim < (cfg.face_lock_threshold + 0.04)
                 ):
                     continue
-                tier_score = 2.0 + 0.70 * face_sim + 0.30 * body_sim + continuity_bonus
+                tier_score = 2.0 + 0.70 * face_sim + 0.30 * body_sim + continuity_bonus - scale_jump_penalty
                 conf = min(1.0, 0.65 * face_sim + 0.35 * body_sim + continuity_bonus * 0.5)
             # Tier 2: Active Target Tracklet Continuation (target turned sideways/away)
             elif (
@@ -1463,7 +1624,7 @@ class DualLockTracker:
                     )
                 )
             ):
-                tier_score = 1.2 + body_sim + continuity_bonus
+                tier_score = 1.2 + body_sim + continuity_bonus - scale_jump_penalty
                 conf = min(1.0, body_sim + continuity_bonus * 0.5)
             # Tier 3: Body-only candidate strictly inside anti-teleportation gate
             else:
@@ -1478,20 +1639,55 @@ class DualLockTracker:
                         continue
                 if body_sim < cfg.body_lock_threshold:
                     continue
-                tier_score = body_sim + continuity_bonus
+                tier_score = body_sim + continuity_bonus - scale_jump_penalty
                 conf = min(1.0, body_sim + continuity_bonus * 0.5)
 
-            if tier_score > best_tier_score:
-                best_tier_score = tier_score
-                best_idx = i
-                best_conf = conf
-                best_face = face_sim
-                best_body = body_sim
-                best_face_box_full = face_box_full
+            is_distant = bool(
+                causal_spatial_valid and (not within_gate) and (iou_with_last < 0.20)
+            )
+            scale_reasonable = (ref_h is None) or (0.58 <= h_ratio <= 1.58)
+            is_local_credible = bool(
+                causal_spatial_valid
+                and (not is_distant)
+                and scale_reasonable
+                and (
+                    face_locked
+                    or (
+                        active_target_tid is not None
+                        and tid == active_target_tid
+                        and body_sim >= (cfg.body_lock_threshold - 0.12)
+                    )
+                    or body_sim >= cfg.body_lock_threshold
+                )
+            )
 
-        if best_idx is None:
+            candidates.append(
+                {
+                    "idx": i,
+                    "tier_score": tier_score,
+                    "conf": conf,
+                    "face_sim": face_sim,
+                    "body_sim": body_sim,
+                    "face_box_full": face_box_full,
+                    "is_distant": is_distant,
+                    "is_local_credible": is_local_credible,
+                }
+            )
+
+        # Anti-LED Jumbotron Guard B: Same-frame continuity priority
+        if cfg.led_guard_enabled and any(c["is_local_credible"] for c in candidates):
+            candidates = [c for c in candidates if not c["is_distant"]]
+
+        if not candidates:
             reason = "impostor_veto" if vetoed_count > 0 else "low_confidence"
             return None, 0.0, 0.0, 0.0, reason, None
+
+        winner = max(candidates, key=lambda c: c["tier_score"])
+        best_idx = int(winner["idx"])
+        best_conf = float(winner["conf"])
+        best_face = float(winner["face_sim"])
+        best_body = float(winner["body_sim"])
+        best_face_box_full = winner["face_box_full"]
 
         # Occlusion guard: if overlapping distractor weakens a non-face-locked candidate
         chosen_full = full_dets[best_idx].bbox
@@ -1742,6 +1938,11 @@ class DualLockTracker:
             last_confident_bbox: tuple[float, float, float, float] | None = None
             last_confident_pts: float | None = None
             last_confident_center: tuple[float, float] = default_center
+            has_causal_lock = False
+            geom_baseline = _TargetGeometryBaseline()
+            geom_baseline.seed_from_boxes(
+                [s.bbox for s in identity_bank.samples], src_w, src_h
+            )
             frames_since_face = max(0, int(cfg.face_check_interval))
             online_body_gallery: deque[BodyFeature] = deque(
                 maxlen=max(1, int(cfg.online_appearance_maxlen))
@@ -1750,7 +1951,7 @@ class DualLockTracker:
 
             def _flush_seg_batch(batch_items: list[object]) -> None:
                 nonlocal active_target_tid, last_confident_bbox, last_confident_pts
-                nonlocal last_confident_center, frames_since_face, online_update_counter, done_keep
+                nonlocal last_confident_center, has_causal_lock, frames_since_face, online_update_counter, done_keep
                 if not batch_items:
                     return
 
@@ -1851,6 +2052,8 @@ class DualLockTracker:
                                 force_face_check=force_face,
                                 timing=timing,
                                 online_body_gallery=online_body_gallery,
+                                geom_baseline=geom_baseline,
+                                has_causal_lock=has_causal_lock,
                             )
                         )
                         if timing.face_frames_run > face_runs_before:
@@ -1870,6 +2073,8 @@ class DualLockTracker:
                             last_confident_bbox = chosen_box
                             last_confident_pts = pts_val
                             last_confident_center = raw_center
+                            has_causal_lock = True
+                            geom_baseline.update(chosen_box)
 
                             active_tr_now = tracklet_mgr.tracklets.get(active_target_tid)
                             if (
@@ -2110,6 +2315,11 @@ class DualLockTracker:
         last_confident_center = (
             _tracking_anchor(last_confident_bbox) if last_confident_bbox else default_center
         )
+        has_causal_lock = False
+        geom_baseline = _TargetGeometryBaseline()
+        geom_baseline.seed_from_boxes(
+            [s.bbox for s in identity_bank.samples], src_w, src_h
+        )
 
         tracklet_mgr = _TrackletManager(max_age_sec=1.0)
         active_target_tid: int | None = None
@@ -2141,7 +2351,7 @@ class DualLockTracker:
         online_update_counter = 0
 
         def _flush_batch(batch_items: list[object]) -> None:
-            nonlocal active_target_tid, last_confident_bbox, last_confident_pts, last_confident_center, frames_since_face, online_update_counter
+            nonlocal active_target_tid, last_confident_bbox, last_confident_pts, last_confident_center, has_causal_lock, frames_since_face, online_update_counter
             if not batch_items:
                 return
 
@@ -2244,6 +2454,8 @@ class DualLockTracker:
                             force_face_check=force_face,
                             timing=timing,
                             online_body_gallery=online_body_gallery,
+                            geom_baseline=geom_baseline,
+                            has_causal_lock=has_causal_lock,
                         )
                     )
                     if timing.face_frames_run > face_runs_before:
@@ -2263,6 +2475,8 @@ class DualLockTracker:
                         last_confident_bbox = chosen_box
                         last_confident_pts = fdata.pts  # type: ignore[attr-defined]
                         last_confident_center = raw_center
+                        has_causal_lock = True
+                        geom_baseline.update(chosen_box)
 
                         # Maintain short-term online appearance memory only on clean isolated frames
                         active_tr_now = tracklet_mgr.tracklets.get(active_target_tid)
@@ -2430,3 +2644,547 @@ class DualLockTracker:
             )
 
         return result
+
+    def relock_and_retrack(
+        self,
+        video_path: str | Path,
+        track_result: TrackResult,
+        identity_bank: IdentityBank | None,
+        frame_index: int,
+        frame_bgr: np.ndarray,
+        selected_center: tuple[float, float],
+        selected_bbox: tuple[float, float, float, float] | None = None,
+        frame_detections: Sequence[PersonDetection] | None = None,
+        mode: str = "forward",
+        lookback_sec: float = 2.0,
+        progress_callback: Callable[[int, int], None] | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> tuple[TrackResult, IdentityBank]:
+        """Enrich IdentityBank at frame_index and re-track the affected segment in-place."""
+        frames = track_result.frames
+        bank = identity_bank if identity_bank is not None else IdentityBank()
+        if not frames:
+            return track_result, bank
+
+        idx = max(0, min(len(frames) - 1, int(frame_index)))
+        if frames[idx].state == "untracked_disabled":
+            return track_result, bank
+
+        meta = track_result.video_meta
+        src_w = max(1, int(meta.width))
+        src_h = max(1, int(meta.height))
+        fps = float(meta.fps if meta.fps and meta.fps > 1e-3 else 30.0)
+        cfg = self.config
+        stride = resolve_detect_stride(fps, cfg.detect_stride)
+        anchor_full = (
+            max(0.0, min(float(src_w - 1), float(selected_center[0]))),
+            max(0.0, min(float(src_h - 1), float(selected_center[1]))),
+        )
+
+        # Build full-res seed bounding box (clamp provided box or synthesize from median height)
+        def _clamp_box(box: Sequence[float]) -> tuple[float, float, float, float]:
+            bx1 = max(0.0, min(float(src_w - 1), float(box[0])))
+            by1 = max(0.0, min(float(src_h - 1), float(box[1])))
+            bx2 = max(bx1 + 2.0, min(float(src_w), float(box[2])))
+            by2 = max(by1 + 2.0, min(float(src_h), float(box[3])))
+            return (bx1, by1, bx2, by2)
+
+        if selected_bbox is not None:
+            seed_bbox_full = _clamp_box(selected_bbox)
+        else:
+            valid_ws = [
+                f.bbox[2] - f.bbox[0]
+                for f in frames
+                if f.bbox is not None and (f.bbox[2] - f.bbox[0]) > 4.0
+            ]
+            valid_hs = [
+                f.bbox[3] - f.bbox[1]
+                for f in frames
+                if f.bbox is not None and (f.bbox[3] - f.bbox[1]) > 4.0
+            ]
+            est_w = float(np.median(valid_ws)) if valid_ws else (0.14 * src_w)
+            est_h = float(np.median(valid_hs)) if valid_hs else (0.45 * src_h)
+            seed_bbox_full = _clamp_box(
+                (
+                    anchor_full[0] - 0.5 * est_w,
+                    anchor_full[1] - 0.42 * est_h,
+                    anchor_full[0] + 0.5 * est_w,
+                    anchor_full[1] + 0.58 * est_h,
+                )
+            )
+
+        # Map video_meta full-res boxes into frame_bgr pixel coords safely
+        fh, fw = frame_bgr.shape[:2]
+        fx_scale = fw / float(src_w)
+        fy_scale = fh / float(src_h)
+
+        def _to_img_box(box: Sequence[float]) -> tuple[float, float, float, float]:
+            ix1 = max(0.0, min(float(fw - 1), float(box[0]) * fx_scale))
+            iy1 = max(0.0, min(float(fh - 1), float(box[1]) * fy_scale))
+            ix2 = max(ix1 + 1.0, min(float(fw), float(box[2]) * fx_scale))
+            iy2 = max(iy1 + 1.0, min(float(fh), float(box[3]) * fy_scale))
+            return (ix1, iy1, ix2, iy2)
+
+        # 1) Enrich IdentityBank with new angle/lighting positive sample + negative distractors
+        face_ext = self._get_face_extractor()
+        crop_box_img = _to_img_box(seed_bbox_full)
+        bank.add_sample(
+            frame_bgr,
+            crop_box_img,
+            timestamp=frames[idx].pts,
+            angle_label="relock",
+            face_extractor=face_ext,
+            reid_extractor=self.reid,
+        )
+        anchor_body_feat: BodyFeature | None = None
+        if self.reid is not None:
+            try:
+                feats = self.reid.extract(frame_bgr, [crop_box_img])
+                if feats and float(np.linalg.norm(feats[0].deep_embedding)) > 0.0:
+                    anchor_body_feat = BodyFeature(
+                        deep_embedding=_l2_normalize(feats[0].deep_embedding),
+                        color_descriptor=_l2_normalize(feats[0].color_descriptor),
+                    )
+            except Exception:
+                anchor_body_feat = None
+
+        if frame_detections:
+            for other in frame_detections:
+                if _bbox_iou(seed_bbox_full, other.bbox) < 0.20:
+                    other_img_box = _to_img_box(other.bbox)
+                    if face_ext is not None:
+                        bank.add_negative_face(frame_bgr, other_img_box, face_ext)
+                    if self.reid is not None:
+                        bank.add_negative_body(frame_bgr, other_img_box, self.reid)
+
+        # 2) Determine contiguous active segment [seg_lo .. seg_hi] (never cross disabled gaps)
+        seg_lo = idx
+        while seg_lo > 0 and frames[seg_lo - 1].state != "untracked_disabled":
+            seg_lo -= 1
+        seg_hi = idx
+        while seg_hi + 1 < len(frames) and frames[seg_hi + 1].state != "untracked_disabled":
+            seg_hi += 1
+
+        tol_frames = max(1, int(round(0.5 * fps)))
+        matched_warn: WarningMarker | None = None
+        for w in track_result.warnings:
+            if (w.start_frame - tol_frames) <= idx <= (w.end_frame + tol_frames):
+                matched_warn = w
+                break
+
+        if matched_warn is not None:
+            backward_start = max(seg_lo, min(idx, int(matched_warn.start_frame)))
+        else:
+            backward_start = idx
+            max_lookback = max(0, int(round(max(0.0, float(lookback_sec)) * fps)))
+            probe_i = idx - 1
+            while (
+                probe_i >= seg_lo
+                and (idx - probe_i) <= max_lookback
+                and frames[probe_i].state in ("occluded", "bridged")
+            ):
+                backward_start = probe_i
+                probe_i -= 1
+
+        if mode == "local_warning":
+            if matched_warn is not None:
+                forward_end = min(seg_hi, max(idx, int(matched_warn.end_frame) + int(round(1.0 * fps))))
+            else:
+                forward_end = min(seg_hi, idx + int(round(2.0 * fps)))
+        else:
+            forward_end = seg_hi
+            for k in range(idx + 1, seg_hi + 1):
+                if frames[k].state == "locked_manual":
+                    forward_end = k - 1
+                    break
+
+        # 3) Real AI forward re-tracking over [idx .. forward_end]
+        fwd_frames: list[TrackFrame] = []
+        fwd_detect_flags: list[bool] = []
+        fwd_occ_reasons: list[str] = []
+        fwd_warnings: list[WarningMarker] = []
+
+        if forward_end >= idx:
+            batch_size = max(1, int(cfg.batch_size))
+            effective_hw_decode = bool(cfg.use_hw_decode and safe_cuda_available()[0])
+            total_fwd = max(1, forward_end - idx + 1)
+            done_fwd = 0
+            timing = TrackingTiming()
+
+            tracklet_mgr = _TrackletManager(max_age_sec=1.0)
+            seed_area = max(
+                1.0,
+                (seed_bbox_full[2] - seed_bbox_full[0]) * (seed_bbox_full[3] - seed_bbox_full[1]),
+            )
+            seed_tids = tracklet_mgr.update(
+                [PersonDetection(det_id=0, bbox=seed_bbox_full, confidence=1.0, area=seed_area)],
+                frames[idx].pts,
+                src_w,
+                src_h,
+            )
+            seed_tid = seed_tids[0]
+            seed_tr = tracklet_mgr.tracklets[seed_tid]
+            seed_tr.is_target_confirmed = True
+            seed_tr.face_hits = 2
+            seed_tr.is_impostor_confirmed = False
+
+            active_target_tid: int | None = seed_tid
+            last_confident_bbox: tuple[float, float, float, float] | None = seed_bbox_full
+            last_confident_pts: float | None = frames[idx].pts
+            last_confident_center: tuple[float, float] = anchor_full
+            has_causal_lock = True
+            geom_baseline = _TargetGeometryBaseline()
+            geom_baseline.seed_from_boxes([seed_bbox_full], src_w, src_h)
+            frames_since_face = max(0, int(cfg.face_check_interval))
+            online_body_gallery: deque[BodyFeature] = deque(
+                maxlen=max(1, int(cfg.online_appearance_maxlen))
+            )
+            if anchor_body_feat is not None:
+                online_body_gallery.append(anchor_body_feat)
+            online_update_counter = 0
+
+            def _flush_fwd_batch(batch_items: list[object]) -> None:
+                nonlocal active_target_tid, last_confident_bbox, last_confident_pts
+                nonlocal last_confident_center, has_causal_lock, frames_since_face, online_update_counter, done_fwd
+                if not batch_items:
+                    return
+
+                det_positions: list[int] = []
+                proxy_bgrs: list[np.ndarray] = []
+                for pos, fdata in enumerate(batch_items):
+                    if fdata.bgr is not None:  # type: ignore[attr-defined]
+                        det_positions.append(pos)
+                        proxy_bgrs.append(fdata.bgr)  # type: ignore[attr-defined]
+
+                batch_dets: list[list[PersonDetection]] = []
+                batch_body_feats: list[list[BodyFeature]] = []
+                if proxy_bgrs:
+                    if hasattr(self.detector, "detect_batch"):
+                        batch_dets = self.detector.detect_batch(
+                            proxy_bgrs, conf=cfg.yolo_conf, scale_to=None
+                        )
+                    else:
+                        batch_dets = [
+                            self.detector.detect(pb, conf=cfg.yolo_conf, scale_to=None)
+                            for pb in proxy_bgrs
+                        ]
+                    boxes_per_frame = [[d.bbox for d in dets] for dets in batch_dets]
+                    if hasattr(self.reid, "extract_batch"):
+                        batch_body_feats = self.reid.extract_batch(proxy_bgrs, boxes_per_frame)
+                    else:
+                        batch_body_feats = [
+                            self.reid.extract(pb, boxes)
+                            for pb, boxes in zip(proxy_bgrs, boxes_per_frame)
+                        ]
+
+                det_lookup = {pos: det_idx for det_idx, pos in enumerate(det_positions)}
+
+                for pos, fdata in enumerate(batch_items):
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise InterruptedError("Re-lock cancelled by user")
+
+                    pts_val = float(fdata.pts)  # type: ignore[attr-defined]
+                    if pos not in det_lookup:
+                        fwd_frames.append(
+                            TrackFrame(
+                                frame_index=len(fwd_frames),
+                                pts=pts_val,
+                                raw_center=last_confident_center,
+                                smoothed_center=last_confident_center,
+                                bbox=None,
+                                state="pending_interp",
+                                confidence=0.0,
+                                face_similarity=0.0,
+                                body_similarity=0.0,
+                            )
+                        )
+                        fwd_detect_flags.append(False)
+                        fwd_occ_reasons.append("")
+                    else:
+                        d_idx = det_lookup[pos]
+                        proxy_bgr = proxy_bgrs[d_idx]
+                        proxy_dets = batch_dets[d_idx]
+                        body_feats = batch_body_feats[d_idx]
+
+                        ph, pw = proxy_bgr.shape[:2]
+                        sx = src_w / float(max(1, pw))
+                        sy = src_h / float(max(1, ph))
+                        full_dets = [
+                            PersonDetection(
+                                det_id=d.det_id,
+                                bbox=(d.bbox[0] * sx, d.bbox[1] * sy, d.bbox[2] * sx, d.bbox[3] * sy),
+                                confidence=d.confidence,
+                                area=d.area * sx * sy,
+                            )
+                            for d in proxy_dets
+                        ]
+
+                        det_tids = tracklet_mgr.update(full_dets, pts_val, src_w, src_h)
+                        face_runs_before = timing.face_frames_run
+                        face_crops_before = timing.face_crops_run
+                        force_face = frames_since_face >= max(1, int(cfg.face_check_interval))
+                        best_idx, score, face_sim, body_sim, status, face_box_full = (
+                            self._score_candidates(
+                                proxy_bgr=proxy_bgr,
+                                proxy_dets=proxy_dets,
+                                full_dets=full_dets,
+                                det_tids=det_tids,
+                                tracklets=tracklet_mgr.tracklets,
+                                active_target_tid=active_target_tid,
+                                identity_bank=bank,
+                                last_confident_bbox=last_confident_bbox,
+                                last_confident_pts=last_confident_pts,
+                                current_pts=pts_val,
+                                src_w=src_w,
+                                src_h=src_h,
+                                body_feats=body_feats,
+                                force_face_check=force_face,
+                                timing=timing,
+                                online_body_gallery=online_body_gallery,
+                                geom_baseline=geom_baseline,
+                                has_causal_lock=has_causal_lock,
+                            )
+                        )
+                        if timing.face_frames_run > face_runs_before:
+                            crops_delta = timing.face_crops_run - face_crops_before
+                            if crops_delta == 1 and face_sim == 0.0:
+                                frames_since_face = max(0, int(cfg.face_check_interval) - 3)
+                            else:
+                                frames_since_face = 0
+                        else:
+                            frames_since_face += 1
+
+                        if best_idx is not None:
+                            prev_conf_bbox = last_confident_bbox
+                            chosen_box = full_dets[best_idx].bbox
+                            active_target_tid = det_tids[best_idx]
+                            raw_center = _tracking_anchor(chosen_box, face_box_full)
+                            last_confident_bbox = chosen_box
+                            last_confident_pts = pts_val
+                            last_confident_center = raw_center
+                            has_causal_lock = True
+                            geom_baseline.update(chosen_box)
+
+                            active_tr_now = tracklet_mgr.tracklets.get(active_target_tid)
+                            if (
+                                bank.face_embeddings
+                                and active_tr_now is not None
+                                and active_tr_now.is_target_confirmed
+                                and not active_tr_now.is_impostor_confirmed
+                            ):
+                                isolated_now = not any(
+                                    j != best_idx and _bbox_iou(chosen_box, full_dets[j].bbox) > 0.10
+                                    for j in range(len(full_dets))
+                                )
+                                if isolated_now:
+                                    prev_iou = (
+                                        _bbox_iou(chosen_box, prev_conf_bbox)
+                                        if prev_conf_bbox is not None
+                                        else 0.0
+                                    )
+                                    clean_lock = status == "locked_face" or (
+                                        status == "locked_body" and body_sim >= 0.65 and prev_iou >= 0.45
+                                    )
+                                    if clean_lock:
+                                        online_update_counter += 1
+                                        interval = max(1, int(cfg.online_appearance_update_interval))
+                                        if not online_body_gallery or (
+                                            online_update_counter % interval == 0
+                                        ):
+                                            online_body_gallery.append(body_feats[best_idx])
+
+                            fwd_frames.append(
+                                TrackFrame(
+                                    frame_index=len(fwd_frames),
+                                    pts=pts_val,
+                                    raw_center=raw_center,
+                                    smoothed_center=raw_center,
+                                    bbox=chosen_box,
+                                    state=status,
+                                    confidence=score,
+                                    face_similarity=face_sim,
+                                    body_similarity=body_sim,
+                                )
+                            )
+                            fwd_occ_reasons.append("")
+                        else:
+                            if (
+                                status == "impostor_veto"
+                                and active_target_tid is not None
+                                and (tr_chk := tracklet_mgr.tracklets.get(active_target_tid)) is not None
+                                and tr_chk.is_impostor_confirmed
+                            ):
+                                online_body_gallery.clear()
+                                active_target_tid = None
+                            fwd_frames.append(
+                                TrackFrame(
+                                    frame_index=len(fwd_frames),
+                                    pts=pts_val,
+                                    raw_center=last_confident_center,
+                                    smoothed_center=last_confident_center,
+                                    bbox=None,
+                                    state="occluded",
+                                    confidence=score,
+                                    face_similarity=face_sim,
+                                    body_similarity=body_sim,
+                                )
+                            )
+                            fwd_occ_reasons.append(status)
+                        fwd_detect_flags.append(True)
+
+                    done_fwd += 1
+                    if progress_callback is not None:
+                        progress_callback(min(done_fwd, total_fwd), total_fwd)
+
+            start_t = float(frames[idx].pts)
+            end_t = float(frames[forward_end].pts) + 0.5 / fps
+            with FFmpegProxyReader(
+                video_path,
+                proxy_max_dim=cfg.proxy_max_dim,
+                decode_stride=stride,
+                start_time=start_t,
+                end_time=end_t,
+                use_hw_decode=effective_hw_decode,
+            ) as reader:
+                frame_iter = reader.iter_frames(verbose=cfg.verbose)
+                batch_items: list[object] = []
+                batch_detect_cnt = 0
+
+                while True:
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise InterruptedError("Re-lock cancelled by user")
+                    try:
+                        fdata = next(frame_iter)
+                    except StopIteration:
+                        break
+                    batch_items.append(fdata)
+                    if fdata.bgr is not None:
+                        batch_detect_cnt += 1
+                        if batch_detect_cnt >= batch_size:
+                            _flush_fwd_batch(batch_items)
+                            batch_items.clear()
+                            batch_detect_cnt = 0
+                if batch_items:
+                    _flush_fwd_batch(batch_items)
+                    batch_items.clear()
+
+            if fwd_frames:
+                self._interpolate_strided_frames(fwd_frames, fwd_detect_flags, fwd_occ_reasons)
+                fwd_warnings = self._bridge_occlusions(fwd_frames, fwd_occ_reasons)
+
+        # 4) Write back manual anchor at idx
+        manual_bbox = _clamp_box(selected_bbox) if selected_bbox is not None else None
+        if manual_bbox is None and fwd_frames and fwd_frames[0].bbox is not None:
+            fb0 = fwd_frames[0].bbox
+            if _bbox_iou(seed_bbox_full, fb0) >= 0.35:
+                manual_bbox = fb0
+        frames[idx].raw_center = anchor_full
+        frames[idx].bbox = manual_bbox
+        frames[idx].state = "locked_manual"
+        frames[idx].confidence = 1.0
+
+        # 5) Write back forward re-tracked frames via monotonic nearest-PTS matching
+        if fwd_frames and forward_end > idx:
+            m = 0
+            n_fwd = len(fwd_frames)
+            for k in range(idx + 1, forward_end + 1):
+                target_pts = frames[k].pts
+                while (
+                    m + 1 < n_fwd
+                    and abs(fwd_frames[m + 1].pts - target_pts)
+                    <= abs(fwd_frames[m].pts - target_pts)
+                ):
+                    m += 1
+                mf = fwd_frames[m]
+                frames[k].raw_center = mf.raw_center
+                frames[k].bbox = None if mf.state in ("occluded", "bridged") else mf.bbox
+                frames[k].state = mf.state
+                frames[k].confidence = mf.confidence
+                frames[k].face_similarity = mf.face_similarity
+                frames[k].body_similarity = mf.body_similarity
+
+        # 6) Backward repair [backward_start .. idx - 1] (clear stale distractor bboxes!)
+        if backward_start < idx:
+            left_idx = backward_start - 1
+            has_left_good = (
+                left_idx >= seg_lo
+                and frames[left_idx].state not in ("occluded", "bridged", "untracked_disabled")
+            )
+            if has_left_good:
+                p0 = frames[left_idx].raw_center
+                b0 = frames[left_idx].bbox
+                t0 = frames[left_idx].pts
+                span = max(1e-6, frames[idx].pts - t0)
+                for k in range(backward_start, idx):
+                    if frames[k].state == "locked_manual":
+                        continue
+                    u = max(0.0, min(1.0, (frames[k].pts - t0) / span))
+                    s = u * u * (3.0 - 2.0 * u)
+                    frames[k].raw_center = (
+                        p0[0] + (anchor_full[0] - p0[0]) * s,
+                        p0[1] + (anchor_full[1] - p0[1]) * s,
+                    )
+                    frames[k].state = "bridged"
+                    if b0 is not None and manual_bbox is not None:
+                        frames[k].bbox = tuple(
+                            b0[c] + (manual_bbox[c] - b0[c]) * s for c in range(4)
+                        )  # type: ignore[assignment]
+                    else:
+                        frames[k].bbox = None
+            else:
+                for k in range(backward_start, idx):
+                    if frames[k].state == "locked_manual":
+                        continue
+                    frames[k].raw_center = anchor_full
+                    frames[k].state = "bridged"
+                    frames[k].bbox = None
+
+        # 7) Rebuild WarningMarker list accurately for [backward_start .. forward_end]
+        rebuilt_warnings = [
+            w
+            for w in track_result.warnings
+            if w.end_frame < backward_start or w.start_frame > forward_end
+        ]
+
+        def _nearest_global_idx(pts_query: float) -> int:
+            lo = idx + 1
+            hi = forward_end
+            if lo >= hi:
+                return min(max(lo, 0), len(frames) - 1)
+            while lo < hi:
+                mid = (lo + hi) // 2
+                if frames[mid].pts < pts_query:
+                    lo = mid + 1
+                else:
+                    hi = mid
+            if lo > (idx + 1) and abs(frames[lo - 1].pts - pts_query) <= abs(frames[lo].pts - pts_query):
+                return lo - 1
+            return lo
+
+        if forward_end > idx:
+            manual_pts = frames[idx].pts
+            for fw in fwd_warnings:
+                if fw.end_pts <= manual_pts + 0.5 / fps:
+                    continue
+                g_start = _nearest_global_idx(max(fw.start_pts, frames[idx + 1].pts))
+                g_end = _nearest_global_idx(fw.end_pts)
+                if g_end < idx + 1 or g_end < g_start:
+                    continue
+                sp = frames[g_start].pts
+                ep = frames[g_end].pts
+                rebuilt_warnings.append(
+                    WarningMarker(
+                        start_frame=g_start,
+                        end_frame=g_end,
+                        start_pts=sp,
+                        end_pts=ep,
+                        duration=max(0.0, ep - sp),
+                        reason=fw.reason,
+                        min_confidence=fw.min_confidence,
+                    )
+                )
+
+        rebuilt_warnings.sort(key=lambda w: (w.start_frame, w.end_frame))
+        track_result.warnings = rebuilt_warnings
+        recompute_smoothing(track_result)
+        return track_result, bank

@@ -54,8 +54,14 @@ from core.paths import (
     resolve_asset,
     safe_cuda_available,
 )
-from core.sampler import SampledKeyframe, YOLOPersonDetector
-from core.segments import ExportMode, SegmentPlan
+from core.sampler import IdentityBank, SampledKeyframe, YOLOPersonDetector
+from core.segments import (
+    ExportMode,
+    SegmentPlan,
+    TransitionType,
+    clamp_transition_duration,
+)
+from core.smart_cut import SmartCutSuggestion, analyze_track_for_smart_cuts
 from core.tracker import (
     TrackResult,
     recompute_smoothing,
@@ -89,12 +95,22 @@ from ui.i18n import (
 )
 from ui.inspector_panel import InspectorPanel
 from ui.preset_io import StudioPreset
-from ui.preview_canvas import PreviewCanvas
+from ui.preview_canvas import (
+    PreviewCanvas,
+    PreviewTransitionEffect,
+    evaluate_preview_dip,
+)
 from ui.relock_dialog import ReLockDialog
 from ui.target_picker_dialog import TargetPickerDialog
 from ui.timeline_bar import TimelineBar
 from ui.undo_manager import StudioUndoManager
-from ui.workers import EncoderProbeWorker, ExportWorker, KeyframeExtractWorker, PreviewProxyWorker
+from ui.workers import (
+    EncoderProbeWorker,
+    ExportWorker,
+    KeyframeExtractWorker,
+    PreviewProxyWorker,
+    RelockTrackWorker,
+)
 
 _VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".avi", ".webm", ".m4v", ".ts", ".mts"}
 
@@ -114,10 +130,12 @@ class MainWindow(QMainWindow):
         self.video_path: str | None = None
         self.video_meta: VideoMetadata | None = None
         self.track_result: TrackResult | None = None
+        self.identity_bank: IdentityBank | None = None
         self.stabilization_states: list[str] = []
         self.keyframes: list[SampledKeyframe] = []
         self._keyframes_keep_ranges: list[tuple[float, float]] | None = None
         self.segment_plan: SegmentPlan | None = None
+        self._smart_cut_suggestion: SmartCutSuggestion | None = None
         self.detector: YOLOPersonDetector | None = None
 
         self._proxy_reader: VideoReader | None = None
@@ -133,6 +151,7 @@ class MainWindow(QMainWindow):
 
         self._extract_worker: KeyframeExtractWorker | None = None
         self._export_worker: ExportWorker | None = None
+        self._relock_worker: RelockTrackWorker | None = None
         self._probe_worker: EncoderProbeWorker | None = None
         self._proxy_worker: PreviewProxyWorker | None = None
         self._preview_proxy_path: str | None = None
@@ -140,6 +159,10 @@ class MainWindow(QMainWindow):
         self._encoder_caps: dict[str, bool] | None = None
         self._last_hist_update_t: float = 0.0
         self._applying_rec_res: bool = False
+        self._play_seg_id: str | None = None
+        self._dissolve_from_bgr: np.ndarray | None = None
+        self._dissolve_start_pts: float = 0.0
+        self._dissolve_dur: float = 0.0
 
         self._undo_mgr = StudioUndoManager(max_steps=60)
         self._restoring_undo: bool = False
@@ -172,6 +195,13 @@ class MainWindow(QMainWindow):
         if initial_video:
             QTimer.singleShot(150, lambda: self.load_video(initial_video))
 
+    @staticmethod
+    def _make_topbar_divider() -> QFrame:
+        div = QFrame()
+        div.setObjectName("TopBarDivider")
+        div.setFixedSize(1, 18)
+        return div
+
     def _build_ui(self) -> None:
         central = QWidget()
         self.setCentralWidget(central)
@@ -195,6 +225,8 @@ class MainWindow(QMainWindow):
         self.btn_pick_target = QPushButton()
         self.btn_pick_target.setEnabled(False)
         tl.addWidget(self.btn_pick_target)
+
+        tl.addWidget(self._make_topbar_divider())
 
         self.lbl_aspect = QLabel()
         tl.addWidget(self.lbl_aspect)
@@ -232,19 +264,27 @@ class MainWindow(QMainWindow):
         self.lbl_top_custom_ratio.hide()
         tl.addWidget(self.lbl_top_custom_ratio)
 
+        tl.addWidget(self._make_topbar_divider())
+
         self.btn_save_preset = QPushButton()
+        self.btn_save_preset.setObjectName("GhostButton")
         self.btn_load_preset = QPushButton()
+        self.btn_load_preset.setObjectName("GhostButton")
         self.btn_undo = QPushButton("↶")
-        self.btn_undo.setFixedWidth(32)
+        self.btn_undo.setObjectName("GhostButton")
+        self.btn_undo.setFixedWidth(30)
         self.btn_undo.setEnabled(False)
         self.btn_redo = QPushButton("↷")
-        self.btn_redo.setFixedWidth(32)
+        self.btn_redo.setObjectName("GhostButton")
+        self.btn_redo.setFixedWidth(30)
         self.btn_redo.setEnabled(False)
         self.btn_about = QPushButton()
+        self.btn_about.setObjectName("GhostButton")
         tl.addWidget(self.btn_save_preset)
         tl.addWidget(self.btn_load_preset)
         tl.addWidget(self.btn_undo)
         tl.addWidget(self.btn_redo)
+        tl.addWidget(self._make_topbar_divider())
         tl.addWidget(self.btn_about)
 
         self.lbl_language = QLabel()
@@ -434,6 +474,10 @@ class MainWindow(QMainWindow):
         self.inspector.segment_reset_requested.connect(self._on_segment_reset_requested)
         self.inspector.transition_changed.connect(self._on_transition_changed)
         self.inspector.export_mode_changed.connect(self._on_export_mode_changed)
+        self.inspector.smart_cut_params_changed.connect(
+            lambda: self._refresh_smart_cut_suggestion(show_toast=False)
+        )
+        self.inspector.smart_cut_apply_requested.connect(self._on_apply_smart_cut)
         self.inspector.pick_target_from_trim_requested.connect(
             lambda: self._open_target_picker(use_segments=True)
         )
@@ -592,12 +636,18 @@ class MainWindow(QMainWindow):
             return
 
         self._stop_playback()
+        if self._relock_worker is not None:
+            self._relock_worker.request_cancel()
+            self._relock_worker.wait()
+            self._relock_worker = None
         self._cleanup_preview_proxy()
         self._close_proxy_reader()
         self._frame_cache.clear()
         self._hires_cache = None
         self._last_played_frame = None
         self.track_result = None
+        self.identity_bank = None
+        self._smart_cut_suggestion = None
         self.stabilization_states = []
         self.keyframes = []
         self._keyframes_keep_ranges = None
@@ -623,6 +673,7 @@ class MainWindow(QMainWindow):
         self.preview.set_proxy_state("idle")
         self.preview.set_audio_available(bool(meta.has_audio))
         self.timeline.set_track_result(None, meta.frame_count_estimate, meta.fps)
+        self.inspector.set_smart_cut_suggestion(None, has_track=False)
         self._sync_segment_ui()
         self._refresh_smart_recommendation(apply_now=self.inspector.chk_auto_apply_rec.isChecked())
         self._sync_export_context()
@@ -669,9 +720,11 @@ class MainWindow(QMainWindow):
             if fail_toast_key:
                 self.preview.show_warning_toast(tr(fail_toast_key), duration_ms=2600)
             return
+        self._clear_preview_transition_state()
         self._sync_segment_ui()
         self._sync_export_context()
         self._commit_undo_snapshot(undo_label)
+        self._render_current_frame()
 
     def _on_trim_set_in(self) -> None:
         if self.segment_plan is None or self.video_meta is None:
@@ -735,8 +788,11 @@ class MainWindow(QMainWindow):
         if self.segment_plan is None:
             return
         if self.segment_plan.set_transition(trans_type, duration_sec):
+            self._clear_preview_transition_state()
             self._sync_export_context()
             self._schedule_undo_snapshot("trim_transition")
+            if not self._is_playing:
+                self._render_current_frame()
 
     def _on_export_mode_changed(self, mode_str: str) -> None:
         if self.segment_plan is None:
@@ -983,6 +1039,7 @@ class MainWindow(QMainWindow):
             self.keyframes = dlg.keyframes
             self._keyframes_keep_ranges = dlg.active_keep_ranges()
             self.detector = dlg.detector
+            self.identity_bank = dlg.identity_bank
             self.apply_track_result(dlg.track_result)
         else:
             if dlg.keyframes:
@@ -1017,7 +1074,57 @@ class MainWindow(QMainWindow):
         self.btn_export.setEnabled(True)
         self._sync_segment_ui()
         self._sync_export_context()
+        self._refresh_smart_cut_suggestion(show_toast=True)
         self.seek_to_frame(0)
+
+    def _refresh_smart_cut_suggestion(self, show_toast: bool = False) -> None:
+        if self.track_result is None:
+            self._smart_cut_suggestion = None
+            self.inspector.set_smart_cut_suggestion(None, has_track=False)
+            return
+        sugg = analyze_track_for_smart_cuts(
+            self.track_result,
+            params=self.inspector.get_smart_cut_params(),
+            base_plan=self.segment_plan,
+        )
+        self._smart_cut_suggestion = sugg
+        self.inspector.set_smart_cut_suggestion(sugg, has_track=True)
+        if show_toast and sugg.has_suggestion:
+            mins = int(sugg.total_missing_sec // 60)
+            rem = int(round(sugg.total_missing_sec - mins * 60))
+            if rem >= 60:
+                mins += 1
+                rem -= 60
+            self.preview.show_warning_toast(
+                tr(
+                    "toast.smart_cut_detected",
+                    gaps=len(sugg.missing_ranges),
+                    missing=f"{mins}:{rem:02d}",
+                    keep=len(sugg.keep_ranges),
+                ),
+                duration_ms=4800,
+            )
+
+    def _on_apply_smart_cut(self) -> None:
+        sugg = self._smart_cut_suggestion
+        if sugg is None or not sugg.has_suggestion:
+            return
+        new_plan = SegmentPlan.from_dict(
+            sugg.suggested_plan.to_dict(),
+            duration_fallback=self.video_meta.duration if self.video_meta else sugg.duration_sec,
+        )
+        if self.segment_plan is not None:
+            new_plan.transition_type = self.segment_plan.transition_type
+            new_plan.transition_duration_sec = self.segment_plan.transition_duration_sec
+            new_plan.export_mode = self.segment_plan.export_mode
+        self.segment_plan = new_plan
+        self._sync_segment_ui()
+        self._sync_export_context()
+        self._commit_undo_snapshot("smart_cut_apply")
+        self.preview.show_warning_toast(
+            tr("toast.smart_cut_applied", n=len(new_plan.enabled_segments())),
+            duration_ms=3000,
+        )
 
     def _recompute_trajectory(self) -> None:
         if self.track_result is None:
@@ -1221,6 +1328,88 @@ class MainWindow(QMainWindow):
             return (self.video_meta.width * 0.5, self.video_meta.height * 0.5), "untracked"
         return (0.0, 0.0), ""
 
+    def _tracking_status_for_frame(self, idx: int) -> str:
+        """Map frame tracking & stabilization state to minimal pill status."""
+        if self.track_result is None or not self.track_result.frames:
+            return ""
+        clamped = max(0, min(len(self.track_result.frames) - 1, idx))
+        st = self.track_result.frames[clamped].state
+        if st == "untracked_disabled":
+            return ""
+        if st in ("occluded", "bridged"):
+            return "lost"
+        if 0 <= clamped < len(self.stabilization_states):
+            stab = self.stabilization_states[clamped]
+            if stab == "LOCKED":
+                return "locked"
+            if stab == "FOLLOWING":
+                return "following"
+        if st in ("locked_face", "locked_body", "locked_manual", "interpolated"):
+            return "locked"
+        return ""
+
+    def _clear_preview_transition_state(self) -> None:
+        self._play_seg_id = None
+        self._dissolve_from_bgr = None
+        self._dissolve_start_pts = 0.0
+        self._dissolve_dur = 0.0
+
+    def _capture_dissolve_tail(self, prev_seg_id: str | None, next_pts: float) -> None:
+        plan = self.segment_plan
+        if (
+            plan is None
+            or plan.export_mode != ExportMode.MERGE
+            or plan.transition_type != TransitionType.CROSS_DISSOLVE
+        ):
+            return
+        tail = self.preview.last_clean_graded_bgr
+        if tail is None:
+            return
+        enabled = plan.enabled_segments()
+        if len(enabled) < 2:
+            return
+        next_idx = -1
+        for i, seg in enumerate(enabled):
+            if seg.start_sec - 0.05 <= next_pts <= seg.end_sec + 0.05:
+                next_idx = i
+                break
+        if next_idx <= 0:
+            return
+        prev_seg = enabled[next_idx - 1]
+        if prev_seg_id is not None and prev_seg.seg_id != prev_seg_id:
+            return
+        d = clamp_transition_duration(
+            plan.transition_duration_sec, prev_seg.duration_sec, enabled[next_idx].duration_sec
+        )
+        if d <= 1e-4:
+            return
+        self._dissolve_from_bgr = tail.copy()
+        self._dissolve_start_pts = float(next_pts)
+        self._dissolve_dur = float(d)
+
+    def _compute_preview_transition(
+        self, pts: float, is_playing: bool
+    ) -> tuple[PreviewTransitionEffect | None, np.ndarray | None]:
+        plan = self.segment_plan
+        if plan is None or plan.export_mode != ExportMode.MERGE:
+            return None, None
+        if plan.transition_type in (TransitionType.DIP_BLACK, TransitionType.DIP_WHITE):
+            eff = evaluate_preview_dip(plan, pts)
+            return (eff if eff.kind != "none" else None), None
+        if (
+            plan.transition_type == TransitionType.CROSS_DISSOLVE
+            and is_playing
+            and self._dissolve_from_bgr is not None
+            and self._dissolve_dur > 1e-4
+        ):
+            elapsed = float(pts) - self._dissolve_start_pts
+            if 0.0 <= elapsed < self._dissolve_dur:
+                w = max(0.0, min(1.0, elapsed / self._dissolve_dur))
+                return PreviewTransitionEffect("cross_dissolve", w), self._dissolve_from_bgr
+            self._dissolve_from_bgr = None
+            self._dissolve_dur = 0.0
+        return None, None
+
     def _cache_put(self, idx: int, pts: float, bgr: np.ndarray) -> None:
         if idx in self._frame_cache:
             self._frame_cache.move_to_end(idx)
@@ -1280,6 +1469,7 @@ class MainWindow(QMainWindow):
             )
         except Exception:
             pass
+        trans_eff, diss_bgr = self._compute_preview_transition(pts, is_playing=False)
         self.preview.render_frame(
             source_bgr=bgr,
             src_full_w=self.video_meta.width,
@@ -1291,6 +1481,9 @@ class MainWindow(QMainWindow):
             frame_state=state,
             proxy_max_dim_override=1080 if want_hires else 720,
             is_playing=False,
+            transition_effect=trans_eff,
+            dissolve_from_bgr=diss_bgr,
+            tracking_status=self._tracking_status_for_frame(idx),
         )
         self.inspector.update_scope(self.preview.last_graded_bgr)
         self._last_hist_update_t = time.perf_counter()
@@ -1308,6 +1501,8 @@ class MainWindow(QMainWindow):
         self.inspector.refresh_trim_active_playhead(cur_pts)
         if self._is_playing:
             self._stop_playback()
+        else:
+            self._clear_preview_transition_state()
         if clamped in self._frame_cache:
             self._render_current_frame()
             return
@@ -1354,6 +1549,10 @@ class MainWindow(QMainWindow):
                 self._current_frame_idx = self._match_frame_index_for_pts(start_pts)
 
         self._open_playback_streams(start_pts)
+        self._clear_preview_transition_state()
+        if self.segment_plan is not None and self.segment_plan.segments:
+            sidx = self.segment_plan.segment_index_at(start_pts)
+            self._play_seg_id = self.segment_plan.segments[sidx].seg_id
         self._last_hist_update_t = 0.0
         self._is_playing = True
         self.timeline.set_playing(True)
@@ -1397,18 +1596,24 @@ class MainWindow(QMainWindow):
     def _jump_playback_to_pts(self, target_pts: float) -> None:
         if not self._is_playing or self.video_meta is None:
             return
+        prev_seg_id = self._play_seg_id
+        self._capture_dissolve_tail(prev_seg_id, target_pts)
         self._audio_player.stop()
         if self._play_stream is not None:
             self._play_stream.close()
             self._play_stream = None
         self._current_frame_idx = self._match_frame_index_for_pts(target_pts)
         self._open_playback_streams(target_pts)
+        if self.segment_plan is not None and self.segment_plan.segments:
+            sidx = self.segment_plan.segment_index_at(target_pts)
+            self._play_seg_id = self.segment_plan.segments[sidx].seg_id
         self.timeline.set_current_frame(self._current_frame_idx, pts=target_pts)
         self.inspector.refresh_trim_active_playhead(target_pts)
 
     def _stop_playback(self) -> None:
         was_playing = self._is_playing
         self._is_playing = False
+        self._clear_preview_transition_state()
         self._play_timer.stop()
         self._audio_player.stop()
         if self._play_stream is not None:
@@ -1474,7 +1679,15 @@ class MainWindow(QMainWindow):
         idx = self._match_frame_index_for_pts(fdata.pts)
         self._current_frame_idx = idx
         self._last_played_frame = (idx, fdata.pts, fdata.bgr)
+        # Detect contiguous enabled segment crossing to trigger Cross Dissolve without seeking
+        if self.segment_plan is not None and self.segment_plan.segments:
+            cur_seg = self.segment_plan.segments[self.segment_plan.segment_index_at(fdata.pts)]
+            if self._play_seg_id is not None and cur_seg.seg_id != self._play_seg_id and cur_seg.enabled:
+                self._capture_dissolve_tail(self._play_seg_id, cur_seg.start_sec)
+            if cur_seg.enabled:
+                self._play_seg_id = cur_seg.seg_id
         center, state = self._center_and_state_for_frame(idx)
+        trans_eff, diss_bgr = self._compute_preview_transition(fdata.pts, is_playing=True)
         self.preview.render_frame(
             source_bgr=fdata.bgr,
             src_full_w=self.video_meta.width,
@@ -1485,6 +1698,9 @@ class MainWindow(QMainWindow):
             watermark_cfg=self.inspector.get_watermark_config(),
             frame_state=state,
             is_playing=True,
+            transition_effect=trans_eff,
+            dissolve_from_bgr=diss_bgr,
+            tracking_status=self._tracking_status_for_frame(idx),
         )
         now = time.perf_counter()
         if (now - self._last_hist_update_t) >= 0.09:
@@ -1498,7 +1714,12 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
 
     def _on_relock_requested(self, frame_idx: int) -> None:
-        if not self.video_path or self.track_result is None:
+        if (
+            not self.video_path
+            or self.track_result is None
+            or self._relock_worker is not None
+            or self._export_worker is not None
+        ):
             return
         self._stop_playback()
         pts = self._pts_for_frame(frame_idx)
@@ -1512,28 +1733,113 @@ class MainWindow(QMainWindow):
             )
             return
 
+        full_size = (
+            (self.video_meta.width, self.video_meta.height)
+            if self.video_meta is not None
+            else (fdata.bgr.shape[1], fdata.bgr.shape[0])
+        )
         dlg = ReLockDialog(
             frame_bgr=fdata.bgr,
             frame_index=frame_idx,
             pts=pts,
             detector=self.detector,
+            src_full_size=full_size,
             parent=self,
         )
         if dlg.exec() == ReLockDialog.DialogCode.Accepted and dlg.selected_center is not None:
-            relock_at_frame(
-                self.track_result,
-                frame_index=frame_idx,
-                new_center=dlg.selected_center,
-                new_bbox=dlg.selected_bbox,
+            self._start_relock_worker(
+                frame_idx=frame_idx,
+                frame_bgr=fdata.bgr,
+                selected_center=dlg.selected_center,
+                selected_bbox=dlg.selected_bbox,
+                frame_detections=dlg.detections,
+                mode=dlg.selected_mode,
             )
-            if self.inspector.get_stabilization_config().is_active():
-                self._recompute_trajectory()
-            self.timeline.set_track_result(
-                self.track_result,
-                len(self.track_result.frames),
-                self.track_result.video_meta.fps,
-            )
-            self._render_current_frame()
+
+    def _start_relock_worker(
+        self,
+        frame_idx: int,
+        frame_bgr: np.ndarray,
+        selected_center: tuple[float, float],
+        selected_bbox: tuple[float, float, float, float] | None,
+        frame_detections: list | None,
+        mode: str,
+    ) -> None:
+        if not self.video_path or self.track_result is None or self._relock_worker is not None:
+            return
+        self.btn_export.setEnabled(False)
+        self.btn_open.setEnabled(False)
+        self.btn_pick_target.setEnabled(False)
+        self.timeline.btn_relock.setEnabled(False)
+        self.export_progress.setValue(0)
+        self.export_progress.show()
+        self.lbl_export_eta.setText(tr("status.relocking"))
+        self.lbl_export_eta.show()
+        self.btn_cancel_export.show()
+
+        worker = RelockTrackWorker(
+            video_path=self.video_path,
+            track_result=self.track_result,
+            identity_bank=self.identity_bank,
+            frame_index=frame_idx,
+            frame_bgr=frame_bgr,
+            selected_center=selected_center,
+            selected_bbox=selected_bbox,
+            frame_detections=frame_detections,
+            mode=mode,
+            detector=self.detector,
+            parent=self,
+        )
+        worker.progress.connect(self._on_relock_progress)
+        worker.finished_ok.connect(self._on_relock_ok)
+        worker.cancelled.connect(self._on_relock_cancelled)
+        worker.failed.connect(self._on_relock_fail)
+        self._relock_worker = worker
+        worker.start()
+
+    def _on_relock_progress(self, done: int, total: int, fps: float, eta: float) -> None:
+        pct = min(100, int(round(100.0 * done / float(max(1, total)))))
+        self.export_progress.setValue(pct)
+        m, s = divmod(max(0, int(round(eta))), 60)
+        self.lbl_export_eta.setText(
+            tr("status.relock_progress", pct=pct, fps=fps, m=m, s=s)
+        )
+
+    def _reset_relock_ui(self) -> None:
+        self._relock_worker = None
+        self.export_progress.hide()
+        self.lbl_export_eta.hide()
+        self.btn_cancel_export.hide()
+        self.btn_export.setEnabled(self.track_result is not None)
+        self.btn_open.setEnabled(True)
+        self.btn_pick_target.setEnabled(self.video_path is not None)
+        self.timeline.btn_relock.setEnabled(self.track_result is not None)
+
+    def _on_relock_ok(self, new_track: TrackResult, new_bank: IdentityBank) -> None:
+        self._reset_relock_ui()
+        self.track_result = new_track
+        self.identity_bank = new_bank
+        # Always recompute smoothing + stabilization (Stationary/Vertical Lock & Auto Zoom)
+        self._recompute_trajectory()
+        self.timeline.set_track_result(
+            self.track_result,
+            len(self.track_result.frames),
+            self.track_result.video_meta.fps,
+        )
+        self._refresh_smart_cut_suggestion(show_toast=False)
+        self._render_current_frame()
+        self.preview.show_warning_toast(
+            tr("toast.relock_done", warnings=len(self.track_result.warnings)),
+            duration_ms=3200,
+        )
+
+    def _on_relock_cancelled(self) -> None:
+        self._reset_relock_ui()
+        self.preview.show_warning_toast(tr("toast.relock_cancelled"), duration_ms=2600)
+
+    def _on_relock_fail(self, err: str) -> None:
+        self._reset_relock_ui()
+        QMessageBox.critical(self, tr("dialog.relock_error_title"), err)
 
     # ------------------------------------------------------------------
     # Preset Save / Load
@@ -1969,6 +2275,10 @@ class MainWindow(QMainWindow):
         QMessageBox.critical(self, tr("dialog.export_error_title"), err)
 
     def _on_cancel_export(self) -> None:
+        if self._relock_worker is not None:
+            self.lbl_export_eta.setText(tr("status.cancelling"))
+            self._relock_worker.request_cancel()
+            return
         if self._export_worker is not None:
             self.lbl_export_eta.setText(tr("status.cancelling"))
             self._export_worker.request_cancel()
@@ -2031,13 +2341,16 @@ class MainWindow(QMainWindow):
     def closeEvent(self, event) -> None:
         self._stop_playback()
         self._audio_player.stop()
+        if self._relock_worker is not None:
+            self._relock_worker.request_cancel()
+            self._relock_worker.wait()
         if self._export_worker is not None:
             self._export_worker.request_cancel()
             self._export_worker.wait()
         if self._extract_worker is not None:
             self._extract_worker.wait()
         if self._probe_worker is not None:
-            self._probe_worker.wait(2000)
+            self._probe_worker.wait(10000)
         self._cleanup_preview_proxy()
         self._close_proxy_reader()
         cleanup_input_cache()

@@ -6,6 +6,7 @@ import threading
 import time
 from typing import Sequence
 
+import cv2
 import numpy as np
 from PySide6.QtCore import QThread, Signal
 
@@ -333,21 +334,140 @@ class SingleFrameDetectWorker(QThread):
         frame_bgr: np.ndarray,
         detector: YOLOPersonDetector | None = None,
         conf: float = 0.30,
+        proxy_max_dim: int = 1280,
+        target_size: tuple[int, int] | None = None,
         parent=None,
     ) -> None:
         super().__init__(parent)
         self.frame_bgr = frame_bgr
         self.detector = detector
         self.conf = conf
+        self.proxy_max_dim = int(proxy_max_dim)
+        self.target_size = (
+            (int(target_size[0]), int(target_size[1])) if target_size is not None else None
+        )
 
     def run(self) -> None:
         try:
             det = self.detector or YOLOPersonDetector(conf=self.conf, device="auto")
             h, w = self.frame_bgr.shape[:2]
+            out_w, out_h = self.target_size if self.target_size is not None else (w, h)
+            in_frame = self.frame_bgr
+            if self.proxy_max_dim > 0 and max(w, h) > self.proxy_max_dim:
+                scale = self.proxy_max_dim / float(max(w, h))
+                nw = max(2, int(round(w * scale)))
+                nh = max(2, int(round(h * scale)))
+                in_frame = cv2.resize(in_frame, (nw, nh), interpolation=cv2.INTER_AREA)
             dets: list[PersonDetection] = det.detect(
-                self.frame_bgr, conf=self.conf, scale_to=(w, h)
+                in_frame, conf=self.conf, scale_to=(out_w, out_h)
             )
             self.finished_ok.emit(dets)
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+
+class RelockTrackWorker(QThread):
+    """Enriches IdentityBank at a re-lock frame and re-tracks the affected segment off the UI thread."""
+
+    status = Signal(str)
+    progress = Signal(int, int, float, float)  # done, total, fps, eta_sec
+    finished_ok = Signal(object, object)  # TrackResult, IdentityBank
+    cancelled = Signal()
+    failed = Signal(str)
+
+    def __init__(
+        self,
+        video_path: str,
+        track_result: TrackResult,
+        identity_bank: IdentityBank | None,
+        frame_index: int,
+        frame_bgr: np.ndarray,
+        selected_center: tuple[float, float],
+        selected_bbox: tuple[float, float, float, float] | None = None,
+        frame_detections: Sequence[PersonDetection] | None = None,
+        mode: str = "forward",
+        detector: YOLOPersonDetector | None = None,
+        enable_face: bool = True,
+        parent=None,
+    ) -> None:
+        super().__init__(parent)
+        self.video_path = str(video_path)
+        self.track_result = track_result
+        self.identity_bank = identity_bank
+        self.frame_index = int(frame_index)
+        self.frame_bgr = frame_bgr
+        self.selected_center = (float(selected_center[0]), float(selected_center[1]))
+        self.selected_bbox = (
+            tuple(float(v) for v in selected_bbox) if selected_bbox is not None else None  # type: ignore[assignment]
+        )
+        self.frame_detections = list(frame_detections) if frame_detections else None
+        self.mode = str(mode or "forward")
+        self.detector = detector
+        self.enable_face = bool(enable_face)
+        self._cancel_event = threading.Event()
+
+    def request_cancel(self) -> None:
+        self._cancel_event.set()
+
+    def run(self) -> None:
+        try:
+            cfg = self.track_result.config
+            self.status.emit("Loading Appearance Re-ID model...")
+            reid = AppearanceReIDExtractor(
+                device=cfg.device,
+                use_fp16=cfg.use_fp16,
+            )
+            face_ext: FaceEmbeddingExtractor | None = None
+            if self.enable_face:
+                self.status.emit("Loading InsightFace ArcFace model...")
+                face_ext = FaceEmbeddingExtractor(
+                    device=cfg.face_device,
+                    verbose=cfg.verbose,
+                )
+            det = self.detector or YOLOPersonDetector(
+                model_name=cfg.yolo_model,
+                conf=cfg.yolo_conf,
+                device=cfg.device,
+                use_fp16=cfg.use_fp16,
+            )
+            tracker = DualLockTracker(
+                config=cfg,
+                detector=det,
+                reid_extractor=reid,
+                face_extractor=face_ext,
+                enable_face=self.enable_face,
+            )
+            self.status.emit("Re-locking target and re-tracking segment...")
+            t0 = time.perf_counter()
+            last_emit = t0
+
+            def _on_prog(done: int, total: int) -> None:
+                nonlocal last_emit
+                now = time.perf_counter()
+                if done < total and (now - last_emit) < 0.12:
+                    return
+                last_emit = now
+                elapsed = max(1e-6, now - t0)
+                fps = done / elapsed
+                eta = max(0, total - done) / max(1e-3, fps)
+                self.progress.emit(done, total, fps, eta)
+
+            updated_track, updated_bank = tracker.relock_and_retrack(
+                video_path=self.video_path,
+                track_result=self.track_result,
+                identity_bank=self.identity_bank,
+                frame_index=self.frame_index,
+                frame_bgr=self.frame_bgr,
+                selected_center=self.selected_center,
+                selected_bbox=self.selected_bbox,
+                frame_detections=self.frame_detections,
+                mode=self.mode,
+                progress_callback=_on_prog,
+                cancel_event=self._cancel_event,
+            )
+            self.finished_ok.emit(updated_track, updated_bank)
+        except InterruptedError:
+            self.cancelled.emit()
         except Exception as exc:
             self.failed.emit(str(exc))
 

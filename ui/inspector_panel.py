@@ -74,6 +74,13 @@ from core.segments import (
     build_segment_output_filename,
     is_range_covered_by,
 )
+from core.smart_cut import (
+    DEFAULT_SMART_CUT_MIN_CLIP_SEC,
+    DEFAULT_SMART_CUT_MIN_GAP_SEC,
+    DEFAULT_SMART_CUT_PADDING_SEC,
+    CutAdvisorParams,
+    SmartCutSuggestion,
+)
 from core.scopes import (
     SKIN_TONE_ANGLE_DEG,
     VectorscopeResult,
@@ -179,9 +186,9 @@ class MiniHistogramWidget(QWidget):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         rect = QRectF(0.5, 0.5, float(self.width() - 1), float(self.height() - 1))
-        p.setPen(QPen(QColor("#2E2E36"), 1))
-        p.setBrush(QColor("#121215"))
-        p.drawRoundedRect(rect, 6, 6)
+        p.setPen(QPen(QColor("#293040"), 1))
+        p.setBrush(QColor("#0E1015"))
+        p.drawRoundedRect(rect, 8, 8)
 
         inner = rect.adjusted(4, 5, -4, -4)
         # Subtle vertical grid lines at 25% / 50% / 75%
@@ -277,9 +284,9 @@ class VectorscopeWidget(QWidget):
         p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
 
         rect = QRectF(0.5, 0.5, float(self.width() - 1), float(self.height() - 1))
-        p.setPen(QPen(QColor("#2E2E36"), 1))
-        p.setBrush(QColor("#121215"))
-        p.drawRoundedRect(rect, 6, 6)
+        p.setPen(QPen(QColor("#293040"), 1))
+        p.setBrush(QColor("#0E1015"))
+        p.drawRoundedRect(rect, 8, 8)
 
         inner = rect.adjusted(4, 4, -4, -4)
         cx = inner.center().x()
@@ -288,7 +295,7 @@ class VectorscopeWidget(QWidget):
 
         # Dark circular scope disk
         p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QColor("#0B0B0E"))
+        p.setBrush(QColor("#08090D"))
         p.drawEllipse(QPointF(cx, cy), radius, radius)
 
         # Subtle crosshair axes (X = +Cb right, Y = +Cr up)
@@ -389,14 +396,14 @@ class ColorScopeWidget(QWidget):
         hl.setSpacing(4)
 
         btn_style = (
-            "QPushButton { padding: 1px 8px; border: 1px solid #34343C; border-radius: 4px; "
-            "background: #1C1C22; color: #A1A1AA; font-size: 11px; font-weight: 600; } "
-            "QPushButton:checked { background: #2563EB; border-color: #3B82F6; color: #FFFFFF; }"
+            "QPushButton { padding: 1px 8px; border: 1px solid #293040; border-radius: 5px; "
+            "background: #151820; color: #94A3B8; font-size: 11px; font-weight: 600; } "
+            "QPushButton:checked { background: rgba(59, 130, 246, 0.24); border-color: #60A5FA; color: #EFF6FF; }"
         )
         roi_style = (
-            "QPushButton { padding: 1px 7px; border: 1px solid #3F3F46; border-radius: 4px; "
-            "background: #1C1C22; color: #D4D4D8; font-size: 11px; font-weight: 600; } "
-            "QPushButton:checked { background: #92400E; border-color: #F59E0B; color: #FEF3C7; }"
+            "QPushButton { padding: 1px 7px; border: 1px solid #293040; border-radius: 5px; "
+            "background: #151820; color: #CBD5E1; font-size: 11px; font-weight: 600; } "
+            "QPushButton:checked { background: rgba(245, 158, 11, 0.24); border-color: #F59E0B; color: #FEF3C7; }"
         )
 
         self._mode_group = QButtonGroup(self)
@@ -645,6 +652,8 @@ class InspectorPanel(QFrame):
     transition_changed = Signal(str, float)
     pick_target_from_trim_requested = Signal()
     export_mode_changed = Signal(str)
+    smart_cut_params_changed = Signal()
+    smart_cut_apply_requested = Signal()
 
     framing_changed = Signal()
     smoothing_changed = Signal()
@@ -669,8 +678,8 @@ class InspectorPanel(QFrame):
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self.setObjectName("InspectorPanel")
-        self.setMinimumWidth(330)
-        self.setMaximumWidth(390)
+        self.setMinimumWidth(360)
+        self.setMaximumWidth(396)
         self._text_color: tuple[int, int, int] = (255, 255, 255)
         self._image_path: str | None = None
         self._wm_font_path: str | None = None
@@ -694,6 +703,8 @@ class InspectorPanel(QFrame):
         self._trim_active_pts: float = 0.0
         self._trim_row_sig: tuple | None = None
         self._trim_rows: list[dict[str, object]] = []
+        self._smart_cut_suggestion: SmartCutSuggestion | None = None
+        self._smart_cut_has_track: bool = False
         self._export_source_stem: str = "video"
         self._encoder_caps: dict[str, bool] | None = None
         self._smart_rec: ExportRecommendation | None = None
@@ -707,7 +718,14 @@ class InspectorPanel(QFrame):
         self.retranslate_ui()
 
     def _wire_undo_signals(self) -> None:
-        self._all_sliders = list(self.findChildren(PrecisionSliderRow))
+        excluded = {
+            self.sl_sc_min_gap,
+            self.sl_sc_min_clip,
+            self.sl_sc_padding,
+        }
+        self._all_sliders = [
+            s for s in self.findChildren(PrecisionSliderRow) if s not in excluded
+        ]
         for sl in self._all_sliders:
             sl.editing_finished.connect(lambda: self.edit_committed.emit("slider"))
             sl.value_changed.connect(self._on_any_slider_value_changed)
@@ -723,6 +741,11 @@ class InspectorPanel(QFrame):
         root = QVBoxLayout(self)
         root.setContentsMargins(8, 8, 8, 8)
         self.tabs = QTabWidget()
+        self.tabs.setObjectName("InspectorTabs")
+        tb = self.tabs.tabBar()
+        tb.setUsesScrollButtons(False)
+        tb.setExpanding(True)
+        tb.setElideMode(Qt.TextElideMode.ElideNone)
         root.addWidget(self.tabs)
 
         self.tabs.addTab(self._wrap_scroll(self._build_trim_tab()), "")
@@ -766,6 +789,39 @@ class InspectorPanel(QFrame):
         self.lbl_trim_untracked_warn.hide()
         sum_lay.addWidget(self.lbl_trim_untracked_warn)
         lay.addWidget(self.gb_trim_summary)
+
+        # 1.5) Smart Cut Advisor card (shown after tracking completes; non-destructive)
+        self.gb_smart_cut = QGroupBox()
+        sc_lay = QVBoxLayout(self.gb_smart_cut)
+        sc_lay.setContentsMargins(8, 8, 8, 8)
+        sc_lay.setSpacing(6)
+
+        self.lbl_smart_cut_summary = QLabel()
+        self.lbl_smart_cut_summary.setWordWrap(True)
+        self.lbl_smart_cut_summary.setStyleSheet("font-size: 11px; font-weight: 600; color: #93C5FD;")
+        sc_lay.addWidget(self.lbl_smart_cut_summary)
+
+        self.sl_sc_min_gap = PrecisionSliderRow(
+            "", 4.0, 30.0, DEFAULT_SMART_CUT_MIN_GAP_SEC, step=0.5, decimals=1, suffix=" s"
+        )
+        self.sl_sc_min_clip = PrecisionSliderRow(
+            "", 1.0, 10.0, DEFAULT_SMART_CUT_MIN_CLIP_SEC, step=0.5, decimals=1, suffix=" s"
+        )
+        self.sl_sc_padding = PrecisionSliderRow(
+            "", 0.0, 2.0, DEFAULT_SMART_CUT_PADDING_SEC, step=0.1, decimals=1, suffix=" s"
+        )
+        for sl in (self.sl_sc_min_gap, self.sl_sc_min_clip, self.sl_sc_padding):
+            sl.value_changed.connect(lambda _v: self.smart_cut_params_changed.emit())
+            sc_lay.addWidget(sl)
+
+        self.btn_apply_smart_cut = QPushButton()
+        self.btn_apply_smart_cut.setObjectName("PrimaryButton")
+        self.btn_apply_smart_cut.setEnabled(False)
+        self.btn_apply_smart_cut.clicked.connect(self.smart_cut_apply_requested)
+        sc_lay.addWidget(self.btn_apply_smart_cut)
+
+        self.gb_smart_cut.hide()
+        lay.addWidget(self.gb_smart_cut)
 
         # 2) Segments list card
         self.gb_trim_segments = QGroupBox()
@@ -1008,6 +1064,45 @@ class InspectorPanel(QFrame):
                 chk.blockSignals(True)
                 chk.setChecked(seg.enabled)
                 chk.blockSignals(False)
+
+    def get_smart_cut_params(self) -> CutAdvisorParams:
+        """Return current anti-fragmentation thresholds from Smart Cut Advisor sliders."""
+        return CutAdvisorParams(
+            min_missing_gap_sec=float(self.sl_sc_min_gap.value()),
+            min_clip_duration_sec=float(self.sl_sc_min_clip.value()),
+            padding_sec=float(self.sl_sc_padding.value()),
+        )
+
+    def set_smart_cut_suggestion(
+        self, suggestion: SmartCutSuggestion | None, has_track: bool
+    ) -> None:
+        """Display Smart Cut Advisor suggestion card without modifying SegmentPlan."""
+        self._smart_cut_suggestion = suggestion
+        self._smart_cut_has_track = bool(has_track)
+        self.gb_smart_cut.setVisible(self._smart_cut_has_track)
+        if not self._smart_cut_has_track or suggestion is None:
+            self.lbl_smart_cut_summary.setText(tr("trim.smart_cut_none"))
+            self.btn_apply_smart_cut.setEnabled(False)
+            return
+        if suggestion.has_suggestion:
+            self.lbl_smart_cut_summary.setText(
+                tr(
+                    "trim.smart_cut_summary",
+                    gaps=len(suggestion.missing_ranges),
+                    missing=self._fmt_seg_time(suggestion.total_missing_sec),
+                    keep=len(suggestion.keep_ranges),
+                )
+            )
+            self.lbl_smart_cut_summary.setStyleSheet(
+                "font-size: 11px; font-weight: 600; color: #93C5FD;"
+            )
+            self.btn_apply_smart_cut.setEnabled(True)
+        else:
+            self.lbl_smart_cut_summary.setText(tr("trim.smart_cut_none"))
+            self.lbl_smart_cut_summary.setStyleSheet(
+                "font-size: 11px; font-weight: 500; color: #A1A1AA;"
+            )
+            self.btn_apply_smart_cut.setEnabled(False)
 
     def refresh_trim_active_playhead(self, active_pts: float) -> None:
         """Lightweight playhead highlight update without touching segment rows."""
@@ -3018,6 +3113,16 @@ class InspectorPanel(QFrame):
         self.gb_trim_summary.setTitle(tr("trim.group_summary"))
         self.lbl_trim_shortcut_hint.setText(tr("trim.shortcut_hint"))
         self.lbl_trim_untracked_warn.setText(tr("trim.untracked_warn"))
+        self.gb_smart_cut.setTitle(tr("trim.smart_cut_group"))
+        self.sl_sc_min_gap.set_title(tr("trim.smart_cut_min_gap"))
+        self.sl_sc_min_gap.set_tooltip_key("trim.smart_cut_min_gap")
+        self.sl_sc_min_clip.set_title(tr("trim.smart_cut_min_clip"))
+        self.sl_sc_min_clip.set_tooltip_key("trim.smart_cut_min_clip")
+        self.sl_sc_padding.set_title(tr("trim.smart_cut_padding"))
+        self.sl_sc_padding.set_tooltip_key("trim.smart_cut_padding")
+        self.btn_apply_smart_cut.setText(tr("trim.smart_cut_apply"))
+        self.btn_apply_smart_cut.setToolTip(tip("trim.smart_cut_apply"))
+        self.set_smart_cut_suggestion(self._smart_cut_suggestion, self._smart_cut_has_track)
         self.gb_trim_segments.setTitle(tr("trim.group_segments"))
         self.lbl_trim_empty.setText(tr("trim.no_video"))
         self.gb_trim_transition.setTitle(tr("trim.group_transition"))

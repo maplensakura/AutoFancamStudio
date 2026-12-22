@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import math
 
 import cv2
 import numpy as np
 from PySide6.QtCore import QPointF, QRectF, QTimer, Qt, Signal
-from PySide6.QtGui import QColor, QImage, QMouseEvent, QPainter, QPen, QPixmap, QWheelEvent
+from PySide6.QtGui import QColor, QFont, QImage, QMouseEvent, QPainter, QPen, QPixmap, QWheelEvent
 from PySide6.QtWidgets import (
     QComboBox,
     QFrame,
@@ -27,11 +28,109 @@ from core.color_grade import (
     sample_patch_rgb,
 )
 from core.scopes import make_click_skin_roi, normalize_roi
+from core.segments import (
+    ExportMode,
+    SegmentPlan,
+    TransitionType,
+    clamp_transition_duration,
+)
 from core.transform import TransformParams, compute_clamped_affine
 from core.watermark import WatermarkConfig, WatermarkRenderer
 from ui.i18n import tip, tr
 
 _HAS_BGR888 = hasattr(QImage.Format, "Format_BGR888")
+
+
+@dataclass
+class PreviewTransitionEffect:
+    """Lightweight real-time preview transition overlay applied post-LUT and pre-watermark."""
+
+    kind: str = "none"  # "none" | "dip_black" | "dip_white" | "cross_dissolve"
+    alpha: float = 0.0  # dip opacity (0..1) OR cross-dissolve progress toward incoming frame (0..1)
+
+
+def evaluate_preview_dip(plan: SegmentPlan | None, pts: float) -> PreviewTransitionEffect:
+    """Evaluate symmetric Dip to Black / Dip to White opacity at timestamp pts."""
+    if plan is None or plan.export_mode != ExportMode.MERGE:
+        return PreviewTransitionEffect()
+    if plan.transition_type not in (TransitionType.DIP_BLACK, TransitionType.DIP_WHITE):
+        return PreviewTransitionEffect()
+    enabled = plan.enabled_segments()
+    if len(enabled) < 2:
+        return PreviewTransitionEffect()
+
+    t = float(pts)
+    tol = 0.02
+    active_i = -1
+    for i, seg in enumerate(enabled):
+        if (seg.start_sec - tol) <= t <= (seg.end_sec + tol):
+            active_i = i
+            break
+    if active_i < 0:
+        return PreviewTransitionEffect()
+
+    seg = enabled[active_i]
+    alpha_out = 0.0
+    alpha_in = 0.0
+
+    # Tail fade out toward next enabled segment
+    if active_i + 1 < len(enabled):
+        nxt = enabled[active_i + 1]
+        d_out = clamp_transition_duration(
+            plan.transition_duration_sec, seg.duration_sec, nxt.duration_sec
+        )
+        half_out = 0.5 * d_out
+        if half_out > 1e-4:
+            rem = seg.end_sec - t
+            if rem <= half_out:
+                alpha_out = max(0.0, min(1.0, 1.0 - max(0.0, rem) / half_out))
+
+    # Head fade in from previous enabled segment
+    if active_i > 0:
+        prev = enabled[active_i - 1]
+        d_in = clamp_transition_duration(
+            plan.transition_duration_sec, prev.duration_sec, seg.duration_sec
+        )
+        half_in = 0.5 * d_in
+        if half_in > 1e-4:
+            elapsed = t - seg.start_sec
+            if elapsed <= half_in:
+                alpha_in = max(0.0, min(1.0, 1.0 - max(0.0, elapsed) / half_in))
+
+    alpha = max(alpha_out, alpha_in)
+    if alpha <= 1e-4:
+        return PreviewTransitionEffect()
+    return PreviewTransitionEffect(kind=plan.transition_type.value, alpha=alpha)
+
+
+def apply_preview_transition(
+    graded_bgr: np.ndarray,
+    effect: PreviewTransitionEffect | None,
+    dissolve_from_bgr: np.ndarray | None = None,
+) -> np.ndarray:
+    """Apply real-time preview transition to a post-LUT, pre-watermark uint8 BGR frame."""
+    if effect is None or effect.kind in ("none", "hard_cut"):
+        return graded_bgr
+    a = max(0.0, min(1.0, float(effect.alpha)))
+    if effect.kind == "dip_black":
+        if a <= 1e-4:
+            return graded_bgr
+        return cv2.convertScaleAbs(graded_bgr, alpha=max(0.0, 1.0 - a), beta=0.0)
+    if effect.kind == "dip_white":
+        if a <= 1e-4:
+            return graded_bgr
+        return cv2.convertScaleAbs(graded_bgr, alpha=max(0.0, 1.0 - a), beta=255.0 * a)
+    if effect.kind == "cross_dissolve" and dissolve_from_bgr is not None and a < 0.999:
+        if dissolve_from_bgr.shape[:2] != graded_bgr.shape[:2]:
+            src_old = cv2.resize(
+                dissolve_from_bgr,
+                (graded_bgr.shape[1], graded_bgr.shape[0]),
+                interpolation=cv2.INTER_LINEAR,
+            )
+        else:
+            src_old = dissolve_from_bgr
+        return cv2.addWeighted(src_old, 1.0 - a, graded_bgr, a, 0.0)
+    return graded_bgr
 
 
 def snap_watermark_position(
@@ -95,9 +194,16 @@ class _CanvasDisplay(QWidget):
         self._hover_img_xy: tuple[int, int] | None = None
         self._hover_rgb: tuple[float, float, float] | None = None
         self._wb_patch_size: int = 3
+        self._tracking_status: str = ""  # "" | "locked" | "following" | "lost"
 
         self.setMinimumSize(360, 420)
         self.setMouseTracking(True)
+
+    def set_tracking_status(self, status: str) -> None:
+        norm = status if status in ("locked", "following", "lost") else ""
+        if norm != self._tracking_status:
+            self._tracking_status = norm
+            self.update()
 
     @property
     def view_zoom(self) -> float:
@@ -465,10 +571,10 @@ class _CanvasDisplay(QWidget):
 
     def paintEvent(self, event) -> None:
         p = QPainter(self)
-        p.fillRect(self.rect(), QColor("#121215"))
+        p.fillRect(self.rect(), QColor("#0E1015"))
 
         if self._pixmap is None or self._pixmap.isNull():
-            p.setPen(QColor("#71717A"))
+            p.setPen(QColor("#64748B"))
             p.drawText(
                 self.rect(),
                 Qt.AlignmentFlag.AlignCenter,
@@ -483,8 +589,14 @@ class _CanvasDisplay(QWidget):
         p.setClipRect(self.rect())
         p.drawPixmap(r.toRect(), self._pixmap)
 
-        # Frame border
-        p.setPen(QPen(QColor("#34343C"), 1))
+        # Frame border (subtly tinted by live tracking / stabilization state)
+        status_border_map = {
+            "locked": QColor(34, 197, 94, 150),
+            "following": QColor(56, 189, 248, 150),
+            "lost": QColor(239, 68, 68, 190),
+        }
+        border_col = status_border_map.get(self._tracking_status, QColor("#293040"))
+        p.setPen(QPen(border_col, 1.2 if self._tracking_status else 1.0))
         p.drawRect(r)
 
         if self.show_thirds:
@@ -579,6 +691,44 @@ class _CanvasDisplay(QWidget):
             p.setPen(QColor("#F4F4F5"))
             p.drawText(QRectF(36, 10, tw - 38, th), Qt.AlignmentFlag.AlignVCenter, hud_txt)
 
+        # Minimal tracking status pill in top-right corner of preview frame
+        if self._tracking_status in ("locked", "following", "lost"):
+            pill_styles = {
+                "locked": ("LOCKED", QColor("#22C55E"), QColor(34, 197, 94, 135), QColor("#DCFCE7")),
+                "following": ("FOLLOWING", QColor("#38BDF8"), QColor(56, 189, 248, 135), QColor("#E0F2FE")),
+                "lost": ("LOST", QColor("#EF4444"), QColor(239, 68, 68, 165), QColor("#FEE2E2")),
+            }
+            label_txt, dot_col, edge_col, text_col = pill_styles[self._tracking_status]
+            p.save()
+            p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            pf = QFont(p.font())
+            pf.setPointSize(8)
+            pf.setBold(True)
+            pf.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, 0.5)
+            p.setFont(pf)
+            fm_p = p.fontMetrics()
+            pw = float(fm_p.horizontalAdvance(label_txt) + 24)
+            ph = float(max(20, fm_p.height() + 6))
+            bounds = self.rect().adjusted(8, 8, -8, -8)
+            px = min(float(bounds.right()) - pw, r.right() - pw - 8.0)
+            px = max(float(bounds.left()), px)
+            py = max(float(bounds.top()), r.top() + 8.0)
+            py = min(float(bounds.bottom()) - ph, py)
+            pill_rect = QRectF(px, py, pw, ph)
+            p.setPen(QPen(edge_col, 1.0))
+            p.setBrush(QColor(14, 16, 21, 212))
+            p.drawRoundedRect(pill_rect, ph * 0.5, ph * 0.5)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(dot_col)
+            p.drawEllipse(QPointF(px + 10.0, py + ph * 0.5), 3.0, 3.0)
+            p.setPen(text_col)
+            p.drawText(
+                QRectF(px + 17.0, py, pw - 23.0, ph),
+                Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+                label_txt,
+            )
+            p.restore()
+
 
 class PreviewCanvas(QWidget):
     """Live proxy preview panel integrating core.transform, core.color_grade, and core.watermark."""
@@ -601,7 +751,9 @@ class PreviewCanvas(QWidget):
         self.proxy_max_dim = proxy_max_dim
         self._wm_renderer = WatermarkRenderer()
         self._last_ungraded_bgr: np.ndarray | None = None
+        self._last_clean_graded_bgr: np.ndarray | None = None
         self._last_graded_bgr: np.ndarray | None = None
+        self._last_rendered_bgr: np.ndarray | None = None
         self._compare_hold = False
         self._compare_toggle = False
         self._last_high_res_needed = False
@@ -624,7 +776,7 @@ class PreviewCanvas(QWidget):
         root.setSpacing(6)
 
         bar = QFrame()
-        bar.setObjectName("PanelCard")
+        bar.setObjectName("PreviewToolbar")
         bl = QHBoxLayout(bar)
         bl.setContentsMargins(10, 6, 10, 6)
         bl.setSpacing(6)
@@ -775,19 +927,19 @@ class PreviewCanvas(QWidget):
             self.btn_proxy.setEnabled(True)
             self.btn_proxy.setText(tr("preview.proxy_building", pct=self._proxy_progress))
             self.btn_proxy.setStyleSheet(
-                "QPushButton { background: #78350F; border: 1px solid #F59E0B; color: #FEF3C7; font-weight: 600; }"
+                "QPushButton { background: rgba(245, 158, 11, 0.20); border: 1px solid #F59E0B; color: #FEF3C7; font-weight: 600; }"
             )
         elif state == "active":
             self.btn_proxy.setEnabled(True)
             self.btn_proxy.setText(tr("preview.proxy_ready"))
             self.btn_proxy.setStyleSheet(
-                "QPushButton { background: #14532D; border: 1px solid #22C55E; color: #DCFCE7; font-weight: 600; }"
+                "QPushButton { background: rgba(34, 197, 94, 0.18); border: 1px solid #22C55E; color: #DCFCE7; font-weight: 600; }"
             )
         elif state == "bypassed":
             self.btn_proxy.setEnabled(True)
             self.btn_proxy.setText(tr("preview.proxy_off"))
             self.btn_proxy.setStyleSheet(
-                "QPushButton { background: #27272A; border: 1px solid #52525B; color: #A1A1AA; }"
+                "QPushButton { background: rgba(148, 163, 184, 0.10); border: 1px solid #3A4254; color: #94A3B8; }"
             )
         else:
             self.btn_proxy.setEnabled(True)
@@ -861,6 +1013,14 @@ class PreviewCanvas(QWidget):
     @property
     def last_graded_bgr(self) -> np.ndarray | None:
         return self._last_graded_bgr
+
+    @property
+    def last_clean_graded_bgr(self) -> np.ndarray | None:
+        return self._last_clean_graded_bgr
+
+    @property
+    def last_rendered_bgr(self) -> np.ndarray | None:
+        return self._last_rendered_bgr
 
     def _on_thirds_toggled(self, checked: bool) -> None:
         self.display.show_thirds = checked
@@ -977,6 +1137,9 @@ class PreviewCanvas(QWidget):
         frame_state: str = "",
         proxy_max_dim_override: int | None = None,
         is_playing: bool = False,
+        transition_effect: PreviewTransitionEffect | None = None,
+        dissolve_from_bgr: np.ndarray | None = None,
+        tracking_status: str = "",
     ) -> None:
         """Render proxy preview using exact full-space affine geometry for zero-jump proxy switching."""
         sh, sw = source_bgr.shape[:2]
@@ -1030,17 +1193,23 @@ class PreviewCanvas(QWidget):
             graded = ungraded
         else:
             graded = apply_grade(ungraded, grade_params, use_gpu=True)
-        # Cache pre-watermark frame so the histogram reflects grading without logo spikes
+        # Cache pre-transition, pre-watermark graded frame for histogram & cross-dissolve tail snapshots
+        self._last_clean_graded_bgr = graded
         self._last_graded_bgr = graded
+
+        # Apply real-time preview transition strictly AFTER 33^3 LUT and BEFORE watermark
+        display_bgr = apply_preview_transition(graded, transition_effect, dissolve_from_bgr)
 
         wm_drag = bool(watermark_cfg.enabled and watermark_cfg.mode != "none")
         if self._last_wm_draggable is not wm_drag:
             self._last_wm_draggable = wm_drag
             self.display.set_watermark_draggable(wm_drag)
         if watermark_cfg.enabled:
-            graded = self._wm_renderer.apply(graded, watermark_cfg)
+            display_bgr = self._wm_renderer.apply(display_bgr, watermark_cfg)
 
-        self.display.set_preview_bgr(graded)
+        self._last_rendered_bgr = display_bgr
+        self.display.set_tracking_status(tracking_status)
+        self.display.set_preview_bgr(display_bgr)
         state_txt = f" | {frame_state}" if frame_state else ""
         info_txt = f"Export: {out_w}x{out_h}  |  Preview: {prev_w}x{prev_h}{state_txt}"
         if info_txt != self._last_info_text:

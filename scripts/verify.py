@@ -41,6 +41,8 @@ def main() -> int:
         ("v3.2-A Proxy, Watermark & Auto Zoom", ["--test-v32a"]),
         ("v3.2-B Vectorscope, Skin ROI & Color Profiles", ["--test-v32b"]),
         ("v3.3 Multi-Segment Trim, Transitions & Batch Export", ["--test-v33"]),
+        ("v3.4-A Re-Lock Fix & Smart Cut Advisor", ["--test-v34a"]),
+        ("v3.0.0 Pre-Release Polish", ["--test-v30-polish"]),
     ]
     if args.full:
         suites.append(("Full End-to-End Self-Test", ["--self-test"]))
