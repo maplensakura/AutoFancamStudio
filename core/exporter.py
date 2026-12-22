@@ -918,6 +918,22 @@ class GPUFrameRenderer:
         t_wm = self._ev2.elapsed_time(self._ev3) * 1e-3
         return out_np, (t_xfm, t_grd, t_wm)
 
+    def _effective_transform(self, zoom_override: float | None) -> TransformParams:
+        if (
+            zoom_override is None
+            or abs(float(zoom_override) - float(self.transform_params.zoom)) <= 1e-6
+        ):
+            return self.transform_params
+        return TransformParams(
+            output_width=self.transform_params.output_width,
+            output_height=self.transform_params.output_height,
+            zoom=float(zoom_override),
+            rotation_deg=self.transform_params.rotation_deg,
+            headroom_x=self.transform_params.headroom_x,
+            headroom_y=self.transform_params.headroom_y,
+            interpolation=self.transform_params.interpolation,
+        )
+
     def render_yuv(
         self,
         yuv_arr: np.ndarray,
@@ -927,11 +943,13 @@ class GPUFrameRenderer:
         rotation: int,
         center_xy: tuple[float, float],
         out_pin=None,
+        zoom_override: float | None = None,
     ) -> tuple[np.ndarray, tuple[float, float, float]]:
         """Warp YUV420/NV12 on GPU before YUV->BGR conversion, then grade & watermark."""
         import torch
         import torch.nn.functional as F
 
+        eff_tp = self._effective_transform(zoom_override)
         with torch.inference_mode():
             t_u8 = self._pinned_upload(yuv_arr)
             self._ev0.record()
@@ -962,7 +980,7 @@ class GPUFrameRenderer:
             disp_h = int(y_p.shape[2])
             disp_w = int(y_p.shape[3])
 
-            matrix, _ = compute_clamped_affine(disp_w, disp_h, center_xy, self.transform_params)
+            matrix, _ = compute_clamped_affine(disp_w, disp_h, center_xy, eff_tp)
             theta_np = affine_to_torch_theta(matrix, disp_w, disp_h, self.out_w, self.out_h)
             theta_gpu = torch.from_numpy(theta_np).unsqueeze(0).to(self.device, non_blocking=True)
 
@@ -1004,18 +1022,20 @@ class GPUFrameRenderer:
         frame_bgr: np.ndarray,
         center_xy: tuple[float, float],
         out_pin=None,
+        zoom_override: float | None = None,
     ) -> tuple[np.ndarray, tuple[float, float, float]]:
         """Warp post-rotation BGR24 on GPU (bicubic), then grade & watermark."""
         import torch
         import torch.nn.functional as F
 
+        eff_tp = self._effective_transform(zoom_override)
         src_h, src_w = frame_bgr.shape[:2]
         with torch.inference_mode():
             t_u8 = self._pinned_upload(frame_bgr)
             self._ev0.record()
 
             src_nchw = t_u8.permute(2, 0, 1).unsqueeze(0).float().mul_(1.0 / 255.0)
-            matrix, _ = compute_clamped_affine(src_w, src_h, center_xy, self.transform_params)
+            matrix, _ = compute_clamped_affine(src_w, src_h, center_xy, eff_tp)
             theta_np = affine_to_torch_theta(matrix, src_w, src_h, self.out_w, self.out_h)
             theta_gpu = torch.from_numpy(theta_np).unsqueeze(0).to(self.device, non_blocking=True)
 
@@ -1535,6 +1555,29 @@ class VideoExporter:
         return np.ascontiguousarray(graded).tobytes()
 
     @staticmethod
+    def _zoom_for_pts(track_result: TrackResult, pts: float, default_zoom: float) -> float:
+        zooms = getattr(track_result, "auto_zooms", None)
+        frames = track_result.frames
+        if not zooms or not frames or len(zooms) != len(frames):
+            return float(default_zoom)
+        if pts <= frames[0].pts:
+            return float(zooms[0])
+        if pts >= frames[-1].pts:
+            return float(zooms[-1])
+        lo, hi = 0, len(frames) - 1
+        while lo + 1 < hi:
+            mid = (lo + hi) // 2
+            if frames[mid].pts <= pts:
+                lo = mid
+            else:
+                hi = mid
+        dt = frames[hi].pts - frames[lo].pts
+        if dt <= 1e-6:
+            return float(zooms[lo])
+        a = (pts - frames[lo].pts) / dt
+        return float(zooms[lo] * (1.0 - a) + zooms[hi] * a)
+
+    @staticmethod
     def _center_for_pts(track_result: TrackResult, pts: float) -> tuple[float, float]:
         frames = track_result.frames
         if not frames:
@@ -1864,6 +1907,7 @@ class VideoExporter:
                     continue
 
                 center = self._center_for_pts(track_result, c_pts)
+                frame_zoom = self._zoom_for_pts(track_result, c_pts, transform_params.zoom)
                 out_np = None
                 out_pin = None
 
@@ -1874,11 +1918,21 @@ class VideoExporter:
                     try:
                         if c_fmt in ("nv12", "yuv420p"):
                             out_np, (t_x, t_g, t_w) = gpu_renderer.render_yuv(
-                                c_arr, c_fmt, c_w, c_h, c_rot, center, out_pin=out_pin
+                                c_arr,
+                                c_fmt,
+                                c_w,
+                                c_h,
+                                c_rot,
+                                center,
+                                out_pin=out_pin,
+                                zoom_override=frame_zoom,
                             )
                         else:
                             out_np, (t_x, t_g, t_w) = gpu_renderer.render_bgr(
-                                c_arr, center, out_pin=out_pin
+                                c_arr,
+                                center,
+                                out_pin=out_pin,
+                                zoom_override=frame_zoom,
                             )
                         timing.transform_sec += t_x
                         timing.grade_sec += t_g
@@ -1912,7 +1966,20 @@ class VideoExporter:
                 if out_np is None:
                     src_bgr = _to_bgr24_cpu(c_arr, c_fmt, c_w, c_h, c_rot)
                     t0_x = time.perf_counter()
-                    reframed = transform_frame(src_bgr, center, transform_params)
+                    eff_tp = (
+                        transform_params
+                        if abs(frame_zoom - transform_params.zoom) <= 1e-6
+                        else TransformParams(
+                            output_width=transform_params.output_width,
+                            output_height=transform_params.output_height,
+                            zoom=frame_zoom,
+                            rotation_deg=transform_params.rotation_deg,
+                            headroom_x=transform_params.headroom_x,
+                            headroom_y=transform_params.headroom_y,
+                            interpolation=transform_params.interpolation,
+                        )
+                    )
+                    reframed = transform_frame(src_bgr, center, eff_tp)
                     t1_g = time.perf_counter()
                     if use_ffmpeg_lut3d:
                         graded = reframed

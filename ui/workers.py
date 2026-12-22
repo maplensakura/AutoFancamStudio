@@ -12,6 +12,7 @@ from PySide6.QtCore import QThread, Signal
 from core.color_grade import ColorGradeParams
 from core.env_check import probe_export_capabilities
 from core.exporter import ExportConfig, ExportResult, VideoExporter
+from core.preview_player import generate_preview_proxy
 from core.reid import AppearanceReIDExtractor
 from core.sampler import (
     IdentityBank,
@@ -363,3 +364,53 @@ class SingleKeyframeResampleWorker(QThread):
         except Exception as exc:
             if not self._cancel_event.is_set():
                 self.failed.emit(self.sample_index, str(exc))
+
+
+class PreviewProxyWorker(QThread):
+    """Generates a 720p 8-bit H.264 smooth preview proxy in a background thread."""
+
+    progress = Signal(int)
+    finished_ok = Signal(str)  # proxy file path
+    cancelled = Signal()
+    failed = Signal(str)
+
+    def __init__(
+        self,
+        source_video: str,
+        video_meta: VideoMetadata,
+        proxy_max_dim: int = 1280,
+        prefer_nvenc: bool = True,
+        ffmpeg_path: str | None = None,
+        parent=None,
+    ) -> None:
+        super().__init__(parent)
+        self.source_video = str(source_video)
+        self.video_meta = video_meta
+        self.proxy_max_dim = int(proxy_max_dim)
+        self.prefer_nvenc = bool(prefer_nvenc)
+        self.ffmpeg_path = ffmpeg_path
+        self._cancel_event = threading.Event()
+
+    def request_cancel(self) -> None:
+        self._cancel_event.set()
+
+    def run(self) -> None:
+        try:
+            out_path = generate_preview_proxy(
+                source_path=self.source_video,
+                meta=self.video_meta,
+                proxy_max_dim=self.proxy_max_dim,
+                prefer_nvenc=self.prefer_nvenc,
+                progress_callback=lambda pct: self.progress.emit(int(pct)),
+                cancel_event=self._cancel_event,
+                ffmpeg_path=self.ffmpeg_path,
+            )
+            if self._cancel_event.is_set():
+                self.cancelled.emit()
+                return
+            self.finished_ok.emit(str(out_path))
+        except InterruptedError:
+            self.cancelled.emit()
+        except Exception as exc:
+            if not self._cancel_event.is_set():
+                self.failed.emit(str(exc))

@@ -68,8 +68,26 @@ def get_presets_dir() -> Path:
     return d
 
 
+def get_color_profiles_dir() -> Path:
+    d = get_presets_dir() / "color"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def get_fonts_dir() -> Path:
+    d = get_app_dir() / "fonts"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
 def get_cache_dir() -> Path:
     return get_app_dir() / ".input_cache"
+
+
+def get_preview_proxy_dir() -> Path:
+    d = get_cache_dir() / "preview_proxies"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
 
 
 def cleanup_input_cache() -> None:

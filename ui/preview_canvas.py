@@ -26,6 +26,7 @@ from core.color_grade import (
     pick_white_balance,
     sample_patch_rgb,
 )
+from core.scopes import make_click_skin_roi, normalize_roi
 from core.transform import TransformParams, compute_clamped_affine
 from core.watermark import WatermarkConfig, WatermarkRenderer
 from ui.i18n import tip, tr
@@ -33,12 +34,31 @@ from ui.i18n import tip, tr
 _HAS_BGR888 = hasattr(QImage.Format, "Format_BGR888")
 
 
+def snap_watermark_position(
+    nx: float,
+    ny: float,
+    threshold: float = 0.015,
+) -> tuple[float, float, bool, bool]:
+    """Snap normalized watermark coordinates to vertical/horizontal centerlines within threshold."""
+    x = max(0.02, min(0.98, float(nx)))
+    y = max(0.02, min(0.98, float(ny)))
+    snap_x = abs(x - 0.5) <= float(threshold)
+    snap_y = abs(y - 0.5) <= float(threshold)
+    if snap_x:
+        x = 0.5
+    if snap_y:
+        y = 0.5
+    return (x, y, snap_x, snap_y)
+
+
 class _CanvasDisplay(QWidget):
     """Paints the proxy preview pixmap with cursor-centered zoom, pan, guides, and mouse modes."""
 
     eyedropper_clicked = Signal(int, int)  # pixel coords in ungraded proxy preview
     eyedropper_hovered = Signal(int, int)  # pixel coords while hovering in eyedropper mode
+    skin_roi_selected = Signal(object)  # normalized (x, y, w, h) ROI box
     watermark_dragged = Signal(float, float)  # normalized (custom_x, custom_y)
+    watermark_drag_finished = Signal()
     zoom_changed = Signal(float)
 
     def __init__(self, parent=None) -> None:
@@ -50,8 +70,18 @@ class _CanvasDisplay(QWidget):
         self.show_thirds = False
         self.show_safe_zone = False
         self.eyedropper_active = False
+        self.skin_roi_active = False
         self.watermark_draggable = False
         self._dragging_wm = False
+        self._wm_snap_x = False
+        self._wm_snap_y = False
+
+        self._skin_roi_norm: tuple[float, float, float, float] | None = None
+        self._skin_roi_visible: bool = False
+        self._roi_press_pos: QPointF | None = None
+        self._roi_start_norm: tuple[float, float] | None = None
+        self._roi_cur_norm: tuple[float, float] | None = None
+        self._roi_dragging: bool = False
 
         self._view_zoom: float = 1.0
         self._view_pan_x: float = 0.0
@@ -119,7 +149,7 @@ class _CanvasDisplay(QWidget):
     def _update_cursor(self) -> None:
         if self._panning:
             self.setCursor(Qt.CursorShape.ClosedHandCursor)
-        elif self.eyedropper_active:
+        elif self.eyedropper_active or self.skin_roi_active:
             self.setCursor(Qt.CursorShape.CrossCursor)
         elif self.watermark_draggable:
             self.setCursor(Qt.CursorShape.SizeAllCursor)
@@ -136,6 +166,24 @@ class _CanvasDisplay(QWidget):
             self._ey_press_pos = None
             self._ey_dragged = False
         self._update_cursor()
+        self.update()
+
+    def set_skin_roi_active(self, active: bool) -> None:
+        self.skin_roi_active = bool(active)
+        if not self.skin_roi_active:
+            self._roi_press_pos = None
+            self._roi_start_norm = None
+            self._roi_cur_norm = None
+            self._roi_dragging = False
+        self._update_cursor()
+        self.update()
+
+    def set_skin_roi(self, roi: tuple[float, float, float, float] | None) -> None:
+        self._skin_roi_norm = normalize_roi(roi)
+        self.update()
+
+    def set_skin_roi_visible(self, visible: bool) -> None:
+        self._skin_roi_visible = bool(visible)
         self.update()
 
     def set_watermark_draggable(self, draggable: bool) -> None:
@@ -289,9 +337,18 @@ class _CanvasDisplay(QWidget):
             return
 
         norm = self._widget_to_preview_norm(pos.x(), pos.y())
+        if self.skin_roi_active and norm is not None:
+            self._roi_press_pos = pos
+            self._roi_start_norm = norm
+            self._roi_cur_norm = norm
+            self._roi_dragging = False
+            return
+
         if self.watermark_draggable and norm is not None:
             self._dragging_wm = True
-            self.watermark_dragged.emit(norm[0], norm[1])
+            sx, sy, self._wm_snap_x, self._wm_snap_y = snap_watermark_position(norm[0], norm[1])
+            self.watermark_dragged.emit(sx, sy)
+            self.update()
             return
 
         if self._view_zoom > 1.01:
@@ -321,14 +378,30 @@ class _CanvasDisplay(QWidget):
             self.update()
             return
 
+        if self.skin_roi_active and self._roi_press_pos is not None and (event.buttons() & Qt.MouseButton.LeftButton):
+            r = self._compute_draw_rect()
+            self._draw_rect = r
+            if r.isNull() or r.width() <= 0.0 or r.height() <= 0.0:
+                return
+            nx = max(0.0, min(1.0, (pos.x() - r.left()) / r.width()))
+            ny = max(0.0, min(1.0, (pos.y() - r.top()) / r.height()))
+            dist = math.hypot(pos.x() - self._roi_press_pos.x(), pos.y() - self._roi_press_pos.y())
+            if dist > 4.0:
+                self._roi_dragging = True
+            self._roi_cur_norm = (nx, ny)
+            self.update()
+            return
+
         if self._dragging_wm:
             r = self._compute_draw_rect()
             self._draw_rect = r
             if r.isNull() or r.width() <= 0.0 or r.height() <= 0.0:
                 return
-            nx = max(0.02, min(0.98, (pos.x() - r.left()) / r.width()))
-            ny = max(0.02, min(0.98, (pos.y() - r.top()) / r.height()))
-            self.watermark_dragged.emit(nx, ny)
+            nx = (pos.x() - r.left()) / r.width()
+            ny = (pos.y() - r.top()) / r.height()
+            sx, sy, self._wm_snap_x, self._wm_snap_y = snap_watermark_position(nx, ny)
+            self.watermark_dragged.emit(sx, sy)
+            self.update()
             return
 
         if self.eyedropper_active and self._preview_w > 0 and self._preview_h > 0:
@@ -355,7 +428,35 @@ class _CanvasDisplay(QWidget):
                     self.eyedropper_clicked.emit(px, py)
             return
 
-        self._dragging_wm = False
+        if self.skin_roi_active and event.button() == Qt.MouseButton.LeftButton and self._roi_start_norm is not None:
+            sx, sy = self._roi_start_norm
+            cx, cy = self._roi_cur_norm if self._roi_cur_norm is not None else (sx, sy)
+            was_drag = self._roi_dragging
+            self._roi_press_pos = None
+            self._roi_start_norm = None
+            self._roi_cur_norm = None
+            self._roi_dragging = False
+            if was_drag:
+                x0 = min(sx, cx)
+                y0 = min(sy, cy)
+                rw = max(0.02, abs(cx - sx))
+                rh = max(0.02, abs(cy - sy))
+                roi = normalize_roi((x0, y0, rw, rh))
+            else:
+                roi = make_click_skin_roi(sx, sy, box_size=0.08)
+            if roi is not None:
+                self._skin_roi_norm = roi
+                self._skin_roi_visible = True
+                self.update()
+                self.skin_roi_selected.emit(roi)
+            return
+
+        if self._dragging_wm:
+            self._dragging_wm = False
+            self._wm_snap_x = False
+            self._wm_snap_y = False
+            self.update()
+            self.watermark_drag_finished.emit()
 
     def leaveEvent(self, event) -> None:
         if self.eyedropper_active and self._hover_img_xy is not None:
@@ -406,6 +507,45 @@ class _CanvasDisplay(QWidget):
             my_bot = r.height() * 0.18
             p.drawRect(r.adjusted(mx10, my12, -mx10, -my_bot))
 
+        # Smart Snap centerlines shown only while dragging watermark
+        if self._dragging_wm:
+            cx_line = r.left() + r.width() * 0.5
+            cy_line = r.top() + r.height() * 0.5
+            if self._wm_snap_x:
+                p.setPen(QPen(QColor("#F43F5E"), 1.8, Qt.PenStyle.SolidLine))
+            else:
+                p.setPen(QPen(QColor(255, 255, 255, 115), 1.0, Qt.PenStyle.DashLine))
+            p.drawLine(QPointF(cx_line, r.top()), QPointF(cx_line, r.bottom()))
+
+            if self._wm_snap_y:
+                p.setPen(QPen(QColor("#F43F5E"), 1.8, Qt.PenStyle.SolidLine))
+            else:
+                p.setPen(QPen(QColor(255, 255, 255, 115), 1.0, Qt.PenStyle.DashLine))
+            p.drawLine(QPointF(r.left(), cy_line), QPointF(r.right(), cy_line))
+
+        # Skin Scope ROI dashed sampling box (active while dragging or in Vectorscope mode)
+        roi_to_draw: tuple[float, float, float, float] | None = None
+        if self._roi_dragging and self._roi_start_norm is not None and self._roi_cur_norm is not None:
+            sx, sy = self._roi_start_norm
+            cx, cy = self._roi_cur_norm
+            roi_to_draw = (min(sx, cx), min(sy, cy), max(0.005, abs(cx - sx)), max(0.005, abs(cy - sy)))
+        elif self._skin_roi_visible and self._skin_roi_norm is not None:
+            roi_to_draw = self._skin_roi_norm
+        if roi_to_draw is not None:
+            rx, ry, rw, rh = roi_to_draw
+            roi_rect = QRectF(
+                r.left() + rx * r.width(),
+                r.top() + ry * r.height(),
+                rw * r.width(),
+                rh * r.height(),
+            )
+            p.setBrush(QColor(245, 158, 11, 26))
+            p.setPen(QPen(QColor(0, 0, 0, 160), 2.8, Qt.PenStyle.DashLine))
+            p.drawRect(roi_rect)
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.setPen(QPen(QColor("#F59E0B"), 1.6, Qt.PenStyle.DashLine))
+            p.drawRect(roi_rect)
+
         # Eyedropper target patch square & live RGB readout HUD
         if self.eyedropper_active and self._hover_img_xy is not None and self._hover_rgb is not None:
             hx, hy = self._hover_img_xy
@@ -445,12 +585,16 @@ class PreviewCanvas(QWidget):
 
     white_balance_picked = Signal(object)  # WhiteBalancePickResult
     eyedropper_mode_changed = Signal(bool)
+    skin_roi_mode_changed = Signal(bool)
+    skin_roi_changed = Signal(object)  # normalized (x, y, w, h) or None
     watermark_dragged = Signal(float, float)  # normalized custom_x, custom_y
+    watermark_drag_finished = Signal()
     compare_changed = Signal(bool)
     wb_patch_size_changed = Signal(int)
     high_res_needed_changed = Signal(bool)
     mute_toggled = Signal(bool)
     volume_changed = Signal(float)  # normalized 0.0 .. 1.0
+    proxy_button_clicked = Signal()
 
     def __init__(self, proxy_max_dim: int = 720, parent=None) -> None:
         super().__init__(parent)
@@ -464,6 +608,8 @@ class PreviewCanvas(QWidget):
         self._audio_available = True
         self._last_wm_draggable: bool | None = None
         self._last_info_text: str = ""
+        self._proxy_state: str = "disabled"
+        self._proxy_progress: int = 0
 
         self._toast_timer = QTimer(self)
         self._toast_timer.setSingleShot(True)
@@ -542,6 +688,11 @@ class PreviewCanvas(QWidget):
         self.sl_volume.valueChanged.connect(self._on_volume_slider_changed)
         bl.addWidget(self.sl_volume)
 
+        self.btn_proxy = QPushButton()
+        self.btn_proxy.setEnabled(False)
+        self.btn_proxy.clicked.connect(self.proxy_button_clicked)
+        bl.addWidget(self.btn_proxy)
+
         bl.addStretch(1)
 
         self.lbl_badge = QLabel()
@@ -557,7 +708,9 @@ class PreviewCanvas(QWidget):
         self.display = _CanvasDisplay()
         self.display.eyedropper_clicked.connect(self._on_canvas_eyedropper_click)
         self.display.eyedropper_hovered.connect(self._on_canvas_eyedropper_hover)
+        self.display.skin_roi_selected.connect(self._on_canvas_skin_roi_selected)
         self.display.watermark_dragged.connect(self.watermark_dragged)
+        self.display.watermark_drag_finished.connect(self.watermark_drag_finished)
         self.display.zoom_changed.connect(self._on_display_zoom_changed)
         root.addWidget(self.display, 1)
 
@@ -583,6 +736,7 @@ class PreviewCanvas(QWidget):
         self.btn_zoom_reset.setToolTip(tip("preview.zoom_reset"))
         self.btn_zoom_in.setToolTip(tip("preview.zoom_in"))
         self._refresh_audio_controls_ui()
+        self.set_proxy_state(self._proxy_state, self._proxy_progress)
         self.lbl_badge.setText(tr("preview.original_badge"))
         if self._last_ungraded_bgr is None:
             self._last_info_text = tr("preview.no_video")
@@ -607,6 +761,38 @@ class PreviewCanvas(QWidget):
         self.btn_mute.setText("🔇" if muted else "🔊")
         self.btn_mute.setToolTip(tip("preview.audio_mute"))
         self.sl_volume.setToolTip(tip("preview.audio_volume"))
+
+    def set_proxy_state(self, state: str, progress: int = 0) -> None:
+        """Update smooth preview proxy button label, enabled state, and color feedback."""
+        self._proxy_state = str(state)
+        self._proxy_progress = int(max(0, min(100, progress)))
+        self.btn_proxy.setToolTip(tip("preview.proxy"))
+        if state == "disabled":
+            self.btn_proxy.setEnabled(False)
+            self.btn_proxy.setText(tr("preview.proxy_build"))
+            self.btn_proxy.setStyleSheet("")
+        elif state == "building":
+            self.btn_proxy.setEnabled(True)
+            self.btn_proxy.setText(tr("preview.proxy_building", pct=self._proxy_progress))
+            self.btn_proxy.setStyleSheet(
+                "QPushButton { background: #78350F; border: 1px solid #F59E0B; color: #FEF3C7; font-weight: 600; }"
+            )
+        elif state == "active":
+            self.btn_proxy.setEnabled(True)
+            self.btn_proxy.setText(tr("preview.proxy_ready"))
+            self.btn_proxy.setStyleSheet(
+                "QPushButton { background: #14532D; border: 1px solid #22C55E; color: #DCFCE7; font-weight: 600; }"
+            )
+        elif state == "bypassed":
+            self.btn_proxy.setEnabled(True)
+            self.btn_proxy.setText(tr("preview.proxy_off"))
+            self.btn_proxy.setStyleSheet(
+                "QPushButton { background: #27272A; border: 1px solid #52525B; color: #A1A1AA; }"
+            )
+        else:
+            self.btn_proxy.setEnabled(True)
+            self.btn_proxy.setText(tr("preview.proxy_build"))
+            self.btn_proxy.setStyleSheet("")
 
     def set_audio_available(self, has_audio: bool) -> None:
         self._audio_available = bool(has_audio)
@@ -685,6 +871,8 @@ class PreviewCanvas(QWidget):
         self.display.update()
 
     def set_eyedropper_mode(self, active: bool) -> None:
+        if active and self.display.skin_roi_active:
+            self.set_skin_roi_mode(False)
         if self.btn_eyedropper.isChecked() != active:
             self.btn_eyedropper.blockSignals(True)
             self.btn_eyedropper.setChecked(active)
@@ -692,6 +880,40 @@ class PreviewCanvas(QWidget):
         self.display.set_eyedropper_active(active)
         self.eyedropper_mode_changed.emit(active)
         self._emit_high_res_if_changed()
+
+    def set_skin_roi_mode(self, active: bool) -> None:
+        active_b = bool(active)
+        if active_b and self.display.eyedropper_active:
+            self.set_eyedropper_mode(False)
+        self.display.set_skin_roi_active(active_b)
+        if active_b:
+            self.display.set_skin_roi_visible(True)
+        self.skin_roi_mode_changed.emit(active_b)
+
+    @property
+    def skin_roi(self) -> tuple[float, float, float, float] | None:
+        return self.display._skin_roi_norm
+
+    def set_skin_roi(
+        self, roi: tuple[float, float, float, float] | None, emit: bool = False
+    ) -> None:
+        norm = normalize_roi(roi)
+        self.display.set_skin_roi(norm)
+        self.display.set_skin_roi_visible(norm is not None)
+        if emit:
+            self.skin_roi_changed.emit(norm)
+
+    def set_skin_roi_visible(self, visible: bool) -> None:
+        self.display.set_skin_roi_visible(visible)
+
+    def clear_skin_roi(self, emit: bool = True) -> None:
+        self.display.set_skin_roi(None)
+        self.display.set_skin_roi_visible(False)
+        if emit:
+            self.skin_roi_changed.emit(None)
+
+    def _on_canvas_skin_roi_selected(self, roi: object) -> None:
+        self.skin_roi_changed.emit(roi)
 
     def _on_compare_pressed(self) -> None:
         self._compare_hold = True
@@ -807,7 +1029,7 @@ class PreviewCanvas(QWidget):
         if self.bypass_grade:
             graded = ungraded
         else:
-            graded = apply_grade(ungraded, grade_params, use_gpu=False)
+            graded = apply_grade(ungraded, grade_params, use_gpu=True)
         # Cache pre-watermark frame so the histogram reflects grading without logo spikes
         self._last_graded_bgr = graded
 

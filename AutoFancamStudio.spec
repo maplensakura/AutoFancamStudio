@@ -25,6 +25,7 @@ hiddenimports = [
     "core.tracker",
     "core.transform",
     "core.color_grade",
+    "core.scopes",
     "core.watermark",
     "core.exporter",
     "core.preview_player",

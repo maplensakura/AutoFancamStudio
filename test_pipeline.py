@@ -2097,6 +2097,785 @@ def run_v31_tests() -> None:
     )
 
 
+def run_v32a_tests() -> None:
+    """Verify Phase 3.2-A: 720p preview proxy, GPU 33^3 LUT cache, watermark fonts/snap, and Auto Zoom."""
+    print(
+        "\n[v3.2-A] Verifying preview proxy, GPU LUT cache, watermark fonts/snap, Auto Zoom & UI...",
+        flush=True,
+    )
+    import os
+    import shutil
+    import tempfile
+    import threading
+
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication
+    from core.color_grade import clear_lut_caches
+    from core.paths import get_fonts_dir, safe_cuda_available, subprocess_no_window_kwargs
+    from core.tracker import TrackFrame, TrackResult
+    from core.preview_player import (
+        PreviewVideoStream,
+        cleanup_preview_proxy,
+        generate_preview_proxy,
+    )
+    from core.transform import (
+        TrajectoryStabilizationConfig,
+        TransformParams,
+        apply_stabilization_to_track,
+        compute_clamped_affine,
+        solve_auto_zoom_curve,
+        solve_stabilized_trajectory,
+    )
+    from core.watermark import (
+        WatermarkConfig,
+        WatermarkRenderer,
+        _find_font,
+        import_custom_font,
+        list_system_fonts,
+    )
+    from ui.main_window import MainWindow
+    from ui.preset_io import StudioPreset
+    from ui.preview_canvas import snap_watermark_position
+
+    ffmpeg_path = find_ffmpeg()
+    assert ffmpeg_path is not None, "FFmpeg is required for v3.2-A tests"
+
+    with tempfile.TemporaryDirectory(prefix="autofancam_v32a_") as tmp_str:
+        tmp_dir = Path(tmp_str)
+
+        # ------------------------------------------------------------------
+        # 1) 720p Preview Proxy build / progress / cancel / stream / cleanup
+        # ------------------------------------------------------------------
+        src_mp4 = tmp_dir / "src_1080p.mp4"
+        cmd_gen = [
+            ffmpeg_path,
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=1920x1080:rate=30:duration=1.5",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=1.5",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            str(src_mp4),
+        ]
+        subprocess.run(cmd_gen, check=True, **subprocess_no_window_kwargs())
+        src_meta = VideoReader.probe(src_mp4)
+
+        pcts: list[int] = []
+        proxy_out = generate_preview_proxy(
+            source_path=src_mp4,
+            meta=src_meta,
+            proxy_max_dim=1280,
+            prefer_nvenc=True,
+            progress_callback=lambda p: pcts.append(p),
+            ffmpeg_path=ffmpeg_path,
+        )
+        assert proxy_out.is_file() and proxy_out.stat().st_size > 1000
+        assert pcts and pcts[-1] == 100, f"Expected progress callback to hit 100, got {pcts}"
+        pmeta = VideoReader.probe(proxy_out)
+        assert (pmeta.width, pmeta.height) == (1280, 720), f"Expected 1280x720 proxy, got {pmeta.width}x{pmeta.height}"
+        assert not pmeta.has_audio, "Preview proxy must be video-only (-an)"
+
+        # Verify PreviewVideoStream decodes from proxy file cleanly
+        stream = PreviewVideoStream(
+            path=str(proxy_out),
+            meta=src_meta,
+            start_time=0.0,
+            proxy_max_dim=960,
+            source_rotation_override=0,
+            ffmpeg_path=ffmpeg_path,
+        )
+        assert stream.start() is True
+        try:
+            got_frame = None
+            t0 = time.perf_counter()
+            while (time.perf_counter() - t0) < 3.0:
+                if stream.buffered_count() > 0:
+                    got_frame, _ = stream.pop_for_time(10.0)
+                    if got_frame is not None:
+                        break
+                time.sleep(0.02)
+            assert got_frame is not None and got_frame.bgr is not None, "Proxy stream yielded no frame"
+        finally:
+            stream.close()
+
+        # Verify cancellation terminates cleanly and leaves no output behind
+        cancel_target = tmp_dir / "cancelled_proxy.mp4"
+        evt = threading.Event()
+        evt.set()
+        cancelled_ok = False
+        try:
+            generate_preview_proxy(
+                source_path=src_mp4,
+                meta=src_meta,
+                output_path=cancel_target,
+                cancel_event=evt,
+                ffmpeg_path=ffmpeg_path,
+            )
+        except InterruptedError:
+            cancelled_ok = True
+        assert cancelled_ok, "Expected InterruptedError when cancel_event is set"
+        assert not cancel_target.exists() and not cancel_target.with_suffix(".tmp.mp4").exists()
+
+        cleanup_preview_proxy(proxy_out)
+        assert not proxy_out.exists(), "cleanup_preview_proxy failed to remove file"
+
+        # ------------------------------------------------------------------
+        # 2) Cached GPU 33^3 LUT matches CPU NumPy exactly
+        # ------------------------------------------------------------------
+        clear_lut_caches()
+        chart = _build_asymmetric_color_chart()
+        grade_p = ColorGradeParams(
+            temperature=18.0,
+            tint=-7.0,
+            exposure=0.35,
+            contrast=20.0,
+            vibrance=25.0,
+            saturation=12.0,
+        )
+        cpu_out = apply_grade(chart, grade_p, use_gpu=False)
+        gpu_out = apply_grade(chart, grade_p, use_gpu=True)
+        # Second call exercises cached GPU LUT tensor hit
+        gpu_out_2 = apply_grade(chart, grade_p, use_gpu=True)
+        lut_diff_arr = np.abs(cpu_out.astype(np.int16) - gpu_out.astype(np.int16))
+        lut_diff = int(lut_diff_arr.max())
+        lut_mean = float(lut_diff_arr.mean())
+        lut_diff_2 = int(np.abs(gpu_out.astype(np.int16) - gpu_out_2.astype(np.int16)).max())
+        assert lut_diff <= 1 and lut_mean < 0.05 and lut_diff_2 == 0, (
+            f"GPU/CPU LUT mismatch: max={lut_diff}, mean={lut_mean:.5f}, repeat={lut_diff_2}"
+        )
+
+        # ------------------------------------------------------------------
+        # 3) Watermark fonts, import, fallback & Smart Snap centerlines
+        # ------------------------------------------------------------------
+        fonts = list_system_fonts(force_refresh=True)
+        assert len(fonts) >= 2, f"Expected >=2 system fonts, got {len(fonts)}"
+        # Render with two distinct fonts and confirm glyph pixel difference
+        f1_name, f1_path = fonts[0]
+        f2_path = fonts[1][1]
+        for _lbl, fp in fonts[1:]:
+            if Path(fp).resolve() != Path(f1_path).resolve():
+                f2_path = fp
+                break
+
+        base_canvas = np.full((360, 360, 3), 24, dtype=np.uint8)
+        wm_r = WatermarkRenderer()
+        img_f1 = wm_r.apply(
+            base_canvas,
+            WatermarkConfig(
+                enabled=True,
+                mode="text",
+                text="AutoFancam",
+                font_path=f1_path,
+                font_size_ratio=0.10,
+                position="custom",
+                custom_x=0.5,
+                custom_y=0.5,
+            ),
+        )
+        img_f2 = wm_r.apply(
+            base_canvas,
+            WatermarkConfig(
+                enabled=True,
+                mode="text",
+                text="AutoFancam",
+                font_path=f2_path,
+                font_size_ratio=0.10,
+                position="custom",
+                custom_x=0.5,
+                custom_y=0.5,
+            ),
+        )
+        font_diff = float(np.abs(img_f1.astype(np.float32) - img_f2.astype(np.float32)).mean())
+        assert font_diff > 0.1, f"Expected distinct font renders, got mean diff={font_diff:.4f}"
+
+        # Import test into fonts/ (and clean up the temporary copied file afterwards)
+        copied_src = tmp_dir / f"v32a_testfont_{Path(f1_path).name}"
+        shutil.copy2(f1_path, copied_src)
+        _imp_name, imp_dest = import_custom_font(copied_src)
+        try:
+            imp_p = Path(imp_dest)
+            assert imp_p.is_file() and imp_p.parent.resolve() == get_fonts_dir().resolve()
+            # Missing path safe fallback
+            fb_font = _find_font(str(tmp_dir / "nonexistent_font_xyz.ttf"), 24)
+            assert fb_font is not None
+        finally:
+            try:
+                Path(imp_dest).unlink(missing_ok=True)
+            except Exception:
+                pass
+            list_system_fonts(force_refresh=True)
+
+        # Smart Snap math tests
+        sx, sy, fx, fy = snap_watermark_position(0.508, 0.492)
+        assert sx == 0.5 and sy == 0.5 and fx is True and fy is True
+        sx2, sy2, fx2, fy2 = snap_watermark_position(0.53, 0.30)
+        assert abs(sx2 - 0.53) < 1e-6 and abs(sy2 - 0.30) < 1e-6 and fx2 is False and fy2 is False
+
+        # Legacy 4-corner preset still renders cleanly
+        legacy_wm = WatermarkConfig.from_dict(
+            {"enabled": True, "mode": "text", "text": "Legacy", "position": "bottom-right"}
+        )
+        legacy_img = wm_r.apply(base_canvas, legacy_wm)
+        assert int(np.abs(legacy_img.astype(np.int16) - base_canvas.astype(np.int16)).max()) > 50
+
+        # ------------------------------------------------------------------
+        # 4) Dynamic Auto Zoom (anti-breathing, sustained pull, safeguard, zero black corners)
+        # ------------------------------------------------------------------
+        src_w, src_h, fps = 3840, 2160, 30.0
+        n_frames = 300  # 10s @ 30fps
+        pts = [i / fps for i in range(n_frames)]
+        base_tp = TransformParams(output_width=1080, output_height=1920, zoom=1.0, rotation_deg=0.0)
+
+        # 4a) Anti-breathing: 1.0s arm raise (+30%) and 0.8s squat (-25%)
+        h_breath = np.full(n_frames, 1400.0, dtype=np.float64)
+        h_breath[60:90] = 1400.0 * 1.30   # 1.0s arm raise
+        h_breath[180:204] = 1400.0 * 0.75 # 0.8s squat
+        bb_breath = [(1920.0 - 200.0, 1080.0 - 0.5 * h, 1920.0 + 200.0, 1080.0 + 0.5 * h) for h in h_breath]
+        az_cfg = TrajectoryStabilizationConfig(
+            stationary_lock=True,
+            vertical_lock=True,
+            auto_zoom=True,
+            auto_zoom_target_height=0.65,
+            auto_zoom_max_zoom=2.20,
+            auto_zoom_deadzone=0.08,
+            auto_zoom_damping=1.0,
+        )
+        z_breath = solve_auto_zoom_curve(bb_breath, src_w, src_h, base_tp, az_cfg, fps=fps)
+        breath_span = float(z_breath.max() - z_breath.min())
+        assert breath_span < 0.03, f"Auto Zoom breathed too much on brief gestures: span={breath_span:.4f}x"
+
+        # 4b) Sustained far walk: subject shrinks from 1400px -> 500px and stays for 4s
+        n_walk = 360  # 12s
+        pts_walk = [i / fps for i in range(n_walk)]
+        h_walk = np.full(n_walk, 1400.0, dtype=np.float64)
+        h_walk[90:150] = np.linspace(1400.0, 500.0, 60)
+        h_walk[150:] = 500.0
+        bb_walk = [(1920.0 - 200.0, 1080.0 - 0.5 * h, 1920.0 + 200.0, 1080.0 + 0.5 * h) for h in h_walk]
+        z_walk = solve_auto_zoom_curve(bb_walk, src_w, src_h, base_tp, az_cfg, fps=fps)
+        assert float(z_walk[20]) < 1.10
+        assert 1.90 <= float(z_walk[-1]) <= 2.20 + 1e-6, f"Expected zoom toward max 2.20, got {z_walk[-1]:.3f}"
+        max_step = float(np.max(np.abs(np.diff(z_walk))))
+        assert max_step < 0.04, f"Auto Zoom step too abrupt: max_step={max_step:.4f}x/frame"
+
+        # 4c) Safeguard: base_zoom > max_zoom must not crash or invert clip bounds
+        high_base_tp = TransformParams(output_width=1080, output_height=1920, zoom=2.50, rotation_deg=0.0)
+        low_cap_cfg = TrajectoryStabilizationConfig(auto_zoom=True, auto_zoom_max_zoom=1.80)
+        z_safe = solve_auto_zoom_curve(bb_walk, src_w, src_h, high_base_tp, low_cap_cfg, fps=fps)
+        assert np.allclose(z_safe, 2.50, atol=1e-6), "base_zoom > max_zoom safeguard failed"
+
+        # 4d) Zero black corners + cooperation with rotation=8°, Stationary Lock, Vertical Lock & Headroom
+        rot_tp = TransformParams(
+            output_width=1080,
+            output_height=1920,
+            zoom=1.0,
+            rotation_deg=8.0,
+            headroom_x=0.05,
+            headroom_y=0.04,
+        )
+        raw_c = [(1920.0 + 260.0 * math.sin(i / 45.0), 1080.0) for i in range(n_walk)]
+        solved = solve_stabilized_trajectory(
+            raw_centers=raw_c,
+            smoothed_centers=raw_c,
+            bboxes=bb_walk,
+            pts=pts_walk,
+            src_w=src_w,
+            src_h=src_h,
+            params=rot_tp,
+            config=az_cfg,
+            fps=fps,
+        )
+        assert solved.zooms is not None and len(solved.zooms) == n_walk
+        dst_corners = np.array(
+            [
+                [0.0, 0.0, 1.0],
+                [1079.0, 0.0, 1.0],
+                [0.0, 1919.0, 1.0],
+                [1079.0, 1919.0, 1.0],
+            ],
+            dtype=np.float64,
+        ).T
+        for i in range(0, n_walk, 3):
+            tp_i = TransformParams(
+                output_width=1080,
+                output_height=1920,
+                zoom=solved.zooms[i],
+                rotation_deg=8.0,
+                headroom_x=0.05,
+                headroom_y=0.04,
+            )
+            m, _ = compute_clamped_affine(src_w, src_h, solved.centers[i], tp_i)
+            m_inv = np.linalg.inv(np.vstack([m, [0.0, 0.0, 1.0]]))
+            src_pts = (m_inv @ dst_corners)[:2, :]
+            assert float(src_pts[0].min()) >= -0.01 and float(src_pts[0].max()) <= src_w - 0.99
+            assert float(src_pts[1].min()) >= -0.01 and float(src_pts[1].max()) <= src_h - 0.99
+
+        # 4e) Strict parity when auto_zoom=False
+        off_cfg = TrajectoryStabilizationConfig(stationary_lock=False, vertical_lock=False, auto_zoom=False)
+        t_frames = [
+            TrackFrame(
+                frame_index=i,
+                pts=pts_walk[i],
+                raw_center=raw_c[i],
+                smoothed_center=raw_c[i],
+                bbox=bb_walk[i],
+                state="locked_face",
+                confidence=0.95,
+                face_similarity=0.9,
+                body_similarity=0.9,
+            )
+            for i in range(45)
+        ]
+        tr_obj = TrackResult(
+            video_meta=src_meta,
+            config=TrackerConfig(verbose=False),
+            frames=t_frames,
+            warnings=[],
+        )
+        apply_stabilization_to_track(tr_obj, base_tp, off_cfg)
+        assert getattr(tr_obj, "auto_zooms", []) == []
+        for i, tf in enumerate(tr_obj.frames):
+            assert abs(tf.smoothed_center[0] - raw_c[i][0]) == 0.0
+            assert abs(tf.smoothed_center[1] - raw_c[i][1]) == 0.0
+
+        # 4f) Export integration with Auto Zoom enabled
+        tr_exp = TrackResult(
+            video_meta=src_meta,
+            config=TrackerConfig(verbose=False),
+            frames=[
+                TrackFrame(
+                    frame_index=i,
+                    pts=i / 30.0,
+                    raw_center=(960.0, 540.0),
+                    smoothed_center=(960.0, 540.0),
+                    bbox=(760.0, 260.0, 1160.0, 820.0 - 4.0 * i),
+                    state="locked_face",
+                    confidence=0.95,
+                    face_similarity=0.9,
+                    body_similarity=0.9,
+                )
+                for i in range(45)
+            ],
+            warnings=[],
+        )
+        apply_stabilization_to_track(
+            tr_exp,
+            TransformParams(output_width=720, output_height=1280, zoom=1.0),
+            az_cfg,
+        )
+        assert len(getattr(tr_exp, "auto_zooms", [])) == 45
+        az_export_out = tmp_dir / "auto_zoom_out.mp4"
+        exp_res = VideoExporter(ffmpeg_path=ffmpeg_path).export(
+            source_video=src_mp4,
+            output_path=az_export_out,
+            track_result=tr_exp,
+            transform_params=TransformParams(output_width=720, output_height=1280, zoom=1.0),
+            grade_params=ColorGradeParams(),
+            watermark_cfg=None,
+            export_config=ExportConfig(
+                codec=ExportCodec.H264_8BIT,
+                rate_control=RateControlMode.CONSTANT_QUALITY,
+                cq_value=24,
+                verbose=False,
+                ffmpeg_path=ffmpeg_path,
+            ),
+        )
+        assert az_export_out.is_file() and exp_res.cfr_frames_written >= 30
+        az_meta = VideoReader.probe(az_export_out)
+        assert (az_meta.width, az_meta.height) == (720, 1280)
+
+        # ------------------------------------------------------------------
+        # 5) Headless UI smoke test + StudioPreset roundtrip + Undo/Redo
+        # ------------------------------------------------------------------
+        app = QApplication.instance() or QApplication([])
+        win = MainWindow()
+        try:
+            win.inspector.chk_auto_zoom.setChecked(True)
+            win.inspector.sl_auto_zoom_target.set_value(72.0, emit=True)
+            win.inspector.sl_auto_zoom_max.set_value(2.40, emit=True)
+            win.inspector._align_wm_center_x()
+            assert abs(win.inspector.spin_wm_x.value() - 50.0) < 0.05
+            win.inspector._align_wm_bottom_center()
+            assert abs(win.inspector.spin_wm_x.value() - 50.0) < 0.05
+            assert abs(win.inspector.spin_wm_y.value() - 90.0) < 0.05
+
+            # Preset roundtrip preserves Auto Zoom & Watermark font_path
+            preset = win.get_current_preset()
+            preset.watermark.font_path = f1_path
+            p_json = tmp_dir / "v32a_preset.json"
+            preset.save_json(p_json)
+            loaded = StudioPreset.load_json(p_json)
+            assert loaded.auto_zoom_enabled is True
+            assert abs(loaded.auto_zoom_target_height - 0.72) < 1e-4
+            assert abs(loaded.auto_zoom_max_zoom - 2.40) < 1e-4
+            assert loaded.watermark.font_path == f1_path
+
+            # Undo restores Auto Zoom back to OFF
+            assert win.undo() is True
+            assert win.inspector.chk_auto_zoom.isChecked() is True
+            win._commit_undo_snapshot("wm_check")
+            win.preview.set_proxy_state("building", 42)
+            assert "42" in win.preview.btn_proxy.text()
+            win.preview.set_proxy_state("active")
+            win.preview.set_proxy_state("bypassed")
+            win.preview.set_proxy_state("idle")
+        finally:
+            if win._probe_worker is not None:
+                win._probe_worker.wait(5000)
+            win.close()
+            app.processEvents()
+
+    cuda_ok, _ = safe_cuda_available()
+    print(
+        f"    OK [v3.2-A]: 720p proxy (build/stream/cancel/cleanup), GPU LUT cache "
+        f"(cuda={cuda_ok}, diff={lut_diff}), fonts ({len(fonts)} found) + snap guides, "
+        f"Auto Zoom (breath={breath_span:.4f}x, walk_end={z_walk[-1]:.2f}x, max_step={max_step:.4f}x, zero black corners) passed."
+    )
+
+
+def run_v32b_tests() -> None:
+    """Verify Phase 3.2-B: Rec.709 Vectorscope, Skin Scope ROI, Color Profiles & Undo isolation."""
+    print(
+        "\n[v3.2-B] Verifying Rec.709 Vectorscope, Skin Scope ROI, Color Profiles & UI...",
+        flush=True,
+    )
+    import os
+    import subprocess as _sp
+    import tempfile
+
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtCore import QPointF, Qt
+    from PySide6.QtGui import QMouseEvent
+    from PySide6.QtWidgets import QApplication
+
+    from core.color_grade import ColorGradeParams, ColorSliceAdjustment, write_cube_lut
+    from core.scopes import (
+        SKIN_TONE_ANGLE_DEG,
+        VECTORSCOPE_LIMIT,
+        cbcr_angle_deg,
+        compute_vectorscope,
+        get_rec709_targets_75,
+        make_click_skin_roi,
+        rgb_to_rec709_cbcr,
+    )
+    from core.transform import TrajectoryStabilizationConfig
+    from core.watermark import WatermarkConfig
+    from ui.i18n import SUPPORTED_LANGUAGES, STRINGS, TOOLTIPS
+    from ui.main_window import MainWindow
+    from ui.preset_io import (
+        delete_color_profile,
+        list_color_profiles,
+        load_color_profile,
+        save_color_profile,
+    )
+
+    def _ang_diff(a: float, b: float) -> float:
+        d = abs(a - b) % 360.0
+        return min(d, 360.0 - d)
+
+    # 1) Zero Qt import check for core.scopes
+    chk = _sp.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys, core.scopes; assert not any('PySide6' in k for k in sys.modules)",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert chk.returncode == 0, f"core.scopes imported PySide6: {chk.stderr}"
+
+    # 2) Rec.709 6 primary/secondary angles (error < 1.0 deg) at both 75% and 100%
+    targets = {t.code: t for t in get_rec709_targets_75()}
+    assert set(targets.keys()) == {"R", "Mg", "B", "Cy", "G", "Yl"}
+    max_ang_err = 0.0
+    for code, t in targets.items():
+        for scale in (0.75, 1.0):
+            r_v = int(round((t.rgb_75[0] / 0.75) * scale * 255.0))
+            g_v = int(round((t.rgb_75[1] / 0.75) * scale * 255.0))
+            b_v = int(round((t.rgb_75[2] / 0.75) * scale * 255.0))
+            patch = np.full((64, 64, 3), (b_v, g_v, r_v), dtype=np.uint8)
+            res = compute_vectorscope(patch, grid_size=128)
+            assert res is not None and res.sample_count > 0
+            err = _ang_diff(res.mean_angle_deg, t.angle_deg)
+            max_ang_err = max(max_ang_err, err)
+            assert err < 1.0, (
+                f"Rec.709 angle mismatch for {code}@{int(scale*100)}%: "
+                f"got {res.mean_angle_deg:.2f}°, expected {t.angle_deg:.2f}° (err={err:.2f}°)"
+            )
+
+    # 3) Standard skin tone RGB(214, 158, 126) lands near 123 deg Skin Tone Line
+    skin_patch = np.full((64, 64, 3), (126, 158, 214), dtype=np.uint8)  # BGR
+    skin_res = compute_vectorscope(skin_patch, grid_size=128)
+    assert skin_res is not None
+    skin_err = _ang_diff(skin_res.mean_angle_deg, SKIN_TONE_ANGLE_DEG)
+    assert skin_err < 6.0, (
+        f"Skin tone RGB(214,158,126) too far from 123° I-Line: got {skin_res.mean_angle_deg:.2f}°"
+    )
+
+    # 4) Performance benchmark on 405x720 preview frame
+    rng = np.random.default_rng(42)
+    perf_frame = rng.integers(0, 256, size=(720, 405, 3), dtype=np.uint8)
+    _ = compute_vectorscope(perf_frame, grid_size=128)  # warmup
+    t0 = time.perf_counter()
+    for _ in range(25):
+        _ = compute_vectorscope(perf_frame, grid_size=128)
+    avg_ms = (time.perf_counter() - t0) * 1000.0 / 25.0
+    assert avg_ms < 5.0, f"Vectorscope too slow on 405x720 frame: {avg_ms:.2f}ms/frame"
+
+    # 5) Red background + central skin patch ROI isolation
+    comp = np.full((400, 400, 3), (20, 20, 220), dtype=np.uint8)  # BGR: strong Red
+    comp[160:240, 160:240] = (126, 158, 214)  # BGR: central 80x80 skin patch
+    full_res = compute_vectorscope(comp, roi=None, grid_size=128)
+    roi_res = compute_vectorscope(comp, roi=(0.45, 0.45, 0.10, 0.10), grid_size=128)
+    assert full_res is not None and roi_res is not None
+    assert _ang_diff(full_res.mean_angle_deg, targets["R"].angle_deg) < 5.0
+    assert _ang_diff(roi_res.mean_angle_deg, skin_res.mean_angle_deg) < 0.2
+    # Confirm 100% of non-zero density bins in ROI sit inside the skin bin (zero red leak)
+    red_cb, red_cr = rgb_to_rec709_cbcr(220.0 / 255.0, 20.0 / 255.0, 20.0 / 255.0)
+    ry_nz, rx_nz = np.nonzero(roi_res.counts > 0)
+    assert ry_nz.size > 0
+    for gy_i, gx_i in zip(ry_nz.tolist(), rx_nz.tolist()):
+        bin_cb = ((gx_i / 127.0) * 2.0 - 1.0) * VECTORSCOPE_LIMIT
+        bin_cr = (1.0 - (gy_i / 127.0) * 2.0) * VECTORSCOPE_LIMIT
+        ang = cbcr_angle_deg(bin_cb, bin_cr)
+        assert _ang_diff(ang, skin_res.mean_angle_deg) < 4.0, (
+            f"Background leaked into Skin ROI scope at angle {ang:.2f}°"
+        )
+        assert math.hypot(bin_cb - red_cb, bin_cr - red_cr) > 0.15
+
+    # Click ROI helper clamping
+    c_mid = make_click_skin_roi(0.5, 0.5, 0.08)
+    assert all(abs(a - b) < 1e-6 for a, b in zip(c_mid, (0.46, 0.46, 0.08, 0.08)))
+    c_tl = make_click_skin_roi(0.0, 0.0, 0.08)
+    assert all(abs(a - b) < 1e-6 for a, b in zip(c_tl, (0.0, 0.0, 0.08, 0.08)))
+    c_br = make_click_skin_roi(1.0, 1.0, 0.08)
+    assert all(abs(a - b) < 1e-6 for a, b in zip(c_br, (0.92, 0.92, 0.08, 0.08)))
+
+    # 6) 4-language i18n completeness for all keys
+    ref_s = set(STRINGS["en"].keys())
+    ref_t = set(TOOLTIPS["en"].keys())
+    for lang_code, _ in SUPPORTED_LANGUAGES:
+        assert set(STRINGS[lang_code].keys()) == ref_s, f"STRINGS mismatch in {lang_code}"
+        assert set(TOOLTIPS[lang_code].keys()) == ref_t, f"TOOLTIPS mismatch in {lang_code}"
+
+    # 7) Standalone Color Profile IO + strict isolation + 1-step Undo without trajectory recompute + UI smoke
+    app = QApplication.instance() or QApplication([])
+    with tempfile.TemporaryDirectory(prefix="autofancam_v32b_") as tmp_str:
+        tmp_dir = Path(tmp_str)
+        prof_dir = tmp_dir / "color_profiles"
+        cube_path = tmp_dir / "v32b_lut.cube"
+        write_cube_lut(
+            np.stack(
+                np.meshgrid(
+                    np.linspace(0, 1, 17, dtype=np.float32),
+                    np.linspace(0, 1, 17, dtype=np.float32),
+                    np.linspace(0, 1, 17, dtype=np.float32),
+                    indexing="ij",
+                )[::-1],
+                axis=-1,
+            ),
+            cube_path,
+        )
+
+        custom_grade = ColorGradeParams(
+            temperature=16.5,
+            tint=-5.5,
+            exposure=0.45,
+            contrast=18.0,
+            highlights=-22.0,
+            shadows=24.0,
+            whites=10.0,
+            blacks=-12.0,
+            saturation=9.0,
+            vibrance=15.0,
+            slices={
+                "skin": ColorSliceAdjustment(hue=3.5, saturation=-8.0, luminance=6.0),
+                "red": ColorSliceAdjustment(hue=-2.0, saturation=12.0, luminance=-4.0),
+            },
+            lut_path=str(cube_path),
+            lut_intensity=0.72,
+        )
+        saved_path = save_color_profile("Stage Warm Look", custom_grade, profiles_dir=prof_dir)
+        listed = list_color_profiles(prof_dir)
+        assert len(listed) == 1 and listed[0][0] == "Stage Warm Look"
+        reloaded = load_color_profile(saved_path)
+        assert reloaded.to_dict()["color"] == custom_grade.to_dict()
+
+        win = MainWindow()
+        try:
+            win.inspector._color_profiles_dir = prof_dir
+            win.inspector.refresh_color_profiles()
+            assert win.inspector.combo_color_profile.count() == 2
+
+            # Configure non-default Framing / Aspect / Auto Zoom / Watermark / Export
+            idx_23 = win.combo_aspect.findData("2:3")
+            win.combo_aspect.setCurrentIndex(idx_23)
+            win.inspector.sl_zoom.set_value(1.35, emit=False)
+            win.inspector.set_stabilization_config(
+                TrajectoryStabilizationConfig(
+                    stationary_lock=True,
+                    vertical_lock=True,
+                    auto_zoom=True,
+                    auto_zoom_max_zoom=2.40,
+                ),
+                emit=False,
+            )
+            win.inspector.set_watermark_config(
+                WatermarkConfig(enabled=True, mode="text", text="TestWM", opacity=0.75)
+            )
+            win.inspector.set_export_settings(
+                codec=ExportCodec.HEVC_10BIT,
+                rate_control=RateControlMode.CUSTOM_VBR,
+                target_bitrate_mbps=75.0,
+            )
+            win._undo_mgr.reset(win.get_current_preset().to_dict())
+            win._refresh_undo_buttons()
+
+            snap_before = win.get_current_preset().to_dict()
+            recompute_calls = [0]
+            orig_recompute = win._recompute_trajectory
+
+            def _spy_recompute() -> None:
+                recompute_calls[0] += 1
+                orig_recompute()
+
+            win._recompute_trajectory = _spy_recompute  # type: ignore[method-assign]
+
+            # Apply standalone Color Profile -> only Color changes, 0 trajectory recomputes, 1 undo step
+            assert win.inspector.apply_color_profile_path(saved_path, commit_undo=True) is True
+            snap_after = win.get_current_preset().to_dict()
+            assert snap_after["color"] == custom_grade.to_dict()
+            for key in (
+                "aspect_ratio",
+                "output_width",
+                "output_height",
+                "zoom",
+                "rotation_deg",
+                "headroom_x",
+                "headroom_y",
+                "auto_zoom_enabled",
+                "auto_zoom_max_zoom",
+                "watermark",
+                "export_codec",
+                "rate_control_mode",
+                "target_bitrate_mbps",
+            ):
+                assert snap_after[key] == snap_before[key], (
+                    f"Color Profile modified unrelated key '{key}': {snap_before[key]} -> {snap_after[key]}"
+                )
+            assert recompute_calls[0] == 0, "Applying Color Profile triggered trajectory recompute!"
+            assert win._undo_mgr.undo_count() == 1
+
+            # Undo restores previous color without triggering trajectory recompute
+            assert win.undo() is True
+            snap_undo = win.get_current_preset().to_dict()
+            assert snap_undo["color"] == snap_before["color"]
+            assert recompute_calls[0] == 0, "Undoing Color Profile triggered trajectory recompute!"
+
+            # Delete Color Profile & refresh combo
+            assert delete_color_profile(saved_path) is True
+            assert list_color_profiles(prof_dir) == []
+            win.inspector.refresh_color_profiles()
+            assert win.inspector.combo_color_profile.count() == 1
+
+            # UI Smoke: in-place scope switching & WB Eyedropper <-> Skin ROI mutual exclusion
+            cs = win.inspector.color_scope
+            assert cs.mode() == "histogram"
+            assert cs.histogram.height() == 68
+            assert cs.btn_skin_roi.isHidden()
+
+            win.preview.set_eyedropper_mode(True)
+            assert win.preview.display.eyedropper_active is True
+
+            cs.set_mode("vectorscope", emit=True)
+            assert cs.mode() == "vectorscope"
+            assert cs.vectorscope.height() == 156
+            assert not cs.btn_skin_roi.isHidden()
+            assert cs.histogram.isHidden()
+
+            cs.btn_skin_roi.setChecked(True)
+            assert win.preview.display.skin_roi_active is True
+            assert win.preview.display.eyedropper_active is False, (
+                "Enabling Skin ROI must automatically disable WB Eyedropper"
+            )
+
+            # Turning WB Eyedropper back ON disables Skin ROI
+            win.preview.set_eyedropper_mode(True)
+            assert win.preview.display.eyedropper_active is True
+            assert win.preview.display.skin_roi_active is False
+            assert cs.btn_skin_roi.isChecked() is False
+
+            # Simulate single click ROI on PreviewCanvas display
+            win.preview.display.set_preview_bgr(comp)
+            win.preview.display.resize(400, 400)
+            cs.btn_skin_roi.setChecked(True)
+            rect = win.preview.display._compute_draw_rect()
+            center_pt = QPointF(rect.center().x(), rect.center().y())
+            ev_press = QMouseEvent(
+                QMouseEvent.Type.MouseButtonPress,
+                center_pt,
+                center_pt,
+                Qt.MouseButton.LeftButton,
+                Qt.MouseButton.LeftButton,
+                Qt.KeyboardModifier.NoModifier,
+            )
+            ev_rel = QMouseEvent(
+                QMouseEvent.Type.MouseButtonRelease,
+                center_pt,
+                center_pt,
+                Qt.MouseButton.LeftButton,
+                Qt.MouseButton.NoButton,
+                Qt.KeyboardModifier.NoModifier,
+            )
+            win.preview._last_graded_bgr = comp
+            win.preview.display.mousePressEvent(ev_press)
+            win.preview.display.mouseReleaseEvent(ev_rel)
+            assert win.preview.skin_roi is not None
+            assert cs._skin_roi is not None
+            assert not cs.btn_clear_roi.isHidden()
+            assert cs.vectorscope._result is not None
+            assert _ang_diff(cs.vectorscope._result.mean_angle_deg, skin_res.mean_angle_deg) < 1.0
+
+            # Clear ROI returns to full-frame vectorscope
+            cs.btn_clear_roi.click()
+            assert win.preview.skin_roi is None
+            assert cs._skin_roi is None
+            assert cs.btn_clear_roi.isHidden()
+            assert cs.vectorscope._result is not None
+            assert _ang_diff(cs.vectorscope._result.mean_angle_deg, targets["R"].angle_deg) < 5.0
+
+            # 4-language live retranslate smoke
+            for lang_code, _ in SUPPORTED_LANGUAGES:
+                win.set_language_code(lang_code, persist=False)
+                app.processEvents()
+        finally:
+            if win._probe_worker is not None:
+                win._probe_worker.wait(5000)
+            win.close()
+            app.processEvents()
+
+    print(
+        f"    OK [v3.2-B]: Rec.709 6-primary (max_err={max_ang_err:.2f}°), "
+        f"Skin I-Line (err={skin_err:.2f}°), 405x720={avg_ms:.2f}ms/frame, "
+        f"ROI isolation (100% skin), Color Profile isolation/undo (0 traj recomputes) & UI smoke passed."
+    )
+
+
 def run_self_test() -> int:
     print("\n[1/7] Checking environment & core imports...")
     rep = print_environment_report(get_environment_report(probe_hw=True))
@@ -2606,6 +3385,8 @@ def run_self_test() -> int:
     run_phase_cd_tests()
     run_phase_e_tests()
     run_v31_tests()
+    run_v32a_tests()
+    run_v32b_tests()
     exporter = VideoExporter(ffmpeg_path=ffmpeg_path)
     export_transform = TransformParams.from_aspect(
         "9:16", zoom=1.10, rotation_deg=8.5, headroom_y=0.08
@@ -2989,6 +3770,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Run v3.1 tests (real-time clock/frame-drop, preview stream, audio fallback, proxy align & Undo/Redo)",
     )
+    p.add_argument(
+        "--test-v32a",
+        action="store_true",
+        help="Run v3.2-A tests (720p proxy, GPU LUT cache, watermark fonts/snap, Auto Zoom & UI)",
+    )
+    p.add_argument(
+        "--test-v32b",
+        action="store_true",
+        help="Run v3.2-B tests (Rec.709 Vectorscope, Skin ROI, Color Profiles & UI)",
+    )
     p.add_argument("--video", type=str, help="Input video path")
     p.add_argument("--output", type=str, help="Output video path")
     p.add_argument("--samples", type=int, default=12, help="Number of keyframes (5-20, default 12)")
@@ -3068,6 +3859,14 @@ def main() -> int:
     if args.test_v31:
         run_v31_tests()
         print("\nV3.1 TESTS PASSED.")
+        return 0
+    if args.test_v32a:
+        run_v32a_tests()
+        print("\nV3.2-A TESTS PASSED.")
+        return 0
+    if args.test_v32b:
+        run_v32b_tests()
+        print("\nV3.2-B TESTS PASSED.")
         return 0
     if args.self_test:
         return run_self_test()

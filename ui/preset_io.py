@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
 from core.color_grade import ColorGradeParams
+from core.paths import get_color_profiles_dir
 from core.exporter import (
     AutoMatchStrategy,
     CQTier,
@@ -52,6 +54,12 @@ class StudioPreset:
     stationary_deadzone_width: float = 0.10
     anchor_mode: str = ANCHOR_SMART_CORE
     vertical_lock_enabled: bool = False
+    # v3.2 Dynamic Auto Zoom controls (OFF by default for 100% v1/v2 parity)
+    auto_zoom_enabled: bool = False
+    auto_zoom_target_height: float = 0.65
+    auto_zoom_max_zoom: float = 2.20
+    auto_zoom_deadzone: float = 0.08
+    auto_zoom_damping: float = 1.00
     color: ColorGradeParams = field(default_factory=ColorGradeParams)
     watermark: WatermarkConfig = field(default_factory=WatermarkConfig)
     # Legacy v1 export preset key (kept for 100% v1 preset compatibility)
@@ -109,6 +117,11 @@ class StudioPreset:
             "stationary_deadzone_width": float(self.stationary_deadzone_width),
             "anchor_mode": str(self.anchor_mode),
             "vertical_lock_enabled": bool(self.vertical_lock_enabled),
+            "auto_zoom_enabled": bool(self.auto_zoom_enabled),
+            "auto_zoom_target_height": float(self.auto_zoom_target_height),
+            "auto_zoom_max_zoom": float(self.auto_zoom_max_zoom),
+            "auto_zoom_deadzone": float(self.auto_zoom_deadzone),
+            "auto_zoom_damping": float(self.auto_zoom_damping),
             "color": self.color.to_dict(),
             "watermark": self.watermark.to_dict(),
             "export_preset": str(self.export_preset),
@@ -167,6 +180,11 @@ class StudioPreset:
         out_w = snap_even_dimension(data.get("output_width", 1080), minimum=64, maximum=4320)
         out_h = snap_even_dimension(data.get("output_height", 1920), minimum=64, maximum=4320)
 
+        az_target = max(0.50, min(0.85, float(data.get("auto_zoom_target_height", 0.65))))
+        az_max = max(1.20, min(3.00, float(data.get("auto_zoom_max_zoom", 2.20))))
+        az_dz = max(0.04, min(0.15, float(data.get("auto_zoom_deadzone", 0.08))))
+        az_damp = max(0.50, min(2.00, float(data.get("auto_zoom_damping", 1.00))))
+
         return cls(
             aspect_ratio=aspect_ratio,
             output_width=out_w,
@@ -181,6 +199,11 @@ class StudioPreset:
             stationary_deadzone_width=dz_w,
             anchor_mode=anchor_mode,
             vertical_lock_enabled=bool(data.get("vertical_lock_enabled", False)),
+            auto_zoom_enabled=bool(data.get("auto_zoom_enabled", False)),
+            auto_zoom_target_height=az_target,
+            auto_zoom_max_zoom=az_max,
+            auto_zoom_deadzone=az_dz,
+            auto_zoom_damping=az_damp,
             color=color,
             watermark=watermark,
             export_preset=raw_exp_preset,
@@ -204,3 +227,103 @@ class StudioPreset:
     def load_json(cls, path: str | Path) -> StudioPreset:
         data = json.loads(Path(path).read_text(encoding="utf-8"))
         return cls.from_dict(data)
+
+
+_COLOR_PROFILE_TYPE = "autofancam_color_profile"
+_INVALID_FILENAME_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]+')
+
+
+def _sanitize_profile_name(name: str) -> str:
+    cleaned = _INVALID_FILENAME_RE.sub("_", str(name or "").strip())
+    cleaned = cleaned.rstrip(". ").strip()
+    if not cleaned:
+        raise ValueError("Color profile name cannot be empty.")
+    return cleaned
+
+
+@dataclass
+class ColorProfile:
+    """Standalone color grading preset storing only ColorGradeParams."""
+
+    name: str
+    color: ColorGradeParams = field(default_factory=ColorGradeParams)
+    version: str = "1.0"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "type": _COLOR_PROFILE_TYPE,
+            "version": str(self.version),
+            "name": str(self.name),
+            "color": self.color.to_dict(),
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any], fallback_name: str = "") -> ColorProfile:
+        raw_color = data.get("color", data) if isinstance(data, dict) else {}
+        if not isinstance(raw_color, dict):
+            raw_color = {}
+        name = str(data.get("name", "") if isinstance(data, dict) else "").strip() or fallback_name
+        ver = str(data.get("version", "1.0") if isinstance(data, dict) else "1.0")
+        return cls(
+            name=name or "Untitled",
+            color=ColorGradeParams.from_dict(raw_color),
+            version=ver,
+        )
+
+    def save_json(self, path: str | Path) -> Path:
+        out = Path(path)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(json.dumps(self.to_dict(), indent=2, ensure_ascii=False), encoding="utf-8")
+        return out
+
+    @classmethod
+    def load_json(cls, path: str | Path) -> ColorProfile:
+        p = Path(path)
+        data = json.loads(p.read_text(encoding="utf-8"))
+        return cls.from_dict(data, fallback_name=p.stem)
+
+
+def list_color_profiles(profiles_dir: Path | None = None) -> list[tuple[str, Path]]:
+    """List saved color profile JSON files as (display_name, path) sorted by name."""
+    root = Path(profiles_dir) if profiles_dir is not None else get_color_profiles_dir()
+    if not root.is_dir():
+        return []
+    items: list[tuple[str, Path]] = []
+    for cand in root.glob("*.json"):
+        if not cand.is_file():
+            continue
+        try:
+            profile = ColorProfile.load_json(cand)
+            items.append((profile.name, cand.resolve()))
+        except Exception:
+            continue
+    items.sort(key=lambda pair: pair[0].lower())
+    return items
+
+
+def save_color_profile(
+    name: str,
+    color: ColorGradeParams,
+    profiles_dir: Path | None = None,
+) -> Path:
+    """Save ColorGradeParams as a standalone JSON profile in presets/color/."""
+    safe_stem = _sanitize_profile_name(name)
+    root = Path(profiles_dir) if profiles_dir is not None else get_color_profiles_dir()
+    root.mkdir(parents=True, exist_ok=True)
+    out = root / f"{safe_stem}.json"
+    ColorProfile(name=str(name).strip(), color=color).save_json(out)
+    return out.resolve()
+
+
+def load_color_profile(path: str | Path) -> ColorProfile:
+    """Load a standalone ColorProfile JSON file."""
+    return ColorProfile.load_json(path)
+
+
+def delete_color_profile(path: str | Path) -> bool:
+    """Delete a saved ColorProfile JSON file if it exists."""
+    p = Path(path)
+    if p.is_file():
+        p.unlink()
+        return True
+    return False

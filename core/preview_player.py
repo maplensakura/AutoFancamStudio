@@ -4,15 +4,18 @@ from __future__ import annotations
 
 import bisect
 import collections
+import hashlib
+import re
 import subprocess
 import threading
 import time
+from pathlib import Path
 from typing import Callable
 
 import numpy as np
 
 from .env_check import find_ffmpeg
-from .paths import subprocess_no_window_kwargs
+from .paths import get_preview_proxy_dir, subprocess_no_window_kwargs
 from .video_io import VideoFrameData, VideoMetadata, VideoReader, compute_proxy_size
 
 # Cache the fastest working decode backend per (path, proxy_w, proxy_h)
@@ -145,6 +148,223 @@ def _terminate_proc(proc: subprocess.Popen[bytes] | None, wait_timeout: float = 
                 pass
 
 
+def cleanup_preview_proxy(path: str | Path | None) -> None:
+    """Safely delete a generated preview proxy file if it exists."""
+    if not path:
+        return
+    try:
+        p = Path(path)
+        if p.is_file():
+            p.unlink(missing_ok=True)
+    except Exception:
+        pass
+
+
+def _sanitize_proxy_stem(name: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", name).strip("._-")
+    return (cleaned[:40] or "video")
+
+
+def generate_preview_proxy(
+    source_path: str | Path,
+    meta: VideoMetadata,
+    output_path: str | Path | None = None,
+    proxy_max_dim: int = 1280,
+    prefer_nvenc: bool = True,
+    progress_callback: Callable[[int], None] | None = None,
+    cancel_event: threading.Event | None = None,
+    ffmpeg_path: str | None = None,
+) -> Path:
+    """Generate a lightweight 720p 8-bit H.264 video-only proxy for smooth real-time playback.
+
+    Tries h264_nvenc first when prefer_nvenc=True and falls back cleanly to libx264.
+    All subprocesses run with CREATE_NO_WINDOW on Windows.
+    """
+    ff = find_ffmpeg(ffmpeg_path)
+    if not ff:
+        raise RuntimeError("FFmpeg is required to generate a preview proxy.")
+
+    src = Path(source_path)
+    if not src.is_file():
+        raise FileNotFoundError(f"Source video not found: {src}")
+
+    pw, ph = compute_proxy_size(meta.width, meta.height, max(256, int(proxy_max_dim)))
+    if output_path is None:
+        digest = hashlib.sha1(
+            f"{src.resolve()}|{time.time_ns()}|{pw}x{ph}".encode("utf-8", errors="ignore")
+        ).hexdigest()[:8]
+        out_path = get_preview_proxy_dir() / f"proxy_{_sanitize_proxy_stem(src.stem)}_{digest}.mp4"
+    else:
+        out_path = Path(output_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_out = out_path.with_suffix(".tmp.mp4")
+
+    candidates: list[tuple[str, list[str]]] = []
+    if prefer_nvenc:
+        candidates.append(
+            (
+                "h264_nvenc",
+                [
+                    "-c:v", "h264_nvenc",
+                    "-preset", "p1",
+                    "-tune", "ll",
+                    "-rc", "constqp",
+                    "-qp", "24",
+                    "-g", "30",
+                    "-bf", "0",
+                    "-pix_fmt", "yuv420p",
+                ],
+            )
+        )
+    candidates.append(
+        (
+            "libx264",
+            [
+                "-c:v", "libx264",
+                "-preset", "ultrafast",
+                "-crf", "23",
+                "-g", "30",
+                "-bf", "0",
+                "-pix_fmt", "yuv420p",
+            ],
+        )
+    )
+
+    duration = max(0.1, float(meta.duration or 0.0))
+    last_err = ""
+
+    for enc_name, enc_args in candidates:
+        if cancel_event is not None and cancel_event.is_set():
+            cleanup_preview_proxy(tmp_out)
+            raise InterruptedError("Preview proxy generation cancelled.")
+
+        cleanup_preview_proxy(tmp_out)
+        cmd = [
+            ff,
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-i",
+            str(src),
+            "-vf",
+            f"scale={pw}:{ph}:flags=fast_bilinear",
+            "-fps_mode",
+            "passthrough",
+            "-an",
+            "-sn",
+            "-dn",
+            *enc_args,
+            "-movflags",
+            "+faststart",
+            "-progress",
+            "pipe:1",
+            "-nostats",
+            str(tmp_out),
+        ]
+
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                bufsize=1,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                **subprocess_no_window_kwargs(),
+            )
+        except Exception as exc:
+            last_err = f"{enc_name}: {exc}"
+            continue
+
+        stderr_chunks: list[str] = []
+        done_evt = threading.Event()
+
+        def _drain_stderr() -> None:
+            if proc.stderr is None:
+                return
+            try:
+                while True:
+                    chunk = proc.stderr.read(4096)
+                    if not chunk:
+                        break
+                    stderr_chunks.append(chunk)
+            except Exception:
+                pass
+
+        def _cancel_watcher() -> None:
+            if cancel_event is None:
+                return
+            while not done_evt.is_set():
+                if cancel_event.is_set():
+                    _terminate_proc(proc, wait_timeout=0.5)
+                    return
+                done_evt.wait(timeout=0.05)
+
+        t_err = threading.Thread(target=_drain_stderr, daemon=True)
+        t_err.start()
+        t_watch = threading.Thread(target=_cancel_watcher, daemon=True)
+        if cancel_event is not None:
+            t_watch.start()
+
+        last_pct = -1
+        try:
+            if proc.stdout is not None:
+                for raw_line in proc.stdout:
+                    if cancel_event is not None and cancel_event.is_set():
+                        _terminate_proc(proc, wait_timeout=0.5)
+                        break
+                    line = raw_line.strip()
+                    if not line:
+                        continue
+                    us_val: int | None = None
+                    if line.startswith("out_time_us="):
+                        val_s = line.split("=", 1)[1].strip()
+                        if val_s.lstrip("-").isdigit():
+                            us_val = int(val_s)
+                    elif line.startswith("out_time_ms="):
+                        val_s = line.split("=", 1)[1].strip()
+                        if val_s.lstrip("-").isdigit():
+                            us_val = int(val_s)
+                    if us_val is not None and us_val >= 0 and progress_callback is not None:
+                        pct = int(min(99, max(0, round(100.0 * (us_val / 1_000_000.0) / duration))))
+                        if pct != last_pct:
+                            last_pct = pct
+                            progress_callback(pct)
+            rc = proc.wait(timeout=5.0)
+        except Exception as exc:
+            _terminate_proc(proc, wait_timeout=0.5)
+            rc = -1
+            last_err = f"{enc_name}: {exc}"
+        finally:
+            done_evt.set()
+            if proc.stdout is not None:
+                try:
+                    proc.stdout.close()
+                except Exception:
+                    pass
+            t_err.join(timeout=0.5)
+            if t_watch.is_alive():
+                t_watch.join(timeout=0.3)
+
+        if cancel_event is not None and cancel_event.is_set():
+            cleanup_preview_proxy(tmp_out)
+            raise InterruptedError("Preview proxy generation cancelled.")
+
+        if rc == 0 and tmp_out.is_file() and tmp_out.stat().st_size > 0:
+            tmp_out.replace(out_path)
+            if progress_callback is not None:
+                progress_callback(100)
+            return out_path
+
+        err_txt = "".join(stderr_chunks).strip()
+        last_err = f"{enc_name} exited with code {rc}: {err_txt[-400:]}"
+        cleanup_preview_proxy(tmp_out)
+
+    raise RuntimeError(f"Failed to generate preview proxy: {last_err}")
+
+
 class PreviewVideoStream:
     """Background hardware-accelerated FFmpeg proxy stream with ring buffer and frame dropping."""
 
@@ -159,12 +379,16 @@ class PreviewVideoStream:
         use_hw_decode: bool = True,
         first_frame_timeout: float = 1.5,
         ffmpeg_path: str | None = None,
+        source_rotation_override: int | None = None,
     ) -> None:
         self.path = str(path)
         self.meta = meta
         self.start_time = max(0.0, float(start_time))
         self.proxy_max_dim = max(64, int(proxy_max_dim))
         self.proxy_size = compute_proxy_size(meta.width, meta.height, self.proxy_max_dim)
+        self._source_rotation = (
+            int(meta.rotation) if source_rotation_override is None else int(source_rotation_override)
+        )
         self._fps = meta.fps if meta.fps > 1e-3 else 30.0
         self._pts_table = list(pts_table) if pts_table else None
         self._base_pts_idx = self._find_base_pts_index()
@@ -204,7 +428,7 @@ class PreviewVideoStream:
             return ["ffmpeg_cpu"]
         base = (
             ["cuda_gpu_scale", "cuda_cpu_scale", "ffmpeg_cpu"]
-            if self.meta.rotation == 0
+            if self._source_rotation == 0
             else ["cuda_cpu_scale", "ffmpeg_cpu"]
         )
         cached = get_cached_decode_mode(self.path, pw, ph)

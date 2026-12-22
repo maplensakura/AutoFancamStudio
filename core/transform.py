@@ -305,9 +305,15 @@ class TrajectoryStabilizationConfig:
     min_lock_sec: float = 0.25  # Suppress tiny lock flickers
     y_damping_window_sec: float = 1.6  # Heavy non-causal Y damping window
     y_head_top_base_ratio: float = 0.10  # Default headroom_y=0.0 -> 10% top margin
+    # v3.2 Dynamic Auto Zoom controls (OFF by default for 100% v1/v2 parity)
+    auto_zoom: bool = False
+    auto_zoom_target_height: float = 0.65  # 0.50..0.85 of output crop height
+    auto_zoom_max_zoom: float = 2.20  # 1.20..3.00 upper cap
+    auto_zoom_deadzone: float = 0.08  # 0.04..0.15 relative height deadband (~±8%)
+    auto_zoom_damping: float = 1.0  # 0.50..2.00 smoothing/damping multiplier
 
     def is_active(self) -> bool:
-        return bool(self.stationary_lock or self.vertical_lock)
+        return bool(self.stationary_lock or self.vertical_lock or self.auto_zoom)
 
 
 def default_handheld_stabilization_config() -> TrajectoryStabilizationConfig:
@@ -329,6 +335,7 @@ class TrajectorySolveResult:
     anchor_centers: list[tuple[float, float]]
     crop_width: float
     crop_height: float
+    zooms: list[float] | None = None
 
 
 def compute_crop_dimensions(
@@ -518,6 +525,127 @@ def _find_true_runs(mask: np.ndarray) -> list[tuple[int, int]]:
     return runs
 
 
+def _apply_log_deadband_1d(log_vals: np.ndarray, log_dz: float) -> np.ndarray:
+    """Symmetric hysteresis deadband in log space to suppress breathing/bobbing."""
+    n = len(log_vals)
+    if n == 0 or log_dz <= 1e-6:
+        return log_vals.astype(np.float64, copy=True)
+
+    def _pass(arr: np.ndarray) -> np.ndarray:
+        out = np.empty(n, dtype=np.float64)
+        held = float(arr[0])
+        out[0] = held
+        for i in range(1, n):
+            v = float(arr[i])
+            if v > held + log_dz:
+                held = v - log_dz
+            elif v < held - log_dz:
+                held = v + log_dz
+            out[i] = held
+        return out
+
+    fwd = _pass(log_vals)
+    bwd = _pass(log_vals[::-1])[::-1]
+    return 0.5 * (fwd + bwd)
+
+
+def _clamp_log_rate_1d(log_vals: np.ndarray, max_step: float) -> np.ndarray:
+    """Forward+backward slew-rate clamp in log space to prevent jarring zoom jumps."""
+    n = len(log_vals)
+    if n <= 1 or max_step <= 1e-6:
+        return log_vals.astype(np.float64, copy=True)
+    fwd = log_vals.astype(np.float64, copy=True)
+    for i in range(1, n):
+        diff = fwd[i] - fwd[i - 1]
+        if diff > max_step:
+            fwd[i] = fwd[i - 1] + max_step
+        elif diff < -max_step:
+            fwd[i] = fwd[i - 1] - max_step
+    bwd = fwd.copy()
+    for i in range(n - 2, -1, -1):
+        diff = bwd[i] - bwd[i + 1]
+        if diff > max_step:
+            bwd[i] = bwd[i + 1] + max_step
+        elif diff < -max_step:
+            bwd[i] = bwd[i + 1] - max_step
+    return 0.5 * (fwd + bwd)
+
+
+def solve_auto_zoom_curve(
+    bboxes: Sequence[tuple[float, float, float, float] | None],
+    src_w: int,
+    src_h: int,
+    params: TransformParams,
+    config: TrajectoryStabilizationConfig,
+    fps: float = 30.0,
+) -> np.ndarray:
+    """Compute anti-breathing dynamic zoom curve from subject bbox heights.
+
+    Pipeline: missing-frame interpolation -> large-window rolling median ->
+    symmetric relative-height deadband (~±8%) -> heavy log-space Gaussian damping
+    with rate limit. Guarantees effective_max = max(base_zoom, max_zoom).
+    """
+    n = len(bboxes)
+    base_zoom = max(1.0, float(params.zoom))
+    effective_max = max(base_zoom, max(1.0, float(config.auto_zoom_max_zoom)))
+    if n == 0:
+        return np.empty(0, dtype=np.float64)
+    if not config.auto_zoom:
+        return np.full(n, base_zoom, dtype=np.float64)
+
+    has_bbox = np.zeros(n, dtype=bool)
+    bh = np.zeros(n, dtype=np.float64)
+    for i, bb in enumerate(bboxes):
+        if bb is not None and len(bb) == 4:
+            x1, y1, x2, y2 = float(bb[0]), float(bb[1]), float(bb[2]), float(bb[3])
+            if x2 > x1 + 1.0 and y2 > y1 + 2.0:
+                has_bbox[i] = True
+                bh[i] = y2 - y1
+
+    if not np.any(has_bbox):
+        return np.full(n, base_zoom, dtype=np.float64)
+
+    eff_fps = float(max(5.0, fps or 30.0))
+    bh_interp = _interpolate_missing(bh, has_bbox)
+
+    # Match exact scale denominator used in compute_clamped_affine()
+    w_out = max(2, int(params.output_width))
+    h_out = max(2, int(params.output_height))
+    margin = 0.5 if (src_w > 4 and src_h > 4) else 0.0
+    avail_w = float(src_w - 1) - 2.0 * margin
+    avail_h = float(src_h - 1) - 2.0 * margin
+    s_base = min(avail_w / float(w_out), avail_h / float(h_out))
+    crop_h_base = max(4.0, s_base * float(h_out))
+
+    # Stage 1: Large-window rolling median rejects 1-2s arm raises, jumps, and squats
+    damping = float(np.clip(config.auto_zoom_damping, 0.5, 2.0))
+    med_sec = float(np.clip(2.4 * damping, 1.4, 4.5))
+    med_win = max(5, int(round(med_sec * eff_fps))) | 1
+    h_med = np.maximum(4.0, _rolling_percentile_1d(bh_interp, med_win, q=50.0))
+
+    # Stage 2: Symmetric relative-height hysteresis deadband (±8% default)
+    dz = float(np.clip(config.auto_zoom_deadzone, 0.0, 0.25))
+    log_h = np.log(h_med)
+    log_dz = math.log(1.0 + dz) if dz > 1e-6 else 0.0
+    log_held = _apply_log_deadband_1d(log_h, log_dz)
+    h_held = np.maximum(4.0, np.exp(log_held))
+
+    # Stage 3: Desired zoom clamped to [base_zoom, effective_max] + heavy log-zoom damping
+    target_ratio = float(np.clip(config.auto_zoom_target_height, 0.50, 0.85))
+    z_raw = (target_ratio * crop_h_base) / h_held
+    z_clamped = np.clip(z_raw, base_zoom, effective_max)
+
+    log_z = np.log(z_clamped)
+    sigma = max(2.0, 0.85 * damping * eff_fps)
+    log_z = _gaussian_smooth_1d(log_z, sigma=sigma)
+
+    # Slew-rate guard prevents abrupt zoom pulls on sudden tracking jumps
+    max_rate_per_sec = 0.45 / max(0.5, damping)
+    log_z = _clamp_log_rate_1d(log_z, max_rate_per_sec / eff_fps)
+
+    return np.clip(np.exp(log_z), base_zoom, effective_max)
+
+
 def solve_stabilized_trajectory(
     raw_centers: Sequence[tuple[float, float]],
     smoothed_centers: Sequence[tuple[float, float]],
@@ -529,10 +657,10 @@ def solve_stabilized_trajectory(
     config: TrajectoryStabilizationConfig,
     fps: float = 30.0,
 ) -> TrajectorySolveResult:
-    """Offline non-causal dual-state Stationary Lock + heavy Y-axis damping solver.
+    """Offline non-causal dual-state Stationary Lock + heavy Y-axis damping + Auto Zoom solver.
 
-    When both `stationary_lock` and `vertical_lock` are False, returns `smoothed_centers`
-    completely unchanged (100% v1 parity).
+    When `stationary_lock`, `vertical_lock`, and `auto_zoom` are all False, returns
+    `smoothed_centers` completely unchanged (100% v1 parity).
     """
     n = len(smoothed_centers)
     crop_w, crop_h, min_cx, max_cx, min_cy, max_cy = compute_crop_dimensions(src_w, src_h, params)
@@ -544,9 +672,10 @@ def solve_stabilized_trajectory(
             anchor_centers=[],
             crop_width=crop_w,
             crop_height=crop_h,
+            zooms=[] if config.auto_zoom else None,
         )
 
-    # Strict v1 no-op when both Phase 1 switches are disabled
+    # Strict v1 no-op when all stabilization & auto-zoom switches are disabled
     if not config.is_active():
         base_centers = [(float(c[0]), float(c[1])) for c in smoothed_centers]
         return TrajectorySolveResult(
@@ -555,9 +684,49 @@ def solve_stabilized_trajectory(
             anchor_centers=list(base_centers),
             crop_width=crop_w,
             crop_height=crop_h,
+            zooms=None,
         )
 
     eff_fps = _estimate_fps(pts, fallback_fps=fps)
+
+    # Optional per-frame Auto Zoom curve + matching crop dimensions
+    zoom_arr: np.ndarray | None = None
+    if config.auto_zoom:
+        zoom_arr = solve_auto_zoom_curve(
+            bboxes=bboxes,
+            src_w=src_w,
+            src_h=src_h,
+            params=params,
+            config=config,
+            fps=eff_fps,
+        )
+        crop_w_arr = np.empty(n, dtype=np.float64)
+        crop_h_arr = np.empty(n, dtype=np.float64)
+        min_cx_arr = np.empty(n, dtype=np.float64)
+        max_cx_arr = np.empty(n, dtype=np.float64)
+        for i in range(n):
+            fp = TransformParams(
+                output_width=params.output_width,
+                output_height=params.output_height,
+                zoom=float(zoom_arr[i]),
+                rotation_deg=params.rotation_deg,
+                headroom_x=params.headroom_x,
+                headroom_y=params.headroom_y,
+                interpolation=params.interpolation,
+            )
+            cw_i, ch_i, minx_i, maxx_i, _, _ = compute_crop_dimensions(src_w, src_h, fp)
+            crop_w_arr[i] = cw_i
+            crop_h_arr[i] = ch_i
+            min_cx_arr[i] = minx_i
+            max_cx_arr[i] = maxx_i
+        crop_w_ref = float(np.median(crop_w_arr))
+    else:
+        crop_w_arr = np.full(n, crop_w, dtype=np.float64)
+        crop_h_arr = np.full(n, crop_h, dtype=np.float64)
+        min_cx_arr = np.full(n, min_cx, dtype=np.float64)
+        max_cx_arr = np.full(n, max_cx, dtype=np.float64)
+        crop_w_ref = crop_w
+
     anchor_x, anchor_y, w_ref, head_y1, has_any_bbox = _extract_anchors(
         raw_centers=raw_centers,
         bboxes=bboxes,
@@ -576,20 +745,27 @@ def solve_stabilized_trajectory(
 
     if config.stationary_lock:
         dz_ratio = float(np.clip(config.deadzone_width_ratio, 0.04, 0.20))
-        dz_radius = 0.5 * dz_ratio * crop_w
+        dz_radius_ref = 0.5 * dz_ratio * crop_w_ref
+        dz_radius_arr = 0.5 * dz_ratio * crop_w_arr
         safety_margin = float(np.clip(config.safety_margin_ratio, 0.02, 0.30))
-        safe_half_w = max(1.0, (0.5 - safety_margin) * crop_w)
+        safe_half_w_arr = np.maximum(1.0, (0.5 - safety_margin) * crop_w_arr)
 
         # Subject face/core half-width for safety boundary checks
-        r_core = np.minimum(0.08 * crop_w, 0.20 * w_ref) if has_any_bbox else np.zeros(n, dtype=np.float64)
+        r_core = (
+            np.minimum(0.08 * crop_w_arr, 0.20 * w_ref)
+            if has_any_bbox
+            else np.zeros(n, dtype=np.float64)
+        )
         # Ensure safety span always strictly exceeds deadzone radius
-        max_safe_dev = np.maximum(dz_radius * 1.15, safe_half_w - r_core)
+        max_safe_dev = np.maximum(dz_radius_arr * 1.15, safe_half_w_arr - r_core)
 
-        def _eff_cam_x_val(cx_val: float) -> float:
-            shifted = cx_val + float(params.headroom_x) * crop_w
-            if min_cx > max_cx:
+        def _eff_cam_x_at(idx: int, cx_val: float) -> float:
+            shifted = cx_val + float(params.headroom_x) * float(crop_w_arr[idx])
+            mn = float(min_cx_arr[idx])
+            mx = float(max_cx_arr[idx])
+            if mn > mx:
                 return 0.5 * float(src_w - 1)
-            return min(max_cx, max(min_cx, shifted))
+            return min(mx, max(mn, shifted))
 
         # 1) Non-causal centered sliding window classification (~0.8s-1.2s)
         win_n = max(3, int(round(float(np.clip(config.window_sec, 0.4, 2.5)) * eff_fps))) | 1
@@ -601,7 +777,7 @@ def solve_stabilized_trajectory(
             hi = min(n, i + half_w + 1)
             seg = anchor_x[lo:hi]
             med = float(np.median(seg))
-            if float(np.max(np.abs(seg - med))) <= dz_radius:
+            if float(np.max(np.abs(seg - med))) <= (float(dz_radius_arr[i]) if zoom_arr is not None else dz_radius_ref):
                 locked_mask[i] = True
 
         # 2) Iterative segment refinement: enforce robust median drift & 10% edge safety
@@ -615,11 +791,11 @@ def solve_stabilized_trajectory(
                     changed = True
                     continue
                 lock_x = float(np.median(anchor_x[s : e + 1]))
-                eff_lock_x = _eff_cam_x_val(lock_x)
                 for idx in range(s, e + 1):
+                    eff_lock_x = _eff_cam_x_at(idx, lock_x)
                     dev_lock = abs(anchor_x[idx] - lock_x)
                     dev_edge = abs(anchor_x[idx] - eff_lock_x)
-                    if dev_lock > dz_radius * 1.15 or dev_edge > max_safe_dev[idx]:
+                    if dev_lock > float(dz_radius_arr[idx]) * 1.15 or dev_edge > max_safe_dev[idx]:
                         locked_mask[idx] = False
                         changed = True
             if not changed:
@@ -680,19 +856,19 @@ def solve_stabilized_trajectory(
                 cam_x[gs : ge + 1] = seg
 
         # 5) Final safety boundary guarantee: subject core never violates 10% crop margin
-        headroom_px_x = float(params.headroom_x) * crop_w
+        headroom_px_x_arr = float(params.headroom_x) * crop_w_arr
         pulled_any = False
         for i in range(n):
-            eff_cx = _eff_cam_x_val(float(cam_x[i]))
+            eff_cx = _eff_cam_x_at(i, float(cam_x[i]))
             allowed = float(max_safe_dev[i])
             if anchor_x[i] - eff_cx > allowed:
                 needed_eff = anchor_x[i] - allowed
-                cam_x[i] = needed_eff - headroom_px_x
+                cam_x[i] = needed_eff - float(headroom_px_x_arr[i])
                 locked_mask[i] = False
                 pulled_any = True
             elif eff_cx - anchor_x[i] > allowed:
                 needed_eff = anchor_x[i] + allowed
-                cam_x[i] = needed_eff - headroom_px_x
+                cam_x[i] = needed_eff - float(headroom_px_x_arr[i])
                 locked_mask[i] = False
                 pulled_any = True
 
@@ -703,12 +879,12 @@ def solve_stabilized_trajectory(
             for i in range(n):
                 if locked_mask[i]:
                     continue
-                eff_cx = _eff_cam_x_val(float(cam_x[i]))
+                eff_cx = _eff_cam_x_at(i, float(cam_x[i]))
                 allowed = float(max_safe_dev[i])
                 if anchor_x[i] - eff_cx > allowed:
-                    cam_x[i] = (anchor_x[i] - allowed) - headroom_px_x
+                    cam_x[i] = (anchor_x[i] - allowed) - float(headroom_px_x_arr[i])
                 elif eff_cx - anchor_x[i] > allowed:
-                    cam_x[i] = (anchor_x[i] + allowed) - headroom_px_x
+                    cam_x[i] = (anchor_x[i] + allowed) - float(headroom_px_x_arr[i])
 
         states = [STABILIZATION_LOCKED if bool(m) else STABILIZATION_FOLLOWING for m in locked_mask]
 
@@ -727,29 +903,30 @@ def solve_stabilized_trajectory(
             # Apply vertical lock deadzone: if total smoothed vertical drift stays within
             # 3% of crop height, hold Y steady at the clip median for true tripod feel.
             y1_clip_med = float(np.median(y1_smooth))
-            if float(np.max(np.abs(y1_smooth - y1_clip_med))) <= 0.03 * crop_h:
+            crop_h_ref = float(np.median(crop_h_arr))
+            if float(np.max(np.abs(y1_smooth - y1_clip_med))) <= 0.03 * crop_h_ref:
                 y1_smooth = np.full(n, y1_clip_med, dtype=np.float64)
 
             # Offset so that with headroom_y=0.0, head top sits at 10% from crop top
             # (crop_top = cam_y - headroom_y*crop_h - 0.5*crop_h => y1 - crop_top = (base + headroom_y)*crop_h)
             base_offset_ratio = 0.5 - float(config.y_head_top_base_ratio)
-            cam_y = y1_smooth + base_offset_ratio * crop_h
+            cam_y = y1_smooth + base_offset_ratio * crop_h_arr
 
             # Vertical safety guard: keep actual head top safely inside top margin,
             # while relaxing the guard when the user explicitly raises the subject upward (headroom_y < 0).
-            headroom_px_y = float(params.headroom_y) * crop_h
+            headroom_px_y_arr = float(params.headroom_y) * crop_h_arr
             desired_top_ratio = float(config.y_head_top_base_ratio) + float(params.headroom_y)
             if float(params.headroom_y) < 0.0:
                 top_guard_ratio = min(0.04, max(-0.08, desired_top_ratio - 0.02))
             else:
                 top_guard_ratio = 0.04
-            top_guard = top_guard_ratio * crop_h
-            bot_guard = 0.55 * crop_h
+            top_guard_arr = top_guard_ratio * crop_h_arr
+            bot_guard_arr = 0.55 * crop_h_arr
             adjusted = False
             for i in range(n):
-                crop_top = (cam_y[i] - headroom_px_y) - 0.5 * crop_h
-                min_y1 = crop_top + top_guard
-                max_y1 = crop_top + bot_guard
+                crop_top = (cam_y[i] - headroom_px_y_arr[i]) - 0.5 * crop_h_arr[i]
+                min_y1 = crop_top + top_guard_arr[i]
+                max_y1 = crop_top + bot_guard_arr[i]
                 if head_y1[i] < min_y1:
                     cam_y[i] -= min_y1 - head_y1[i]
                     adjusted = True
@@ -759,8 +936,8 @@ def solve_stabilized_trajectory(
             if adjusted:
                 cam_y = _gaussian_smooth_1d(cam_y, sigma=max(1.0, 0.08 * eff_fps))
                 for i in range(n):
-                    crop_top = (cam_y[i] - headroom_px_y) - 0.5 * crop_h
-                    min_y1 = crop_top + top_guard
+                    crop_top = (cam_y[i] - headroom_px_y_arr[i]) - 0.5 * crop_h_arr[i]
+                    min_y1 = crop_top + top_guard_arr[i]
                     if head_y1[i] < min_y1:
                         cam_y[i] -= min_y1 - head_y1[i]
         else:
@@ -775,6 +952,7 @@ def solve_stabilized_trajectory(
         anchor_centers=anchors,
         crop_width=crop_w,
         crop_height=crop_h,
+        zooms=[float(z) for z in zoom_arr] if zoom_arr is not None else None,
     )
 
 
@@ -783,7 +961,7 @@ def apply_stabilization_to_track(
     params: TransformParams,
     config: TrajectoryStabilizationConfig,
 ) -> TrajectorySolveResult | None:
-    """Apply offline stabilization solver in-place to TrackResult.frames[*].smoothed_center.
+    """Apply offline stabilization & Auto Zoom solver in-place to TrackResult.
 
     Must be called AFTER v1 recompute_smoothing(). When config.is_active() is False,
     leaves track_result.frames completely untouched for 100% v1 parity.
@@ -791,10 +969,12 @@ def apply_stabilization_to_track(
     frames = getattr(track_result, "frames", None)
     if not frames:
         setattr(track_result, "stabilization_states", [])
+        setattr(track_result, "auto_zooms", [])
         return None
 
     if not config.is_active():
         setattr(track_result, "stabilization_states", [])
+        setattr(track_result, "auto_zooms", [])
         return None
 
     meta = getattr(track_result, "video_meta", None)
@@ -821,4 +1001,5 @@ def apply_stabilization_to_track(
     for tf, center in zip(frames, res.centers):
         tf.smoothed_center = center
     setattr(track_result, "stabilization_states", res.states)
+    setattr(track_result, "auto_zooms", list(res.zooms) if res.zooms is not None else [])
     return res

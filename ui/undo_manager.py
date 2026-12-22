@@ -20,6 +20,11 @@ _TRAJECTORY_KEYS: tuple[str, ...] = (
     "stationary_deadzone_width",
     "anchor_mode",
     "vertical_lock_enabled",
+    "auto_zoom_enabled",
+    "auto_zoom_target_height",
+    "auto_zoom_max_zoom",
+    "auto_zoom_deadzone",
+    "auto_zoom_damping",
 )
 
 

@@ -27,6 +27,7 @@ _K_TINT = 0.005
 LUT_BAKE_SIZE = 33
 _MAX_CUBE_CACHE = 8
 _MAX_BAKED_CACHE = 32
+_MAX_GPU_LUT_CACHE = 4
 
 COLOR_SLICE_ORDER: tuple[str, ...] = (
     "red",
@@ -51,6 +52,7 @@ COLOR_SLICE_SPECS: dict[str, tuple[float, float]] = {
 
 _cube_lut_cache: OrderedDict[tuple[str, int, int], CubeLUT3D] = OrderedDict()
 _baked_lut_cache: OrderedDict[tuple[Any, ...], np.ndarray] = OrderedDict()
+_gpu_lut_cache: OrderedDict[tuple[Any, ...], Any] = OrderedDict()
 
 
 @dataclass
@@ -784,9 +786,10 @@ def bake_lut3d(params: ColorGradeParams, size: int = LUT_BAKE_SIZE) -> np.ndarra
 
 
 def clear_lut_caches() -> None:
-    """Clear parsed .cube and baked 3D LUT LRU caches."""
+    """Clear parsed .cube, baked 3D LUT, and GPU LUT tensor LRU caches."""
     _cube_lut_cache.clear()
     _baked_lut_cache.clear()
+    _gpu_lut_cache.clear()
 
 
 def apply_lut3d_bgr_uint8(frame_bgr: np.ndarray, lut_bgr_rgb: np.ndarray) -> np.ndarray:
@@ -830,13 +833,30 @@ def apply_grade_tensor(t: Any, params: ColorGradeParams) -> Any:
     return apply_lut3d_tensor(t, lut_t)
 
 
+def _get_cached_gpu_lut_tensor(params: ColorGradeParams, device: Any) -> Any:
+    """Return a device-cached 5D GPU 33^3 LUT tensor (bounded LRU) for fast preview grading."""
+    cache_key = (LUT_BAKE_SIZE, str(device), params.cache_key())
+    cached = _gpu_lut_cache.get(cache_key)
+    if cached is not None:
+        _gpu_lut_cache.move_to_end(cache_key)
+        return cached
+    baked = bake_lut3d(params, size=LUT_BAKE_SIZE)
+    lut_t = lut3d_to_torch_tensor(baked, device)
+    _gpu_lut_cache[cache_key] = lut_t
+    while len(_gpu_lut_cache) > _MAX_GPU_LUT_CACHE:
+        _gpu_lut_cache.popitem(last=False)
+    return lut_t
+
+
 def _apply_grade_torch_cuda(frame_bgr: np.ndarray, params: ColorGradeParams) -> np.ndarray:
     import torch
 
+    arr = frame_bgr if frame_bgr.flags["C_CONTIGUOUS"] else np.ascontiguousarray(frame_bgr)
     with torch.inference_mode():
-        t = torch.from_numpy(frame_bgr).to(device="cuda", dtype=torch.float32) * (1.0 / 255.0)
-        t = apply_grade_tensor(t, params)
-        out = torch.round(t * 255.0).clamp(0.0, 255.0).to(torch.uint8)
+        t = torch.from_numpy(arr).to(device="cuda", dtype=torch.float32).mul_(1.0 / 255.0)
+        lut_t = _get_cached_gpu_lut_tensor(params, t.device)
+        t = apply_lut3d_tensor(t, lut_t)
+        out = torch.round(t.mul_(255.0)).clamp_(0.0, 255.0).to(torch.uint8)
         return out.cpu().numpy()
 
 

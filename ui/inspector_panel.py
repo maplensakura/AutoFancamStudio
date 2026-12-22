@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
 
 import numpy as np
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
-from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen, QPolygonF
+from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPainterPath, QPen, QPixmap, QPolygonF
 from PySide6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
@@ -18,6 +19,7 @@ from PySide6.QtWidgets import (
     QGridLayout,
     QGroupBox,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QMessageBox,
@@ -62,8 +64,20 @@ from core.transform import (
     snap_even_dimension,
 )
 from core.video_io import VideoMetadata
-from core.watermark import WatermarkConfig
+from core.scopes import (
+    SKIN_TONE_ANGLE_DEG,
+    VectorscopeResult,
+    compute_vectorscope,
+    get_rec709_targets_75,
+)
+from core.watermark import WatermarkConfig, import_custom_font, list_system_fonts
 from ui.i18n import format_rich_tooltip, tip, tr
+from ui.preset_io import (
+    delete_color_profile,
+    list_color_profiles,
+    load_color_profile,
+    save_color_profile,
+)
 
 
 _CODEC_TIP_KEYS: dict[ExportCodec, str] = {
@@ -204,6 +218,296 @@ class MiniHistogramWidget(QWidget):
         p.drawPolyline(_poly(self._y, closed=False))
 
 
+class VectorscopeWidget(QWidget):
+    """Rec.709 YCbCr circular vectorscope with 75%/100% rings, 6 targets, and 123 deg Skin Tone Line."""
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self.setFixedHeight(156)
+        self.setMinimumWidth(180)
+        self._result: VectorscopeResult | None = None
+        self._pixmap: QPixmap | None = None
+        self._roi: tuple[float, float, float, float] | None = None
+        self._empty_text: str = "Vectorscope (Rec.709)"
+        self._roi_badge_text: str = "ROI"
+
+    def set_texts(self, empty_text: str, roi_badge_text: str) -> None:
+        self._empty_text = empty_text
+        self._roi_badge_text = roi_badge_text
+        self.update()
+
+    def clear(self) -> None:
+        self._result = None
+        self._pixmap = None
+        self.update()
+
+    def set_roi(self, roi: tuple[float, float, float, float] | None) -> None:
+        self._roi = roi
+        self.update()
+
+    def update_from_bgr(
+        self,
+        frame_bgr: np.ndarray | None,
+        roi: tuple[float, float, float, float] | None = None,
+    ) -> None:
+        self._roi = roi
+        res = compute_vectorscope(frame_bgr, roi=roi, grid_size=128)
+        if res is None:
+            self.clear()
+            return
+        self._result = res
+        gs = res.rgba.shape[0]
+        qimg = QImage(res.rgba.data, gs, gs, gs * 4, QImage.Format.Format_RGBA8888).copy()
+        self._pixmap = QPixmap.fromImage(qimg)
+        self.update()
+
+    def paintEvent(self, event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+
+        rect = QRectF(0.5, 0.5, float(self.width() - 1), float(self.height() - 1))
+        p.setPen(QPen(QColor("#2E2E36"), 1))
+        p.setBrush(QColor("#121215"))
+        p.drawRoundedRect(rect, 6, 6)
+
+        inner = rect.adjusted(4, 4, -4, -4)
+        cx = inner.center().x()
+        cy = inner.center().y()
+        radius = max(24.0, min(inner.width(), inner.height()) * 0.5 - 10.0)
+
+        # Dark circular scope disk
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor("#0B0B0E"))
+        p.drawEllipse(QPointF(cx, cy), radius, radius)
+
+        # Subtle crosshair axes (X = +Cb right, Y = +Cr up)
+        p.setPen(QPen(QColor(255, 255, 255, 24), 1.0))
+        p.drawLine(QPointF(cx - radius, cy), QPointF(cx + radius, cy))
+        p.drawLine(QPointF(cx, cy - radius), QPointF(cx, cy + radius))
+
+        # 75% dashed reference ring and 100% outer ring
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.setPen(QPen(QColor(255, 255, 255, 38), 1.0, Qt.PenStyle.DashLine))
+        p.drawEllipse(QPointF(cx, cy), radius * 0.75, radius * 0.75)
+        p.setPen(QPen(QColor(255, 255, 255, 58), 1.0))
+        p.drawEllipse(QPointF(cx, cy), radius, radius)
+
+        # 123 deg Skin Tone Line (I-Line)
+        rad_i = math.radians(SKIN_TONE_ANGLE_DEG)
+        ix = cx + math.cos(rad_i) * radius
+        iy = cy - math.sin(rad_i) * radius
+        p.setPen(QPen(QColor(245, 186, 138, 200), 1.3, Qt.PenStyle.DashLine))
+        p.drawLine(QPointF(cx, cy), QPointF(ix, iy))
+
+        # Density trace inside circular clip
+        if self._pixmap is not None:
+            p.save()
+            circ = QPainterPath()
+            circ.addEllipse(QPointF(cx, cy), radius, radius)
+            p.setClipPath(circ)
+            dst = QRectF(cx - radius, cy - radius, radius * 2.0, radius * 2.0)
+            p.drawPixmap(dst, self._pixmap, QRectF(self._pixmap.rect()))
+            p.restore()
+        else:
+            p.setPen(QColor("#71717A"))
+            p.drawText(inner, Qt.AlignmentFlag.AlignCenter, self._empty_text)
+
+        # 6 Rec.709 75% target markers & crisp labels
+        font = QFont(p.font())
+        font.setPointSize(7)
+        font.setBold(True)
+        p.setFont(font)
+        fm = p.fontMetrics()
+        for t in get_rec709_targets_75():
+            tx = cx + t.u * radius
+            ty = cy - t.v * radius
+            col = QColor(t.color_hex)
+            col.setAlpha(210)
+            p.setPen(QPen(col, 1.1))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawRect(QRectF(tx - 3.0, ty - 3.0, 6.0, 6.0))
+            norm_len = max(1e-4, math.hypot(t.u, t.v))
+            lx = tx + (t.u / norm_len) * 10.0
+            ly = ty - (t.v / norm_len) * 10.0
+            tw = fm.horizontalAdvance(t.code)
+            th = fm.height()
+            p.setPen(col)
+            p.drawText(
+                QRectF(lx - tw * 0.5 - 1.0, ly - th * 0.5, tw + 2.0, th),
+                Qt.AlignmentFlag.AlignCenter,
+                t.code,
+            )
+
+        # Compact ROI indicator pill in top-left corner when Skin Scope ROI is active
+        if self._roi is not None:
+            badge_font = QFont(p.font())
+            badge_font.setPointSize(8)
+            badge_font.setBold(True)
+            p.setFont(badge_font)
+            bfm = p.fontMetrics()
+            bw = bfm.horizontalAdvance(self._roi_badge_text) + 12
+            bh = bfm.height() + 4
+            pill = QRectF(inner.left() + 2, inner.top() + 2, bw, bh)
+            p.setPen(QPen(QColor("#F59E0B"), 1.0))
+            p.setBrush(QColor(120, 53, 15, 200))
+            p.drawRoundedRect(pill, 4, 4)
+            p.setPen(QColor("#FEF3C7"))
+            p.drawText(pill, Qt.AlignmentFlag.AlignCenter, self._roi_badge_text)
+
+
+class ColorScopeWidget(QWidget):
+    """In-place toggleable scope container: Histogram (68px) or Rec.709 Vectorscope (156px)."""
+
+    mode_changed = Signal(str)  # "histogram" | "vectorscope"
+    skin_roi_toggled = Signal(bool)
+    skin_roi_cleared = Signal()
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self._mode: str = "histogram"
+        self._skin_roi: tuple[float, float, float, float] | None = None
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(4)
+
+        hdr = QWidget()
+        hdr.setFixedHeight(22)
+        hl = QHBoxLayout(hdr)
+        hl.setContentsMargins(0, 0, 0, 0)
+        hl.setSpacing(4)
+
+        btn_style = (
+            "QPushButton { padding: 1px 8px; border: 1px solid #34343C; border-radius: 4px; "
+            "background: #1C1C22; color: #A1A1AA; font-size: 11px; font-weight: 600; } "
+            "QPushButton:checked { background: #2563EB; border-color: #3B82F6; color: #FFFFFF; }"
+        )
+        roi_style = (
+            "QPushButton { padding: 1px 7px; border: 1px solid #3F3F46; border-radius: 4px; "
+            "background: #1C1C22; color: #D4D4D8; font-size: 11px; font-weight: 600; } "
+            "QPushButton:checked { background: #92400E; border-color: #F59E0B; color: #FEF3C7; }"
+        )
+
+        self._mode_group = QButtonGroup(self)
+        self._mode_group.setExclusive(True)
+        self.btn_mode_hist = QPushButton()
+        self.btn_mode_hist.setCheckable(True)
+        self.btn_mode_hist.setChecked(True)
+        self.btn_mode_hist.setFixedHeight(22)
+        self.btn_mode_hist.setStyleSheet(btn_style)
+        self._mode_group.addButton(self.btn_mode_hist, 0)
+        hl.addWidget(self.btn_mode_hist)
+
+        self.btn_mode_vec = QPushButton()
+        self.btn_mode_vec.setCheckable(True)
+        self.btn_mode_vec.setFixedHeight(22)
+        self.btn_mode_vec.setStyleSheet(btn_style)
+        self._mode_group.addButton(self.btn_mode_vec, 1)
+        hl.addWidget(self.btn_mode_vec)
+
+        hl.addStretch(1)
+
+        self.btn_skin_roi = QPushButton()
+        self.btn_skin_roi.setCheckable(True)
+        self.btn_skin_roi.setFixedHeight(22)
+        self.btn_skin_roi.setStyleSheet(roi_style)
+        self.btn_skin_roi.hide()
+        self.btn_skin_roi.toggled.connect(self.skin_roi_toggled)
+        hl.addWidget(self.btn_skin_roi)
+
+        self.btn_clear_roi = QPushButton("×")
+        self.btn_clear_roi.setFixedSize(22, 22)
+        self.btn_clear_roi.setStyleSheet(
+            "QPushButton { padding: 0; border: 1px solid #52525B; border-radius: 4px; "
+            "background: #27272A; color: #F4F4F5; font-size: 12px; font-weight: 700; } "
+            "QPushButton:hover { background: #3F3F46; }"
+        )
+        self.btn_clear_roi.hide()
+        self.btn_clear_roi.clicked.connect(self._on_clear_roi_clicked)
+        hl.addWidget(self.btn_clear_roi)
+
+        root.addWidget(hdr)
+
+        # Direct siblings (no QStackedWidget) so Histogram stays compact at 68px
+        self.histogram = MiniHistogramWidget()
+        self.vectorscope = VectorscopeWidget()
+        self.vectorscope.hide()
+        root.addWidget(self.histogram)
+        root.addWidget(self.vectorscope)
+
+        self._mode_group.idClicked.connect(
+            lambda idx: self.set_mode("vectorscope" if idx == 1 else "histogram", emit=True)
+        )
+
+    def mode(self) -> str:
+        return self._mode
+
+    def _sync_roi_button_visibility(self) -> None:
+        is_vec = self._mode == "vectorscope"
+        self.btn_skin_roi.setVisible(is_vec)
+        self.btn_clear_roi.setVisible(is_vec and self._skin_roi is not None)
+
+    def set_mode(self, mode: str, emit: bool = True) -> None:
+        target = "vectorscope" if str(mode) == "vectorscope" else "histogram"
+        changed = target != self._mode
+        self._mode = target
+
+        self.btn_mode_hist.blockSignals(True)
+        self.btn_mode_vec.blockSignals(True)
+        self.btn_mode_hist.setChecked(target == "histogram")
+        self.btn_mode_vec.setChecked(target == "vectorscope")
+        self.btn_mode_hist.blockSignals(False)
+        self.btn_mode_vec.blockSignals(False)
+
+        is_vec = target == "vectorscope"
+        self.histogram.setVisible(not is_vec)
+        self.vectorscope.setVisible(is_vec)
+        if not is_vec and self.btn_skin_roi.isChecked():
+            self.btn_skin_roi.blockSignals(True)
+            self.btn_skin_roi.setChecked(False)
+            self.btn_skin_roi.blockSignals(False)
+            self.skin_roi_toggled.emit(False)
+        self._sync_roi_button_visibility()
+        if emit and changed:
+            self.mode_changed.emit(target)
+
+    def set_skin_roi_checked(self, active: bool) -> None:
+        active_b = bool(active)
+        if self.btn_skin_roi.isChecked() != active_b:
+            self.btn_skin_roi.blockSignals(True)
+            self.btn_skin_roi.setChecked(active_b)
+            self.btn_skin_roi.blockSignals(False)
+
+    def set_skin_roi(self, roi: tuple[float, float, float, float] | None) -> None:
+        self._skin_roi = roi
+        self.vectorscope.set_roi(roi)
+        self._sync_roi_button_visibility()
+
+    def _on_clear_roi_clicked(self) -> None:
+        self.set_skin_roi(None)
+        self.set_skin_roi_checked(False)
+        self.skin_roi_cleared.emit()
+
+    def update_from_bgr(self, frame_bgr: np.ndarray | None) -> None:
+        if self._mode == "vectorscope":
+            self.vectorscope.update_from_bgr(frame_bgr, roi=self._skin_roi)
+        else:
+            self.histogram.update_from_bgr(frame_bgr)
+
+    def retranslate_ui(self) -> None:
+        self.btn_mode_hist.setText(tr("color.scope_histogram"))
+        self.btn_mode_vec.setText(tr("color.scope_vectorscope"))
+        self.btn_skin_roi.setText(tr("color.skin_roi_btn"))
+        self.btn_skin_roi.setToolTip(tip("color.skin_roi"))
+        self.btn_clear_roi.setText(tr("color.skin_roi_clear"))
+        self.btn_clear_roi.setToolTip(tip("color.skin_roi_clear"))
+        self.histogram.set_empty_text(tr("color.histogram_empty"))
+        self.histogram.setToolTip(tip("color.histogram"))
+        self.vectorscope.set_texts(tr("color.vectorscope_empty"), tr("color.skin_roi_badge"))
+        self.vectorscope.setToolTip(tip("color.vectorscope"))
+
+
 class PrecisionSliderRow(QWidget):
     """Synchronized label + horizontal QSlider + QDoubleSpinBox with double-click reset."""
 
@@ -329,6 +633,10 @@ class InspectorPanel(QFrame):
     color_changed = Signal()
     watermark_changed = Signal()
     eyedropper_toggled = Signal(bool)
+    scope_mode_changed = Signal(str)
+    skin_roi_toggled = Signal(bool)
+    skin_roi_cleared = Signal()
+    color_profile_feedback = Signal(str)
     wb_patch_size_changed = Signal(int)
     compare_toggled = Signal(bool)
     export_changed = Signal()
@@ -347,6 +655,7 @@ class InspectorPanel(QFrame):
         self.setMaximumWidth(390)
         self._text_color: tuple[int, int, int] = (255, 255, 255)
         self._image_path: str | None = None
+        self._wm_font_path: str | None = None
         self._wm_position: str = "bottom-right"
         self._wm_custom_x: float = 0.5
         self._wm_custom_y: float = 0.9
@@ -355,6 +664,7 @@ class InspectorPanel(QFrame):
         self._slice_buttons: dict[str, QPushButton] = {}
         self._lut_path: str | None = None
         self._lut_size: int | None = None
+        self._color_profiles_dir: Path | None = None
         self._export_video_meta: VideoMetadata | None = None
         self._export_out_w: int = 1080
         self._export_out_h: int = 1920
@@ -362,7 +672,6 @@ class InspectorPanel(QFrame):
         self._smart_rec: ExportRecommendation | None = None
         self._export_user_customized: bool = False
         self._applying_recommendation: bool = False
-        self._wm_corner_buttons: dict[str, QPushButton] = {}
         self._quick_preset_buttons: dict[str, QPushButton] = {}
         self._all_sliders: list[PrecisionSliderRow] = []
 
@@ -561,8 +870,39 @@ class InspectorPanel(QFrame):
         ll.addWidget(self.lbl_vlock_hint)
 
         self._update_lock_deadzone_tag(8.0)
-        self._sync_stabilization_enabled()
         lay.addWidget(self.gb_lock)
+
+        # v3.2 Dynamic Auto Zoom controls (OFF by default for 100% v1/v2 parity)
+        self.gb_auto_zoom = QGroupBox()
+        azl = QVBoxLayout(self.gb_auto_zoom)
+        self.chk_auto_zoom = QCheckBox()
+        self.chk_auto_zoom.setChecked(False)
+        self.chk_auto_zoom.toggled.connect(self._on_stabilization_toggled)
+        azl.addWidget(self.chk_auto_zoom)
+
+        self.sl_auto_zoom_target = PrecisionSliderRow(
+            "", 50.0, 85.0, 65.0, step=1.0, decimals=0, suffix="%"
+        )
+        self.sl_auto_zoom_max = PrecisionSliderRow(
+            "", 1.20, 3.00, 2.20, step=0.05, decimals=2, suffix="x"
+        )
+        self.sl_auto_zoom_deadzone = PrecisionSliderRow(
+            "", 4.0, 15.0, 8.0, step=0.5, decimals=1, suffix="%"
+        )
+        self.sl_auto_zoom_damping = PrecisionSliderRow(
+            "", 0.50, 2.00, 1.00, step=0.10, decimals=2, suffix="x"
+        )
+        for s in (
+            self.sl_auto_zoom_target,
+            self.sl_auto_zoom_max,
+            self.sl_auto_zoom_deadzone,
+            self.sl_auto_zoom_damping,
+        ):
+            s.value_changed.connect(lambda _v: self.smoothing_changed.emit())
+            azl.addWidget(s)
+        lay.addWidget(self.gb_auto_zoom)
+
+        self._sync_stabilization_enabled()
 
         self.btn_reset_framing = QPushButton()
         self.btn_reset_framing.clicked.connect(self.reset_framing)
@@ -576,9 +916,32 @@ class InspectorPanel(QFrame):
         lay.setContentsMargins(10, 10, 10, 10)
         lay.setSpacing(8)
 
-        # Pinned top area: Mini RGB/Luma Histogram + compact toolbar + 3 sub-tab selector
-        self.histogram = MiniHistogramWidget()
-        lay.addWidget(self.histogram)
+        # Standalone Color Profile bar (only ColorGradeParams)
+        prof_row = QHBoxLayout()
+        prof_row.setContentsMargins(0, 0, 0, 0)
+        prof_row.setSpacing(4)
+        self.combo_color_profile = QComboBox()
+        self.combo_color_profile.setMinimumWidth(120)
+        self.combo_color_profile.currentIndexChanged.connect(self._on_color_profile_selected)
+        prof_row.addWidget(self.combo_color_profile, 1)
+
+        self.btn_save_color_profile = QPushButton()
+        self.btn_save_color_profile.clicked.connect(self._on_save_color_profile)
+        prof_row.addWidget(self.btn_save_color_profile)
+
+        self.btn_delete_color_profile = QPushButton()
+        self.btn_delete_color_profile.setEnabled(False)
+        self.btn_delete_color_profile.clicked.connect(self._on_delete_color_profile)
+        prof_row.addWidget(self.btn_delete_color_profile)
+        lay.addLayout(prof_row)
+
+        # Pinned top area: In-place toggleable Histogram / Rec.709 Vectorscope + compact toolbar
+        self.color_scope = ColorScopeWidget()
+        self.histogram = self.color_scope.histogram
+        self.color_scope.mode_changed.connect(self.scope_mode_changed)
+        self.color_scope.skin_roi_toggled.connect(self.skin_roi_toggled)
+        self.color_scope.skin_roi_cleared.connect(self.skin_roi_cleared)
+        lay.addWidget(self.color_scope)
 
         bar = QHBoxLayout()
         bar.setContentsMargins(0, 0, 0, 0)
@@ -766,6 +1129,7 @@ class InspectorPanel(QFrame):
         self._refresh_slice_buttons()
         self._load_active_slice_sliders()
         self._refresh_lut_info()
+        self.refresh_color_profiles()
         lay.addStretch(1)
         return w
 
@@ -805,6 +1169,20 @@ class InspectorPanel(QFrame):
         self.edit_wm_text.textChanged.connect(self._on_text_changed)
         txl.addWidget(self.edit_wm_text)
 
+        font_row = QHBoxLayout()
+        font_row.setSpacing(4)
+        self.lbl_wm_font = QLabel()
+        self.combo_wm_font = QComboBox()
+        self.combo_wm_font.setMinimumWidth(140)
+        self.combo_wm_font.currentIndexChanged.connect(self._on_wm_font_changed)
+        self.btn_import_font = QPushButton()
+        self.btn_import_font.clicked.connect(self._on_import_font)
+        font_row.addWidget(self.lbl_wm_font)
+        font_row.addWidget(self.combo_wm_font, 1)
+        font_row.addWidget(self.btn_import_font)
+        txl.addLayout(font_row)
+        self._populate_wm_fonts()
+
         color_row = QHBoxLayout()
         self.btn_wm_color = QPushButton()
         self.btn_wm_color.clicked.connect(self._on_pick_text_color)
@@ -827,19 +1205,41 @@ class InspectorPanel(QFrame):
         self.sl_wm_opacity.value_changed.connect(lambda _v: self.watermark_changed.emit())
         pl.addWidget(self.sl_wm_opacity)
 
-        grid = QGridLayout()
-        corners = [
-            ("top-left", 0, 0),
-            ("top-right", 0, 1),
-            ("bottom-left", 1, 0),
-            ("bottom-right", 1, 1),
-        ]
-        for pos_key, r, c in corners:
-            btn = QPushButton()
-            btn.clicked.connect(lambda _chk=False, k=pos_key: self._set_wm_corner(k))
-            self._wm_corner_buttons[pos_key] = btn
-            grid.addWidget(btn, r, c)
-        pl.addLayout(grid)
+        align_row = QHBoxLayout()
+        align_row.setSpacing(6)
+        self.btn_wm_center_x = QPushButton()
+        self.btn_wm_center_x.clicked.connect(self._align_wm_center_x)
+        self.btn_wm_bottom_center = QPushButton()
+        self.btn_wm_bottom_center.clicked.connect(self._align_wm_bottom_center)
+        align_row.addWidget(self.btn_wm_center_x, 1)
+        align_row.addWidget(self.btn_wm_bottom_center, 1)
+        pl.addLayout(align_row)
+
+        xy_row = QHBoxLayout()
+        xy_row.setSpacing(6)
+        self.lbl_wm_x = QLabel("X:")
+        self.spin_wm_x = QDoubleSpinBox()
+        self.spin_wm_x.setRange(0.0, 100.0)
+        self.spin_wm_x.setSingleStep(0.5)
+        self.spin_wm_x.setDecimals(1)
+        self.spin_wm_x.setSuffix("%")
+        self.spin_wm_x.setValue(self._wm_custom_x * 100.0)
+        self.spin_wm_x.valueChanged.connect(self._on_wm_xy_spin_changed)
+
+        self.lbl_wm_y = QLabel("Y:")
+        self.spin_wm_y = QDoubleSpinBox()
+        self.spin_wm_y.setRange(0.0, 100.0)
+        self.spin_wm_y.setSingleStep(0.5)
+        self.spin_wm_y.setDecimals(1)
+        self.spin_wm_y.setSuffix("%")
+        self.spin_wm_y.setValue(self._wm_custom_y * 100.0)
+        self.spin_wm_y.valueChanged.connect(self._on_wm_xy_spin_changed)
+
+        xy_row.addWidget(self.lbl_wm_x)
+        xy_row.addWidget(self.spin_wm_x, 1)
+        xy_row.addWidget(self.lbl_wm_y)
+        xy_row.addWidget(self.spin_wm_y, 1)
+        pl.addLayout(xy_row)
 
         self.lbl_wm_pos = QLabel()
         self.lbl_wm_pos.setObjectName("MutedLabel")
@@ -1119,6 +1519,95 @@ class InspectorPanel(QFrame):
             self.watermark_changed.emit()
             self.edit_committed.emit("wm_text_color")
 
+    def _populate_wm_fonts(
+        self, select_path: str | None = None, force_refresh: bool = False
+    ) -> None:
+        self.combo_wm_font.blockSignals(True)
+        self.combo_wm_font.clear()
+        self.combo_wm_font.addItem(tr("wm.font_default"), None)
+        for label, fpath in list_system_fonts(force_refresh=force_refresh):
+            self.combo_wm_font.addItem(label, fpath)
+        target = select_path if select_path is not None else self._wm_font_path
+        if target:
+            idx = self.combo_wm_font.findData(target)
+            if idx < 0:
+                norm_t = str(target).lower()
+                for i in range(1, self.combo_wm_font.count()):
+                    data = self.combo_wm_font.itemData(i)
+                    if data and str(data).lower() == norm_t:
+                        idx = i
+                        break
+            if idx < 0:
+                self.combo_wm_font.addItem(Path(target).name, target)
+                idx = self.combo_wm_font.count() - 1
+            self.combo_wm_font.setCurrentIndex(idx)
+        else:
+            self.combo_wm_font.setCurrentIndex(0)
+        self.combo_wm_font.blockSignals(False)
+
+    def _on_wm_font_changed(self) -> None:
+        data = self.combo_wm_font.currentData()
+        self._wm_font_path = str(data) if data else None
+        self.watermark_changed.emit()
+        self.edit_committed.emit("wm_font")
+
+    def _on_import_font(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self, tr("wm.dialog_font_title"), "", tr("wm.dialog_font_filter")
+        )
+        if not path:
+            return
+        try:
+            _name, dest_path = import_custom_font(path)
+        except Exception as exc:
+            QMessageBox.critical(
+                self,
+                tr("wm.font_error_title"),
+                tr("wm.font_error_body", err=exc),
+            )
+            return
+        self._wm_font_path = dest_path
+        self._populate_wm_fonts(select_path=dest_path, force_refresh=True)
+        self.watermark_changed.emit()
+        self.edit_committed.emit("wm_import_font")
+
+    def _sync_wm_xy_spinboxes(self) -> None:
+        self.spin_wm_x.blockSignals(True)
+        self.spin_wm_y.blockSignals(True)
+        self.spin_wm_x.setValue(max(0.0, min(100.0, self._wm_custom_x * 100.0)))
+        self.spin_wm_y.setValue(max(0.0, min(100.0, self._wm_custom_y * 100.0)))
+        self.spin_wm_x.blockSignals(False)
+        self.spin_wm_y.blockSignals(False)
+
+    def _on_wm_xy_spin_changed(self) -> None:
+        self._wm_position = "custom"
+        self._wm_custom_x = max(0.0, min(1.0, float(self.spin_wm_x.value()) / 100.0))
+        self._wm_custom_y = max(0.0, min(1.0, float(self.spin_wm_y.value()) / 100.0))
+        self._update_wm_pos_label()
+        self.watermark_changed.emit()
+        self.edit_debounced.emit("wm_xy")
+
+    def _align_wm_center_x(self) -> None:
+        if self._wm_position in ("top-left", "top-right"):
+            self._wm_custom_y = 0.10
+        elif self._wm_position in ("bottom-left", "bottom-right"):
+            self._wm_custom_y = 0.90
+        self._wm_position = "custom"
+        self._wm_custom_x = 0.5
+        self._sync_wm_xy_spinboxes()
+        self._update_wm_pos_label()
+        self.watermark_changed.emit()
+        self.edit_committed.emit("wm_align_center_x")
+
+    def _align_wm_bottom_center(self) -> None:
+        self._wm_position = "custom"
+        self._wm_custom_x = 0.5
+        self._wm_custom_y = 0.90
+        self._sync_wm_xy_spinboxes()
+        self._update_wm_pos_label()
+        self.watermark_changed.emit()
+        self.edit_committed.emit("wm_align_bottom_center")
+
     def _update_wm_pos_label(self) -> None:
         if self._wm_position == "custom":
             self.lbl_wm_pos.setText(
@@ -1129,19 +1618,13 @@ class InspectorPanel(QFrame):
             pos_disp = tr(pos_tr_key) if pos_tr_key else self._wm_position
             self.lbl_wm_pos.setText(tr("wm.pos_label_corner", pos=pos_disp))
 
-    def _set_wm_corner(self, corner: str) -> None:
-        self._wm_position = corner
-        self._update_wm_pos_label()
-        self.watermark_changed.emit()
-        self.edit_committed.emit("wm_corner")
-
     def set_custom_watermark_pos(self, nx: float, ny: float) -> None:
         self._wm_position = "custom"
         self._wm_custom_x = max(0.0, min(1.0, float(nx)))
         self._wm_custom_y = max(0.0, min(1.0, float(ny)))
+        self._sync_wm_xy_spinboxes()
         self._update_wm_pos_label()
         self.watermark_changed.emit()
-        self.edit_debounced.emit("wm_drag")
 
     def set_eyedropper_checked(self, active: bool) -> None:
         if self.btn_wb_eyedropper.isChecked() != active:
@@ -1169,7 +1652,103 @@ class InspectorPanel(QFrame):
             self.btn_color_compare.blockSignals(False)
 
     def update_histogram(self, frame_bgr) -> None:
-        self.histogram.update_from_bgr(frame_bgr)
+        self.color_scope.update_from_bgr(frame_bgr)
+
+    def update_scope(self, frame_bgr) -> None:
+        self.color_scope.update_from_bgr(frame_bgr)
+
+    # ------------------------------------------------------------------
+    # Standalone Color Profile (presets/color/*.json)
+    # ------------------------------------------------------------------
+
+    def refresh_color_profiles(self, select_path: str | Path | None = None) -> None:
+        target = str(Path(select_path).resolve()) if select_path else None
+        self.combo_color_profile.blockSignals(True)
+        self.combo_color_profile.clear()
+        self.combo_color_profile.addItem(tr("color.profile_placeholder"), None)
+        sel_idx = 0
+        for name, path in list_color_profiles(self._color_profiles_dir):
+            p_str = str(path.resolve())
+            self.combo_color_profile.addItem(name, p_str)
+            if target is not None and p_str == target:
+                sel_idx = self.combo_color_profile.count() - 1
+        self.combo_color_profile.setCurrentIndex(sel_idx)
+        self.combo_color_profile.blockSignals(False)
+        self.btn_delete_color_profile.setEnabled(sel_idx > 0)
+
+    def apply_color_profile_path(self, path: str | Path, commit_undo: bool = True) -> bool:
+        try:
+            profile = load_color_profile(path)
+        except Exception as exc:
+            QMessageBox.critical(
+                self,
+                tr("color.profile_error_title"),
+                str(exc),
+            )
+            return False
+        self.set_color_params(profile.color)
+        if commit_undo:
+            self.edit_committed.emit("apply_color_profile")
+        self.color_profile_feedback.emit(tr("color.profile_applied_toast", name=profile.name))
+        return True
+
+    def _on_color_profile_selected(self) -> None:
+        raw = self.combo_color_profile.currentData()
+        has_sel = bool(raw)
+        self.btn_delete_color_profile.setEnabled(has_sel)
+        if has_sel:
+            self.apply_color_profile_path(str(raw), commit_undo=True)
+
+    def _on_save_color_profile(self) -> None:
+        name, ok = QInputDialog.getText(
+            self,
+            tr("color.profile_save_title"),
+            tr("color.profile_save_prompt"),
+        )
+        if not ok or not str(name).strip():
+            return
+        clean = str(name).strip()
+        existing = {
+            disp.lower(): path
+            for disp, path in list_color_profiles(self._color_profiles_dir)
+        }
+        if clean.lower() in existing:
+            reply = QMessageBox.question(
+                self,
+                tr("color.profile_overwrite_title"),
+                tr("color.profile_overwrite_body", name=clean),
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                return
+        try:
+            out_path = save_color_profile(
+                clean, self.get_color_params(), profiles_dir=self._color_profiles_dir
+            )
+        except Exception as exc:
+            QMessageBox.critical(self, tr("color.profile_error_title"), str(exc))
+            return
+        self.refresh_color_profiles(select_path=out_path)
+        self.color_profile_feedback.emit(tr("color.profile_saved_toast", name=clean))
+
+    def _on_delete_color_profile(self) -> None:
+        raw = self.combo_color_profile.currentData()
+        if not raw:
+            return
+        disp = self.combo_color_profile.currentText()
+        reply = QMessageBox.question(
+            self,
+            tr("color.profile_delete_title"),
+            tr("color.profile_delete_body", name=disp),
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+        delete_color_profile(str(raw))
+        self.refresh_color_profiles(select_path=None)
+        self.color_profile_feedback.emit(tr("color.profile_deleted_toast", name=disp))
 
     def _refresh_slice_buttons(self) -> None:
         for key, btn in self._slice_buttons.items():
@@ -1295,11 +1874,16 @@ class InspectorPanel(QFrame):
     def _sync_stabilization_enabled(self) -> None:
         lock_on = self.chk_stationary_lock.isChecked()
         vlock_on = self.chk_vertical_lock.isChecked()
+        az_on = self.chk_auto_zoom.isChecked()
         self.sl_lock_deadzone.setEnabled(lock_on)
         self.lbl_lock_deadzone_tag.setEnabled(lock_on)
         self.lbl_anchor_mode.setEnabled(lock_on or vlock_on)
         self.combo_anchor_mode.setEnabled(lock_on or vlock_on)
         self.lbl_vlock_hint.setEnabled(vlock_on)
+        self.sl_auto_zoom_target.setEnabled(az_on)
+        self.sl_auto_zoom_max.setEnabled(az_on)
+        self.sl_auto_zoom_deadzone.setEnabled(az_on)
+        self.sl_auto_zoom_damping.setEnabled(az_on)
 
     def _on_stabilization_toggled(self, _checked: bool) -> None:
         self._sync_stabilization_enabled()
@@ -1317,6 +1901,11 @@ class InspectorPanel(QFrame):
             deadzone_width_ratio=self.sl_lock_deadzone.value() / 100.0,
             anchor_mode=anchor,
             vertical_lock=self.chk_vertical_lock.isChecked(),
+            auto_zoom=self.chk_auto_zoom.isChecked(),
+            auto_zoom_target_height=self.sl_auto_zoom_target.value() / 100.0,
+            auto_zoom_max_zoom=self.sl_auto_zoom_max.value(),
+            auto_zoom_deadzone=self.sl_auto_zoom_deadzone.value() / 100.0,
+            auto_zoom_damping=self.sl_auto_zoom_damping.value(),
         )
 
     def set_stabilization_config(
@@ -1325,6 +1914,7 @@ class InspectorPanel(QFrame):
         self.chk_stationary_lock.blockSignals(True)
         self.chk_vertical_lock.blockSignals(True)
         self.combo_anchor_mode.blockSignals(True)
+        self.chk_auto_zoom.blockSignals(True)
 
         self.chk_stationary_lock.setChecked(bool(cfg.stationary_lock))
         dz_pct = max(4.0, min(20.0, float(cfg.deadzone_width_ratio) * 100.0))
@@ -1334,9 +1924,24 @@ class InspectorPanel(QFrame):
         self.combo_anchor_mode.setCurrentIndex(idx if idx >= 0 else 0)
         self.chk_vertical_lock.setChecked(bool(cfg.vertical_lock))
 
+        self.chk_auto_zoom.setChecked(bool(cfg.auto_zoom))
+        self.sl_auto_zoom_target.set_value(
+            max(50.0, min(85.0, float(cfg.auto_zoom_target_height) * 100.0)), emit=False
+        )
+        self.sl_auto_zoom_max.set_value(
+            max(1.20, min(3.00, float(cfg.auto_zoom_max_zoom))), emit=False
+        )
+        self.sl_auto_zoom_deadzone.set_value(
+            max(4.0, min(15.0, float(cfg.auto_zoom_deadzone) * 100.0)), emit=False
+        )
+        self.sl_auto_zoom_damping.set_value(
+            max(0.50, min(2.00, float(cfg.auto_zoom_damping))), emit=False
+        )
+
         self.chk_stationary_lock.blockSignals(False)
         self.chk_vertical_lock.blockSignals(False)
         self.combo_anchor_mode.blockSignals(False)
+        self.chk_auto_zoom.blockSignals(False)
         self._sync_stabilization_enabled()
         if emit:
             self.smoothing_changed.emit()
@@ -1525,6 +2130,7 @@ class InspectorPanel(QFrame):
             image_path=self._image_path,
             image_scale=self.sl_wm_scale.value(),
             text=self.edit_wm_text.text(),
+            font_path=self._wm_font_path,
             font_size_ratio=self.sl_wm_text_size.value(),
             text_color=self._text_color,
             shadow_enabled=self.chk_wm_shadow.isChecked(),
@@ -1544,6 +2150,8 @@ class InspectorPanel(QFrame):
         self.lbl_png_path.setText(Path(cfg.image_path).name if cfg.image_path else tr("wm.no_png"))
         self.sl_wm_scale.set_value(cfg.image_scale, emit=False)
         self.edit_wm_text.setText(cfg.text)
+        self._wm_font_path = cfg.font_path
+        self._populate_wm_fonts(select_path=cfg.font_path, force_refresh=False)
         self.sl_wm_text_size.set_value(cfg.font_size_ratio, emit=False)
         self._text_color = tuple(int(c) for c in cfg.text_color)  # type: ignore[assignment]
         self.chk_wm_shadow.setChecked(cfg.shadow_enabled)
@@ -1551,6 +2159,7 @@ class InspectorPanel(QFrame):
         self._wm_position = cfg.position
         self._wm_custom_x = cfg.custom_x
         self._wm_custom_y = cfg.custom_y
+        self._sync_wm_xy_spinboxes()
         self._update_wm_pos_label()
 
         self.chk_wm_enabled.blockSignals(False)
@@ -2043,11 +2652,33 @@ class InspectorPanel(QFrame):
         self.chk_vertical_lock.setToolTip(tip("framing.vertical_lock"))
         self.lbl_vlock_hint.setText(tr("framing.vlock_hint"))
         self.lbl_vlock_hint.setToolTip(tip("framing.vertical_lock"))
+
+        self.gb_auto_zoom.setTitle(tr("framing.group_auto_zoom"))
+        self.chk_auto_zoom.setText(tr("framing.auto_zoom"))
+        self.chk_auto_zoom.setToolTip(tip("framing.auto_zoom"))
+        self.sl_auto_zoom_target.set_title(tr("framing.auto_zoom_target"))
+        self.sl_auto_zoom_target.set_tooltip_key("framing.auto_zoom_target")
+        self.sl_auto_zoom_max.set_title(tr("framing.auto_zoom_max"))
+        self.sl_auto_zoom_max.set_tooltip_key("framing.auto_zoom_max")
+        self.sl_auto_zoom_deadzone.set_title(tr("framing.auto_zoom_deadzone"))
+        self.sl_auto_zoom_deadzone.set_tooltip_key("framing.auto_zoom_deadzone")
+        self.sl_auto_zoom_damping.set_title(tr("framing.auto_zoom_damping"))
+        self.sl_auto_zoom_damping.set_tooltip_key("framing.auto_zoom_damping")
+
         self.btn_reset_framing.setText(tr("framing.reset"))
 
         # --- Color Tab ---
-        self.histogram.set_empty_text(tr("color.histogram_empty"))
-        self.histogram.setToolTip(tip("color.histogram"))
+        self.combo_color_profile.blockSignals(True)
+        if self.combo_color_profile.count() > 0:
+            self.combo_color_profile.setItemText(0, tr("color.profile_placeholder"))
+        self.combo_color_profile.blockSignals(False)
+        self.combo_color_profile.setToolTip(tip("color.profile_select"))
+        self.btn_save_color_profile.setText(tr("color.profile_save"))
+        self.btn_save_color_profile.setToolTip(tip("color.profile_save"))
+        self.btn_delete_color_profile.setText(tr("color.profile_delete"))
+        self.btn_delete_color_profile.setToolTip(tip("color.profile_delete"))
+
+        self.color_scope.retranslate_ui()
         self.btn_wb_eyedropper.setText(tr("color.wb_short"))
         self.btn_wb_eyedropper.setToolTip(tip("color.wb_eyedropper"))
         self.combo_wb_patch.setToolTip(tip("preview.wb_patch"))
@@ -2129,6 +2760,13 @@ class InspectorPanel(QFrame):
         self.gb_txt.setTitle(tr("wm.group_text"))
         self.edit_wm_text.setPlaceholderText(tr("wm.text_placeholder"))
         self.edit_wm_text.setToolTip(tip("wm.text"))
+        self.lbl_wm_font.setText(tr("wm.font_label"))
+        self.lbl_wm_font.setToolTip(tip("wm.font"))
+        self.combo_wm_font.setToolTip(tip("wm.font"))
+        if self.combo_wm_font.count() > 0:
+            self.combo_wm_font.setItemText(0, tr("wm.font_default"))
+        self.btn_import_font.setText(tr("wm.import_font"))
+        self.btn_import_font.setToolTip(tip("wm.import_font"))
         self.btn_wm_color.setText(tr("wm.text_color"))
         self.btn_wm_color.setToolTip(tip("wm.text_color"))
         self.chk_wm_shadow.setText(tr("wm.drop_shadow"))
@@ -2140,9 +2778,14 @@ class InspectorPanel(QFrame):
         self.sl_wm_opacity.set_title(tr("wm.opacity"))
         self.sl_wm_opacity.set_tooltip_key("wm.opacity")
         pos_tip = tip("wm.position")
-        for pos_key, btn in self._wm_corner_buttons.items():
-            btn.setText(tr(_WM_CORNER_TR_KEYS[pos_key]))
-            btn.setToolTip(pos_tip)
+        self.btn_wm_center_x.setText(tr("wm.align_center_x"))
+        self.btn_wm_center_x.setToolTip(tip("wm.align_center_x"))
+        self.btn_wm_bottom_center.setText(tr("wm.align_bottom_center"))
+        self.btn_wm_bottom_center.setToolTip(tip("wm.align_bottom_center"))
+        self.lbl_wm_x.setText(tr("wm.pos_x"))
+        self.lbl_wm_y.setText(tr("wm.pos_y"))
+        self.spin_wm_x.setToolTip(pos_tip)
+        self.spin_wm_y.setToolTip(pos_tip)
         self.lbl_wm_pos.setToolTip(pos_tip)
         self._update_wm_pos_label()
 

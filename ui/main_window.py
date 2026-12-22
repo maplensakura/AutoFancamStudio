@@ -68,7 +68,12 @@ from core.transform import (
     snap_even_dimension,
 )
 from core.video_io import VideoMetadata, VideoReader
-from core.preview_player import PlaybackClock, PreviewAudioPlayer, PreviewVideoStream
+from core.preview_player import (
+    PlaybackClock,
+    PreviewAudioPlayer,
+    PreviewVideoStream,
+    cleanup_preview_proxy,
+)
 from ui.i18n import (
     SUPPORTED_LANGUAGES,
     get_language,
@@ -84,7 +89,7 @@ from ui.relock_dialog import ReLockDialog
 from ui.target_picker_dialog import TargetPickerDialog
 from ui.timeline_bar import TimelineBar
 from ui.undo_manager import StudioUndoManager
-from ui.workers import EncoderProbeWorker, ExportWorker, KeyframeExtractWorker
+from ui.workers import EncoderProbeWorker, ExportWorker, KeyframeExtractWorker, PreviewProxyWorker
 
 _VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".avi", ".webm", ".m4v", ".ts", ".mts"}
 
@@ -122,6 +127,9 @@ class MainWindow(QMainWindow):
         self._extract_worker: KeyframeExtractWorker | None = None
         self._export_worker: ExportWorker | None = None
         self._probe_worker: EncoderProbeWorker | None = None
+        self._proxy_worker: PreviewProxyWorker | None = None
+        self._preview_proxy_path: str | None = None
+        self._preview_proxy_enabled: bool = False
         self._encoder_caps: dict[str, bool] | None = None
         self._last_hist_update_t: float = 0.0
         self._applying_rec_res: bool = False
@@ -337,6 +345,14 @@ class MainWindow(QMainWindow):
         # Preview <-> Inspector bindings
         self.preview.eyedropper_mode_changed.connect(self.inspector.set_eyedropper_checked)
         self.inspector.eyedropper_toggled.connect(self.preview.set_eyedropper_mode)
+        self.inspector.scope_mode_changed.connect(self._on_scope_mode_changed)
+        self.inspector.skin_roi_toggled.connect(self.preview.set_skin_roi_mode)
+        self.preview.skin_roi_mode_changed.connect(self.inspector.color_scope.set_skin_roi_checked)
+        self.preview.skin_roi_changed.connect(self._on_preview_skin_roi_changed)
+        self.inspector.skin_roi_cleared.connect(self._on_clear_skin_roi)
+        self.inspector.color_profile_feedback.connect(
+            lambda msg: self.preview.show_warning_toast(msg, duration_ms=2600)
+        )
         self.preview.wb_patch_size_changed.connect(self.inspector.set_wb_patch_size)
         self.inspector.wb_patch_size_changed.connect(self.preview.set_wb_patch_size)
         self.inspector.compare_toggled.connect(self.preview.set_compare_toggle)
@@ -344,6 +360,10 @@ class MainWindow(QMainWindow):
             lambda res: self.inspector.set_white_balance(res.temperature, res.tint)
         )
         self.preview.watermark_dragged.connect(self.inspector.set_custom_watermark_pos)
+        self.preview.watermark_drag_finished.connect(
+            lambda: self._commit_undo_snapshot("wm_drag")
+        )
+        self.preview.proxy_button_clicked.connect(self._on_proxy_button_clicked)
         self.preview.compare_changed.connect(self._on_preview_compare_changed)
         self.preview.high_res_needed_changed.connect(lambda _hi: self._render_current_frame())
         self.preview.mute_toggled.connect(self._audio_player.set_muted)
@@ -510,6 +530,7 @@ class MainWindow(QMainWindow):
             return
 
         self._stop_playback()
+        self._cleanup_preview_proxy()
         self._close_proxy_reader()
         self._frame_cache.clear()
         self._hires_cache = None
@@ -535,6 +556,7 @@ class MainWindow(QMainWindow):
         self._update_window_title()
         self.btn_pick_target.setEnabled(True)
         self.btn_export.setEnabled(False)
+        self.preview.set_proxy_state("idle")
         self.preview.set_audio_available(bool(meta.has_audio))
         self.timeline.set_track_result(None, meta.frame_count_estimate, meta.fps)
         self._refresh_smart_recommendation(apply_now=self.inspector.chk_auto_apply_rec.isChecked())
@@ -543,6 +565,68 @@ class MainWindow(QMainWindow):
 
         if auto_open_picker:
             self._open_target_picker()
+
+    def _cleanup_preview_proxy(self) -> None:
+        if self._proxy_worker is not None:
+            self._proxy_worker.request_cancel()
+            self._proxy_worker.wait(3000)
+            self._proxy_worker = None
+        if self._preview_proxy_path:
+            cleanup_preview_proxy(self._preview_proxy_path)
+            self._preview_proxy_path = None
+        self._preview_proxy_enabled = False
+        self.preview.set_proxy_state("disabled" if self.video_meta is None else "idle")
+
+    def _on_proxy_button_clicked(self) -> None:
+        # Cancel if currently building
+        if self._proxy_worker is not None and self._proxy_worker.isRunning():
+            self._proxy_worker.request_cancel()
+            return
+        # Toggle bypass/active if proxy already exists for current video
+        if self._preview_proxy_path and Path(self._preview_proxy_path).is_file():
+            self._preview_proxy_enabled = not self._preview_proxy_enabled
+            self.preview.set_proxy_state("active" if self._preview_proxy_enabled else "bypassed")
+            if self._is_playing:
+                self._stop_playback()
+                self._start_playback()
+            return
+        if not self.video_path or self.video_meta is None:
+            return
+        prefer_nvenc = bool((self._encoder_caps or {}).get("h264_nvenc", True))
+        self.preview.set_proxy_state("building", progress=0)
+        worker = PreviewProxyWorker(
+            source_video=self.video_path,
+            video_meta=self.video_meta,
+            proxy_max_dim=1280,
+            prefer_nvenc=prefer_nvenc,
+            parent=self,
+        )
+        worker.progress.connect(lambda pct: self.preview.set_proxy_state("building", progress=pct))
+        worker.finished_ok.connect(self._on_proxy_ready)
+        worker.cancelled.connect(self._on_proxy_cancelled)
+        worker.failed.connect(self._on_proxy_failed)
+        self._proxy_worker = worker
+        worker.start()
+
+    def _on_proxy_ready(self, proxy_path: str) -> None:
+        self._proxy_worker = None
+        self._preview_proxy_path = proxy_path
+        self._preview_proxy_enabled = True
+        self.preview.set_proxy_state("active")
+        self.preview.show_warning_toast(tr("toast.proxy_ready"), duration_ms=2800)
+        if self._is_playing:
+            self._stop_playback()
+            self._start_playback()
+
+    def _on_proxy_cancelled(self) -> None:
+        self._proxy_worker = None
+        self.preview.set_proxy_state("idle" if self.video_meta is not None else "disabled")
+        self.preview.show_warning_toast(tr("toast.proxy_cancelled"), duration_ms=2200)
+
+    def _on_proxy_failed(self, err: str) -> None:
+        self._proxy_worker = None
+        self.preview.set_proxy_state("idle" if self.video_meta is not None else "disabled")
+        self.preview.show_warning_toast(tr("toast.proxy_failed", err=err), duration_ms=4500)
 
     def _close_proxy_reader(self) -> None:
         if self._play_stream is not None:
@@ -658,12 +742,18 @@ class MainWindow(QMainWindow):
         h = snap_even_dimension(self.spin_custom_h.value(), minimum=320, maximum=4320)
         return w, h
 
-    def get_transform_params(self) -> TransformParams:
+    def get_transform_params(self, frame_idx: int | None = None) -> TransformParams:
         w, h = self.get_output_resolution()
+        zoom = self.inspector.sl_zoom.value()
+        if frame_idx is not None and self.track_result is not None:
+            zooms = getattr(self.track_result, "auto_zooms", None)
+            if zooms:
+                zi = max(0, min(len(zooms) - 1, int(frame_idx)))
+                zoom = float(zooms[zi])
         return TransformParams(
             output_width=w,
             output_height=h,
-            zoom=self.inspector.sl_zoom.value(),
+            zoom=zoom,
             rotation_deg=self.inspector.sl_rotate.value(),
             headroom_x=self.inspector.sl_headroom_x.value(),
             headroom_y=self.inspector.get_headroom_y(),
@@ -788,6 +878,26 @@ class MainWindow(QMainWindow):
     def _on_preview_compare_changed(self, bypass: bool) -> None:
         self.inspector.set_compare_checked(self.preview.btn_compare.isChecked())
         self._render_current_frame()
+
+    def _on_scope_mode_changed(self, mode: str) -> None:
+        is_vec = mode == "vectorscope"
+        if not is_vec:
+            self.preview.set_skin_roi_mode(False)
+        self.preview.set_skin_roi_visible(is_vec and self.preview.skin_roi is not None)
+        if self.preview.last_graded_bgr is not None:
+            self.inspector.update_scope(self.preview.last_graded_bgr)
+
+    def _on_preview_skin_roi_changed(self, roi: object) -> None:
+        self.inspector.color_scope.set_skin_roi(roi)  # type: ignore[arg-type]
+        if self.preview.last_graded_bgr is not None:
+            self.inspector.update_scope(self.preview.last_graded_bgr)
+
+    def _on_clear_skin_roi(self) -> None:
+        self.preview.clear_skin_roi(emit=False)
+        self.preview.set_skin_roi_mode(False)
+        self.inspector.color_scope.set_skin_roi(None)
+        if self.preview.last_graded_bgr is not None:
+            self.inspector.update_scope(self.preview.last_graded_bgr)
 
     def _on_encoder_probe_done(self, caps: dict[str, bool]) -> None:
         if self._probe_worker is not None and (
@@ -944,7 +1054,7 @@ class MainWindow(QMainWindow):
             return
         pts, bgr = item
         center, state = self._center_and_state_for_frame(idx)
-        tp = self.get_transform_params()
+        tp = self.get_transform_params(idx)
         try:
             _, info = compute_clamped_affine(
                 self.video_meta.width, self.video_meta.height, center, tp
@@ -969,7 +1079,7 @@ class MainWindow(QMainWindow):
             proxy_max_dim_override=1080 if want_hires else 720,
             is_playing=False,
         )
-        self.inspector.update_histogram(self.preview.last_graded_bgr)
+        self.inspector.update_scope(self.preview.last_graded_bgr)
         self._last_hist_update_t = time.perf_counter()
         self.timeline.set_current_frame(idx, pts=pts)
 
@@ -1028,13 +1138,22 @@ class MainWindow(QMainWindow):
             if (self.track_result is not None and self.track_result.frames)
             else None
         )
+        use_proxy_file = bool(
+            self._preview_proxy_enabled
+            and self._preview_proxy_path
+            and Path(self._preview_proxy_path).is_file()
+        )
+        stream_path = self._preview_proxy_path if use_proxy_file else self.video_path
+        rot_override = 0 if use_proxy_file else None
+        assert stream_path is not None
         self._play_stream = PreviewVideoStream(
-            path=self.video_path,
+            path=stream_path,
             meta=self.video_meta,
             start_time=start_pts,
             proxy_max_dim=960,
             pts_table=pts_table,
             buffer_size=24,
+            source_rotation_override=rot_override,
         )
         self._play_stream.start()
         self._audio_player.start(
@@ -1059,7 +1178,7 @@ class MainWindow(QMainWindow):
             if self.preview.needs_high_res_preview():
                 self._render_current_frame()
             elif self.preview.last_graded_bgr is not None:
-                self.inspector.update_histogram(self.preview.last_graded_bgr)
+                self.inspector.update_scope(self.preview.last_graded_bgr)
 
     def _match_frame_index_for_pts(self, pts: float) -> int:
         if self.track_result is not None and self.track_result.frames:
@@ -1105,7 +1224,7 @@ class MainWindow(QMainWindow):
             src_full_w=self.video_meta.width,
             src_full_h=self.video_meta.height,
             center_full_xy=center,
-            transform_params=self.get_transform_params(),
+            transform_params=self.get_transform_params(idx),
             grade_params=self.inspector.get_color_params(),
             watermark_cfg=self.inspector.get_watermark_config(),
             frame_state=state,
@@ -1114,7 +1233,7 @@ class MainWindow(QMainWindow):
         now = time.perf_counter()
         if (now - self._last_hist_update_t) >= 0.09:
             self._last_hist_update_t = now
-            self.inspector.update_histogram(self.preview.last_graded_bgr)
+            self.inspector.update_scope(self.preview.last_graded_bgr)
         self.timeline.set_current_frame(idx, pts=fdata.pts)
 
     # ------------------------------------------------------------------
@@ -1182,6 +1301,11 @@ class MainWindow(QMainWindow):
             stationary_deadzone_width=stab.deadzone_width_ratio,
             anchor_mode=stab.anchor_mode,
             vertical_lock_enabled=stab.vertical_lock,
+            auto_zoom_enabled=stab.auto_zoom,
+            auto_zoom_target_height=stab.auto_zoom_target_height,
+            auto_zoom_max_zoom=stab.auto_zoom_max_zoom,
+            auto_zoom_deadzone=stab.auto_zoom_deadzone,
+            auto_zoom_damping=stab.auto_zoom_damping,
             color=self.inspector.get_color_params(),
             watermark=self.inspector.get_watermark_config(),
             export_preset=codec_to_legacy_preset(codec).value,
@@ -1312,6 +1436,11 @@ class MainWindow(QMainWindow):
                     deadzone_width_ratio=preset.stationary_deadzone_width,
                     anchor_mode=preset.anchor_mode,
                     vertical_lock=preset.vertical_lock_enabled,
+                    auto_zoom=preset.auto_zoom_enabled,
+                    auto_zoom_target_height=preset.auto_zoom_target_height,
+                    auto_zoom_max_zoom=preset.auto_zoom_max_zoom,
+                    auto_zoom_deadzone=preset.auto_zoom_deadzone,
+                    auto_zoom_damping=preset.auto_zoom_damping,
                 ),
                 emit=False,
             )
@@ -1544,6 +1673,7 @@ class MainWindow(QMainWindow):
             self._extract_worker.wait()
         if self._probe_worker is not None:
             self._probe_worker.wait(2000)
+        self._cleanup_preview_proxy()
         self._close_proxy_reader()
         cleanup_input_cache()
         super().closeEvent(event)

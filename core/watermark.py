@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import shutil
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -11,9 +13,34 @@ from typing import Any
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
+from .paths import get_fonts_dir
+
 
 _VALID_POSITIONS = {"top-left", "top-right", "bottom-left", "bottom-right", "custom"}
 _VALID_MODES = {"none", "image", "text", "both"}
+_FONT_EXTS = {".ttf", ".otf", ".ttc"}
+_PRIORITY_FONT_FILES: tuple[str, ...] = (
+    "segoeuib.ttf",
+    "segoeui.ttf",
+    "arialbd.ttf",
+    "arial.ttf",
+    "msjhbd.ttc",
+    "msjh.ttc",
+    "yugothb.ttc",
+    "yugothm.ttc",
+    "malgunbd.ttf",
+    "malgun.ttf",
+    "georgiab.ttf",
+    "georgia.ttf",
+    "timesbd.ttf",
+    "times.ttf",
+    "impact.ttf",
+    "calibrib.ttf",
+    "calibri.ttf",
+    "consolab.ttf",
+    "consola.ttf",
+)
+_SYSTEM_FONTS_CACHE: list[tuple[str, str]] | None = None
 
 
 @dataclass
@@ -74,11 +101,149 @@ class WatermarkConfig:
         return cls.from_dict(data)
 
 
+def _font_display_name(font_file: Path) -> str | None:
+    """Validate a font file via Pillow and return a human-readable display name."""
+    try:
+        ft = ImageFont.truetype(str(font_file), size=16)
+        family, style = ft.getname()
+    except Exception:
+        return None
+    family = (family or "").strip()
+    style = (style or "").strip()
+    if not family:
+        return font_file.stem
+    if style and style.lower() not in ("regular", "normal"):
+        return f"{family} {style}"
+    return family
+
+
+def list_system_fonts(force_refresh: bool = False) -> list[tuple[str, str]]:
+    """Return cached [(display_name, full_path), ...] from custom fonts/ and Windows font dirs."""
+    global _SYSTEM_FONTS_CACHE
+    if _SYSTEM_FONTS_CACHE is not None and not force_refresh:
+        return list(_SYSTEM_FONTS_CACHE)
+
+    win_dir = Path(os.environ.get("WINDIR", r"C:\Windows"))
+    sys_fonts_dir = win_dir / "Fonts"
+    local_app = os.environ.get("LOCALAPPDATA", "")
+    user_fonts_dir = Path(local_app) / "Microsoft" / "Windows" / "Fonts" if local_app else None
+    custom_fonts_dir = get_fonts_dir()
+
+    seen_names: set[str] = set()
+    seen_paths: set[str] = set()
+    priority_entries: list[tuple[str, str]] = []
+    custom_entries: list[tuple[str, str]] = []
+    other_entries: list[tuple[str, str]] = []
+
+    def _add_font(p: Path, target: list[tuple[str, str]], tag: str = "") -> None:
+        try:
+            key_p = str(p.resolve()).lower()
+        except Exception:
+            key_p = str(p).lower()
+        if key_p in seen_paths or not p.is_file() or p.suffix.lower() not in _FONT_EXTS:
+            return
+        name = _font_display_name(p)
+        if not name:
+            return
+        label = f"{name} {tag}".strip() if tag else name
+        if label.lower() in seen_names:
+            return
+        seen_names.add(label.lower())
+        seen_paths.add(key_p)
+        target.append((label, str(p.resolve())))
+
+    # 1. Curated popular system fonts first
+    for fname in _PRIORITY_FONT_FILES:
+        for base_dir in (sys_fonts_dir, user_fonts_dir):
+            if base_dir is not None and base_dir.is_dir():
+                cand = base_dir / fname
+                if cand.is_file():
+                    _add_font(cand, priority_entries)
+                    break
+
+    # 2. User-imported portable fonts in <app_dir>/fonts
+    if custom_fonts_dir.is_dir():
+        for p in sorted(custom_fonts_dir.iterdir(), key=lambda x: x.name.lower()):
+            _add_font(p, custom_entries, tag="[Custom]")
+
+    # 3. Remaining valid system & per-user fonts sorted alphabetically
+    extra_candidates: list[Path] = []
+    for scan_dir in (sys_fonts_dir, user_fonts_dir):
+        if scan_dir is not None and scan_dir.is_dir():
+            try:
+                for p in scan_dir.iterdir():
+                    if p.is_file() and p.suffix.lower() in _FONT_EXTS:
+                        extra_candidates.append(p)
+            except Exception:
+                continue
+    for p in sorted(extra_candidates, key=lambda x: x.name.lower()):
+        _add_font(p, other_entries)
+
+    result = priority_entries + custom_entries + sorted(other_entries, key=lambda item: item[0].lower())
+    _SYSTEM_FONTS_CACHE = result
+    return list(result)
+
+
+def import_custom_font(src_path: str | Path) -> tuple[str, str]:
+    """Validate a .ttf/.otf/.ttc font and copy it into portable fonts/ dir."""
+    global _SYSTEM_FONTS_CACHE
+    src = Path(src_path).expanduser().resolve()
+    if not src.is_file():
+        raise FileNotFoundError(f"Font file not found: {src}")
+    if src.suffix.lower() not in _FONT_EXTS:
+        raise ValueError(f"Unsupported font format '{src.suffix}'. Expected .ttf, .otf, or .ttc.")
+
+    try:
+        ft = ImageFont.truetype(str(src), size=24)
+        family, style = ft.getname()
+    except Exception as exc:
+        raise ValueError(f"Invalid or unreadable font file: {exc}") from exc
+
+    family = (family or "").strip()
+    style = (style or "").strip()
+    display_name = (
+        f"{family} {style}"
+        if (family and style and style.lower() not in ("regular", "normal"))
+        else (family or src.stem)
+    )
+
+    fonts_dir = get_fonts_dir()
+    dest = fonts_dir / src.name
+    final_path = src
+    try:
+        if dest.resolve() != src:
+            if dest.is_file():
+                try:
+                    same = dest.stat().st_size == src.stat().st_size and (
+                        hashlib.sha1(dest.read_bytes()).digest()
+                        == hashlib.sha1(src.read_bytes()).digest()
+                    )
+                except Exception:
+                    same = False
+                if not same:
+                    h8 = hashlib.sha1(str(src).encode("utf-8", errors="ignore")).hexdigest()[:8]
+                    dest = fonts_dir / f"{src.stem}_{h8}{src.suffix}"
+            if not dest.is_file():
+                shutil.copy2(str(src), str(dest))
+        final_path = dest.resolve()
+    except Exception:
+        # Read-only install dir fallback: still use original resolved path
+        final_path = src
+
+    _SYSTEM_FONTS_CACHE = None
+    return display_name, str(final_path)
+
+
 def _find_font(font_path: str | None, size_px: int) -> ImageFont.ImageFont | ImageFont.FreeTypeFont:
+    win_dir = os.environ.get("WINDIR", r"C:\Windows")
     candidates: list[str] = []
     if font_path:
-        candidates.append(font_path)
-    win_dir = os.environ.get("WINDIR", r"C:\Windows")
+        raw_p = Path(font_path)
+        candidates.append(str(raw_p))
+        # Portable fallback: resolve imported custom font filename inside app fonts/ dir
+        candidates.append(str(get_fonts_dir() / raw_p.name))
+        # Cross-machine fallback: resolve filename inside Windows Fonts dir
+        candidates.append(str(Path(win_dir) / "Fonts" / raw_p.name))
     candidates.extend(
         [
             str(Path(win_dir) / "Fonts" / "segoeuib.ttf"),
