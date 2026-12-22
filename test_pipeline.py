@@ -2876,13 +2876,24 @@ def run_v32b_tests() -> None:
     )
 
 
-def run_v33a_tests() -> None:
-    """Phase 3.3-A tests: SegmentPlan, playback skip, keep-range sampling/tracking, UI & shortcut guard."""
+def run_v33_tests() -> None:
+    """Phase 3.3 tests: SegmentPlan, playback skip, keep-range tracking, 4 transitions, Batch Split & UI."""
     import os
+    import threading
+    import av
     from PySide6.QtCore import Qt
     from PySide6.QtGui import QKeyEvent
     from PySide6.QtWidgets import QApplication, QLineEdit
 
+    from core.color_grade import ColorGradeParams
+    from core.exporter import (
+        ExportCodec,
+        ExportConfig,
+        VideoExporter,
+        build_segment_audio_filtergraph,
+        quantize_segment_plan,
+    )
+    from core.paths import safe_cuda_available
     from core.sampler import IdentityBank, PersonDetection, extract_keyframes
     from core.segments import (
         ExportMode,
@@ -2895,17 +2906,19 @@ def run_v33a_tests() -> None:
         sample_timestamps_in_ranges,
         sanitize_segment_label,
     )
-    from core.tracker import DualLockTracker, TrackFrame, TrackerConfig, recompute_smoothing
+    from core.tracker import DualLockTracker, TrackFrame, TrackResult, TrackerConfig, recompute_smoothing
     from core.transform import (
         TransformParams,
         apply_stabilization_to_track,
         default_handheld_stabilization_config,
     )
+    from core.video_io import VideoReader
+    from core.watermark import WatermarkConfig
     from ui.i18n import get_language, set_language
     from ui.main_window import MainWindow
     from ui.undo_manager import StudioUndoManager
 
-    print("\n[v3.3-A] Running SegmentPlan, playback skip, keep-range tracking & UI smoke tests...")
+    print("\n[v3.3] Running SegmentPlan, playback skip, keep-range tracking, 4 transitions, Batch Split & UI tests...")
 
     # 1) SegmentPlan model invariants & non-destructive edits
     plan = SegmentPlan.full_video(10.0)
@@ -3144,6 +3157,22 @@ def run_v33a_tests() -> None:
             win.keyPressEvent(ev)
         assert win.segment_plan.to_dict() == segs_before, "Text-input focus guard failed!"
 
+        # Verify Export Mode card hidden on full video, visible after split/trim
+        win.inspector.tabs.setCurrentIndex(4)
+        app.processEvents()
+        assert not win.inspector.gb_export_mode.isHidden(), "gb_export_mode must show when trimmed"
+        # Switch Export Mode to Batch Split -> updates plan, filename preview & Undo (0 traj recompute)
+        prev_m = win._capture_undo_state()
+        idx_batch = win.inspector.combo_export_mode.findData(ExportMode.BATCH_SPLIT.value)
+        assert idx_batch >= 0
+        win.inspector.combo_export_mode.setCurrentIndex(idx_batch)
+        app.processEvents()
+        assert win.segment_plan.export_mode == ExportMode.BATCH_SPLIT
+        assert not StudioUndoManager.needs_trajectory_recompute(prev_m, win._capture_undo_state())
+        assert "01" in win.inspector.lbl_export_filename_preview.text()
+        assert win.undo()
+        assert win.segment_plan.export_mode == ExportMode.MERGE
+
         # Also test with watermark QLineEdit focused
         win.inspector.tabs.setCurrentIndex(3)
         win.inspector.edit_wm_text.setFocus(Qt.FocusReason.ActiveWindowFocusReason)
@@ -3158,6 +3187,7 @@ def run_v33a_tests() -> None:
             win.set_language_code(lang_code, persist=False)
             app.processEvents()
             assert win.inspector.tabs.tabText(0).strip()
+            assert win.inspector.combo_export_mode.count() == 2
     finally:
         win.set_language_code(saved_lang, persist=False)
         if win._probe_worker is not None:
@@ -3165,12 +3195,373 @@ def run_v33a_tests() -> None:
         win.close()
         app.processEvents()
 
-    print(
-        f"    OK [v3.3-A]: SegmentPlan invariants, playback skip, "
-        f"keep-range sampling (12/12 in-range), segmented tracking "
-        f"(det_calls={det_trk.calls}, disabled_frames={disabled_cnt}), "
-        f"onboarding banner, 5 tabs, Undo/Redo (0 traj recomputes) & text-input shortcut guard passed."
+    # 5) Phase 3.3-B real-encode verification: 4 transitions (GPU+CPU), LUT/watermark isolation,
+    #    audio click micro-fade, silent video, Batch Split + cancel cleanup, and -c:a copy regression
+    b_dir = Path("test_outputs") / "v33b"
+    b_dir.mkdir(parents=True, exist_ok=True)
+    src_av = b_dir / "synth_dualtone.mp4"
+    src_silent = b_dir / "synth_silent.mp4"
+    wm_png = b_dir / "green_wm.png"
+
+    # Build opaque green PNG watermark (0, 255, 0, 255)
+    wm_arr = np.zeros((48, 48, 4), dtype=np.uint8)
+    wm_arr[:, :, 1] = 255
+    wm_arr[:, :, 3] = 255
+    cv2.imwrite(str(wm_png), wm_arr)
+
+    # Synthetic 4.5s @ 30fps, 320x240: red [0..1.5], green [1.5..3.0], blue [3.0..4.5] + dual-freq audio
+    cmd_av = [
+        ffmpeg_path,
+        "-y",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=0xCC2222:s=320x240:r=30:d=1.5",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=0x22AA22:s=320x240:r=30:d=1.5",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=0x2244DD:s=320x240:r=30:d=1.5",
+        "-f",
+        "lavfi",
+        "-i",
+        "aevalsrc='0.5*sin(2*PI*(440+440*gte(t,1.5))*t)':s=48000:d=4.5:c=stereo",
+        "-filter_complex",
+        "[0:v][1:v][2:v]concat=n=3:v=1:a=0[v]",
+        "-map",
+        "[v]",
+        "-map",
+        "3:a",
+        "-c:v",
+        "libx264",
+        "-pix_fmt",
+        "yuv420p",
+        "-preset",
+        "ultrafast",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "192k",
+        str(src_av),
+    ]
+    subprocess.run(cmd_av, check=True)
+
+    # Silent clone
+    subprocess.run(
+        [
+            ffmpeg_path,
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-i",
+            str(src_av),
+            "-c:v",
+            "copy",
+            "-an",
+            str(src_silent),
+        ],
+        check=True,
     )
+
+    def _probe_stream_durations(path: Path) -> tuple[float, float | None]:
+        with av.open(str(path)) as c:
+            vs = c.streams.video[0]
+            v_dur = float(vs.duration * vs.time_base) if (vs.duration and vs.time_base) else float(c.duration / av.time_base)
+            a_dur = None
+            if c.streams.audio:
+                aus = c.streams.audio[0]
+                a_dur = float(aus.duration * aus.time_base) if (aus.duration and aus.time_base) else v_dur
+            return v_dur, a_dur
+
+    def _read_frame_at_idx(path: Path, target_idx: int) -> np.ndarray:
+        with av.open(str(path)) as c:
+            for idx, fr in enumerate(c.decode(video=0)):
+                if idx == target_idx:
+                    return fr.to_ndarray(format="bgr24")
+        raise AssertionError(f"Frame index {target_idx} missing in {path}")
+
+    with VideoReader(src_av) as _r_av:
+        meta_av = _r_av.metadata
+    with VideoReader(src_silent) as _r_sil:
+        meta_silent = _r_sil.metadata
+
+    def _make_static_track(meta_obj):
+        n = max(1, int(round(meta_obj.duration * meta_obj.fps)))
+        cx, cy = meta_obj.width * 0.5, meta_obj.height * 0.5
+        frames = [
+            TrackFrame(
+                frame_index=i,
+                pts=i / meta_obj.fps,
+                raw_center=(cx, cy),
+                smoothed_center=(cx, cy),
+                bbox=(0.0, 0.0, float(meta_obj.width), float(meta_obj.height)),
+                state="locked_body",
+                confidence=1.0,
+                face_similarity=1.0,
+                body_similarity=1.0,
+            )
+            for i in range(n)
+        ]
+        return TrackResult(
+            video_meta=meta_obj,
+            frames=frames,
+            warnings=[],
+            config=TrackerConfig(verbose=False),
+        )
+
+    trk_av = _make_static_track(meta_av)
+    trk_silent = _make_static_track(meta_silent)
+    tp_b = TransformParams(output_width=320, output_height=240, zoom=1.0)
+    heavy_grade = ColorGradeParams(
+        temperature=0.8,
+        tint=0.6,
+        shadows=0.6,
+        blacks=0.5,
+        exposure=0.4,
+    )
+    wm_cfg_b = WatermarkConfig(
+        enabled=True,
+        mode="image",
+        image_path=str(wm_png),
+        image_scale=0.18,
+        position="custom",
+        custom_x=0.18,
+        custom_y=0.18,
+        opacity=1.0,
+    )
+    exporter = VideoExporter(ffmpeg_path=ffmpeg_path)
+
+    # Plan: keep [0.0, 1.5] (red) and [3.0, 4.5] (blue), skip middle green [1.5, 3.0]
+    def _make_two_seg_plan(t_type: TransitionType, t_dur: float = 0.40) -> SegmentPlan:
+        p = SegmentPlan.full_video(meta_av.duration)
+        assert p.split_at(1.5) and p.split_at(3.0)
+        assert p.set_segment_enabled(1, False)
+        p.set_transition(t_type, t_dur)
+        return p
+
+    # Validate audio filtergraph builder syntax for .mp4 and .mov
+    fg_mp4, args_mp4, mode_mp4 = build_segment_audio_filtergraph(
+        _make_two_seg_plan(TransitionType.CROSS_DISSOLVE, 0.40), 30.0, True, ".mp4"
+    )
+    assert fg_mp4 and "acrossfade=d=" in fg_mp4 and mode_mp4 == "aac_320k" and "aac" in args_mp4
+    fg_mov, args_mov, mode_mov = build_segment_audio_filtergraph(
+        _make_two_seg_plan(TransitionType.DIP_BLACK, 0.40), 30.0, True, ".mov"
+    )
+    assert fg_mov and "afade=" in fg_mov and mode_mov == "pcm_s24le" and "pcm_s24le" in args_mov
+    fg_none, _, mode_none = build_segment_audio_filtergraph(
+        _make_two_seg_plan(TransitionType.HARD_CUT), 30.0, False, ".mp4"
+    )
+    assert fg_none is None and mode_none == "none"
+
+    # Run all 4 transitions on both CPU and GPU (if CUDA available)
+    cuda_ok, _ = safe_cuda_available()
+    backends = [("cpu", False)] + ([("gpu", True)] if cuda_ok else [])
+    dip_summary: list[str] = []
+
+    for b_name, use_gpu in backends:
+        exp_cfg = ExportConfig(
+            codec=ExportCodec.H264_8BIT,
+            use_gpu_pipeline=use_gpu,
+            use_gpu_grade=use_gpu,
+            use_hw_decode=use_gpu,
+            verbose=False,
+        )
+        # Capture reference normal frame watermark pixels from HARD_CUT frame 10
+        hc_plan = _make_two_seg_plan(TransitionType.HARD_CUT, 0.40)
+        hc_out = b_dir / f"hc_{b_name}.mp4"
+        hc_res = exporter.export_segments_merged(
+            src_av, hc_out, trk_av, tp_b, segment_plan=hc_plan,
+            grade_params=heavy_grade, watermark_cfg=wm_cfg_b, export_config=exp_cfg,
+        )
+        assert hc_res.audio_mode_used == "aac_320k"
+        v_d, a_d = _probe_stream_durations(hc_out)
+        assert abs(v_d - 3.0) < 0.06 and a_d is not None and abs(v_d - a_d) < 0.06, (b_name, "hard_cut", v_d, a_d)
+        ref_frame = _read_frame_at_idx(hc_out, 10)
+        # Watermark center is around (0.18*320=58, 0.18*240=43)
+        wm_y0, wm_y1, wm_x0, wm_x1 = 30, 56, 45, 71
+        ref_wm = ref_frame[wm_y0:wm_y1, wm_x0:wm_x1].astype(np.float32)
+
+        # Verify HARD_CUT 20ms micro-fade at t=1.50s (no click pop)
+        with av.open(str(hc_out)) as c:
+            aus = c.streams.audio[0]
+            pcm_chunks = []
+            for af in c.decode(aus):
+                arr = af.to_ndarray()
+                if arr.ndim == 2:
+                    arr = arr.mean(axis=0)
+                pcm_chunks.append(arr.astype(np.float32))
+            pcm = np.concatenate(pcm_chunks)
+            sr = int(aus.rate or 48000)
+        cut_s = int(1.50 * sr)
+        norm_rms = float(np.sqrt(np.mean(pcm[int(0.8 * sr) : int(1.2 * sr)] ** 2)))
+        win_len = max(1, int(0.005 * sr))
+        seam_slice = pcm[max(0, cut_s - int(0.025 * sr)) : min(len(pcm), cut_s + int(0.025 * sr))]
+        min_win_rms = min(
+            float(np.sqrt(np.mean(seam_slice[j : j + win_len] ** 2)))
+            for j in range(0, max(1, len(seam_slice) - win_len + 1), win_len)
+        )
+        assert min_win_rms < 0.30 * max(1e-6, norm_rms), (
+            f"[{b_name}] HARD_CUT missing micro-fade dip: min_rms={min_win_rms:.4f}, norm_rms={norm_rms:.4f}"
+        )
+
+        # CROSS_DISSOLVE (2-frame lockstep, overlaps by 12 frames = 0.40s -> total 2.60s)
+        cd_plan = _make_two_seg_plan(TransitionType.CROSS_DISSOLVE, 0.40)
+        cd_out = b_dir / f"cd_{b_name}.mp4"
+        exporter.export_segments_merged(
+            src_av, cd_out, trk_av, tp_b, segment_plan=cd_plan,
+            grade_params=heavy_grade, watermark_cfg=wm_cfg_b, export_config=exp_cfg,
+        )
+        v_d, a_d = _probe_stream_durations(cd_out)
+        assert abs(v_d - 2.60) < 0.06 and a_d is not None and abs(v_d - a_d) < 0.06, (b_name, "cross", v_d, a_d)
+        cd_mid = _read_frame_at_idx(cd_out, 38)  # inside overlap [33..44]
+        bg_mid = cd_mid[160:220, 180:280].mean(axis=(0, 1))
+        assert bg_mid[0] > 40 and bg_mid[2] > 40, f"[{b_name}] Cross dissolve midpoint not blended: {bg_mid}"
+
+        # DIP_BLACK: midpoint must be pure black (~0) despite heavy lifted/tinted LUT, watermark stays green
+        db_plan = _make_two_seg_plan(TransitionType.DIP_BLACK, 0.40)
+        db_out = b_dir / f"db_{b_name}.mp4"
+        exporter.export_segments_merged(
+            src_av, db_out, trk_av, tp_b, segment_plan=db_plan,
+            grade_params=heavy_grade, watermark_cfg=wm_cfg_b, export_config=exp_cfg,
+        )
+        v_d, a_d = _probe_stream_durations(db_out)
+        assert abs(v_d - 3.0) < 0.06 and a_d is not None and abs(v_d - a_d) < 0.06, (b_name, "dip_black", v_d, a_d)
+        db_mid = _read_frame_at_idx(db_out, 44)  # outgoing tail last frame (w=1.0)
+        db_bg = db_mid[140:220, 160:280]
+        db_wm = db_mid[wm_y0:wm_y1, wm_x0:wm_x1].astype(np.float32)
+        db_bg_mean = float(db_bg.mean())
+        db_wm_diff = float(np.mean(np.abs(db_wm - ref_wm)))
+        assert db_bg_mean < 5.0 and int(db_bg.max()) < 14, (
+            f"[{b_name}] DIP_BLACK not pure black: mean={db_bg_mean:.2f}, max={db_bg.max()}"
+        )
+        assert db_wm_diff < 12.0 and float(db_wm[:, :, 1].mean()) > 200.0, (
+            f"[{b_name}] DIP_BLACK affected watermark: diff={db_wm_diff:.2f}, g_mean={db_wm[:,:,1].mean():.1f}"
+        )
+
+        # DIP_WHITE: midpoint must be pure neutral white (~255) despite heavy tinted LUT, watermark stays green
+        dw_plan = _make_two_seg_plan(TransitionType.DIP_WHITE, 0.40)
+        dw_out = b_dir / f"dw_{b_name}.mp4"
+        exporter.export_segments_merged(
+            src_av, dw_out, trk_av, tp_b, segment_plan=dw_plan,
+            grade_params=heavy_grade, watermark_cfg=wm_cfg_b, export_config=exp_cfg,
+        )
+        v_d, a_d = _probe_stream_durations(dw_out)
+        assert abs(v_d - 3.0) < 0.06 and a_d is not None and abs(v_d - a_d) < 0.06, (b_name, "dip_white", v_d, a_d)
+        dw_mid = _read_frame_at_idx(dw_out, 44)
+        dw_bg = dw_mid[140:220, 160:280]
+        dw_bg_ch = dw_bg.mean(axis=(0, 1))
+        dw_spread = float(dw_bg_ch.max() - dw_bg_ch.min())
+        dw_wm = dw_mid[wm_y0:wm_y1, wm_x0:wm_x1].astype(np.float32)
+        dw_wm_diff = float(np.mean(np.abs(dw_wm - ref_wm)))
+        assert float(dw_bg_ch.min()) > 246.0 and dw_spread < 4.5, (
+            f"[{b_name}] DIP_WHITE not pure neutral white: ch={dw_bg_ch}, spread={dw_spread:.2f}"
+        )
+        assert dw_wm_diff < 12.0 and float(dw_wm[:, :, 1].mean()) > 200.0, (
+            f"[{b_name}] DIP_WHITE affected watermark: diff={dw_wm_diff:.2f}, g_mean={dw_wm[:,:,1].mean():.1f}"
+        )
+        dip_summary.append(
+            f"{b_name}(black={db_bg_mean:.2f}, white={float(dw_bg_ch.mean()):.2f}, wm_diff={max(db_wm_diff, dw_wm_diff):.2f})"
+        )
+
+    # Silent video merge must complete cleanly without audio
+    sil_plan = _make_two_seg_plan(TransitionType.CROSS_DISSOLVE, 0.40)
+    sil_out = b_dir / "silent_cross.mp4"
+    sil_res = exporter.export_segments_merged(
+        src_silent, sil_out, trk_silent, tp_b, segment_plan=sil_plan,
+        export_config=ExportConfig(codec=ExportCodec.H264_8BIT, use_gpu_pipeline=False, verbose=False),
+    )
+    assert not sil_res.has_audio and sil_res.audio_mode_used == "none"
+
+    # Batch Split 3-segment test with Chinese/English/special chars & reserved name
+    batch_plan = SegmentPlan.full_video(meta_av.duration)
+    assert batch_plan.split_at(1.2) and batch_plan.split_at(2.4) and batch_plan.split_at(3.6)
+    batch_plan.set_segment_enabled(3, False)  # Keep 3 segments of 1.2s each
+    batch_plan.set_segment_label(0, "開場/Intro:1")
+    batch_plan.set_segment_label(1, "副歌*Chorus?")
+    batch_plan.set_segment_label(2, "CON")
+    batch_plan.set_export_mode(ExportMode.BATCH_SPLIT)
+
+    batch_out_dir = b_dir / "batch_out"
+    batch_res = exporter.export_segments_batch(
+        src_av,
+        batch_out_dir,
+        trk_av,
+        tp_b,
+        segment_plan=batch_plan,
+        grade_params=heavy_grade,
+        watermark_cfg=wm_cfg_b,
+        export_config=ExportConfig(codec=ExportCodec.H264_8BIT, use_gpu_pipeline=cuda_ok, verbose=False),
+    )
+    assert batch_res.total_segments == 3 and len(batch_res.results) == 3
+    expected_names = [
+        f"{src_av.stem}_01_開場_Intro_1.mp4",
+        f"{src_av.stem}_02_副歌_Chorus.mp4",
+        f"{src_av.stem}_03_CON_clip.mp4",
+    ]
+    actual_names = [Path(r.output_path).name for r in batch_res.results]
+    assert actual_names == expected_names, (actual_names, expected_names)
+    for r in batch_res.results:
+        v_d, a_d = _probe_stream_durations(Path(r.output_path))
+        assert abs(v_d - 1.20) < 0.06 and a_d is not None and abs(v_d - a_d) < 0.06, (r.output_path, v_d, a_d)
+
+    # Batch Split cancel cleanup test: cancel mid segment 2 -> no residual file for segment 2
+    cancel_dir = b_dir / "batch_cancel"
+    cancel_ev = threading.Event()
+    cancelled_ok = False
+
+    def _cancel_prog(_done: int, _tot: int, seg_idx: int, _n: int, _fn: str) -> None:
+        if seg_idx >= 2:
+            cancel_ev.set()
+
+    try:
+        exporter.export_segments_batch(
+            src_av,
+            cancel_dir,
+            trk_av,
+            tp_b,
+            segment_plan=batch_plan,
+            export_config=ExportConfig(codec=ExportCodec.H264_8BIT, use_gpu_pipeline=False, verbose=False),
+            progress_callback=_cancel_prog,
+            cancel_event=cancel_ev,
+        )
+    except InterruptedError:
+        cancelled_ok = True
+    assert cancelled_ok, "Expected InterruptedError on batch cancel"
+    assert not (cancel_dir / expected_names[1]).exists(), "Residual partial file left after cancel!"
+    assert not (cancel_dir / expected_names[2]).exists()
+
+    # Unedited single-segment fast-path regression MUST keep -c:a copy
+    full_plan = SegmentPlan.full_video(meta_av.duration)
+    assert full_plan.is_full_single_segment()
+    reg_out = b_dir / "unedited_fastpath.mp4"
+    reg_res = exporter.export_segments_merged(
+        src_av,
+        reg_out,
+        trk_av,
+        tp_b,
+        segment_plan=full_plan,
+        export_config=ExportConfig(codec=ExportCodec.H264_8BIT, use_gpu_pipeline=cuda_ok, verbose=False),
+    )
+    assert reg_res.has_audio and reg_res.audio_mode_used == "copy", (
+        f"Unedited single segment lost -c:a copy fast path: {reg_res.audio_mode_used}"
+    )
+
+    print(
+        f"    OK [v3.3]: SegmentPlan, playback skip, keep-range sampling (12/12), "
+        f"segmented tracking (det_calls={det_trk.calls}, disabled_frames={disabled_cnt}), "
+        f"4 transitions [{', '.join(dip_summary)}], silent merge, Batch Split (3 sanitized files), "
+        f"cancel cleanup, -c:a copy regression & UI smoke passed."
+    )
+
+
+run_v33a_tests = run_v33_tests
 
 
 def run_self_test() -> int:
@@ -3684,7 +4075,7 @@ def run_self_test() -> int:
     run_v31_tests()
     run_v32a_tests()
     run_v32b_tests()
-    run_v33a_tests()
+    run_v33_tests()
     exporter = VideoExporter(ffmpeg_path=ffmpeg_path)
     export_transform = TransformParams.from_aspect(
         "9:16", zoom=1.10, rotation_deg=8.5, headroom_y=0.08
@@ -4079,9 +4470,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Run v3.2-B tests (Rec.709 Vectorscope, Skin ROI, Color Profiles & UI)",
     )
     p.add_argument(
+        "--test-v33",
+        action="store_true",
+        help="Run v3.3 tests (SegmentPlan, 4 transitions GPU/CPU, audio sync, Batch Split, cancel cleanup & UI)",
+    )
+    p.add_argument(
         "--test-v33a",
         action="store_true",
-        help="Run v3.3-A tests (SegmentPlan, playback skip, keep-range sampling/tracking, UI & focus guard)",
+        help="Legacy alias for --test-v33",
     )
     p.add_argument("--video", type=str, help="Input video path")
     p.add_argument("--output", type=str, help="Output video path")
@@ -4171,9 +4567,9 @@ def main() -> int:
         run_v32b_tests()
         print("\nV3.2-B TESTS PASSED.")
         return 0
-    if args.test_v33a:
-        run_v33a_tests()
-        print("\nV3.3-A TESTS PASSED.")
+    if args.test_v33 or args.test_v33a:
+        run_v33_tests()
+        print("\nV3.3 TESTS PASSED.")
         return 0
     if args.self_test:
         return run_self_test()

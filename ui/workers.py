@@ -11,8 +11,9 @@ from PySide6.QtCore import QThread, Signal
 
 from core.color_grade import ColorGradeParams
 from core.env_check import probe_export_capabilities
-from core.exporter import ExportConfig, ExportResult, VideoExporter
+from core.exporter import BatchExportResult, ExportConfig, ExportResult, VideoExporter
 from core.preview_player import generate_preview_proxy
+from core.segments import ExportMode, SegmentPlan
 from core.reid import AppearanceReIDExtractor
 from core.sampler import (
     IdentityBank,
@@ -197,10 +198,11 @@ class TrackingWorker(QThread):
 
 
 class ExportWorker(QThread):
-    """Exports full-resolution reframed, graded, and watermarked video via FFmpeg pipe."""
+    """Exports full-resolution reframed, graded, and watermarked video (Merge or Batch Split)."""
 
     progress = Signal(int, int, float, float)  # written, total, fps, eta_sec
-    finished_ok = Signal(object)  # ExportResult
+    batch_progress = Signal(int, int, int, int, float, float)  # seg_idx, seg_total, written, total, fps, eta_sec
+    finished_ok = Signal(object)  # ExportResult | BatchExportResult
     cancelled = Signal()
     failed = Signal(str)
 
@@ -213,6 +215,7 @@ class ExportWorker(QThread):
         grade_params: ColorGradeParams,
         watermark_cfg: WatermarkConfig,
         export_config: ExportConfig,
+        segment_plan: SegmentPlan | None = None,
         parent=None,
     ) -> None:
         super().__init__(parent)
@@ -223,6 +226,7 @@ class ExportWorker(QThread):
         self.grade_params = grade_params
         self.watermark_cfg = watermark_cfg
         self.export_config = export_config
+        self.segment_plan = segment_plan
         self._cancel_event = threading.Event()
 
     def request_cancel(self) -> None:
@@ -233,6 +237,7 @@ class ExportWorker(QThread):
             exporter = VideoExporter(ffmpeg_path=self.export_config.ffmpeg_path)
             t0 = time.perf_counter()
             last_emit = t0
+            last_seg_idx = -1
 
             def _on_prog(done: int, total: int) -> None:
                 nonlocal last_emit
@@ -245,18 +250,72 @@ class ExportWorker(QThread):
                 eta = max(0, total - done) / max(1e-3, fps)
                 self.progress.emit(done, total, fps, eta)
 
-            res: ExportResult = exporter.export(
-                source_video=self.source_video,
-                output_path=self.output_path,
-                track_result=self.track_result,
-                transform_params=self.transform_params,
-                grade_params=self.grade_params,
-                watermark_cfg=self.watermark_cfg,
-                export_config=self.export_config,
-                progress_callback=_on_prog,
-                cancel_event=self._cancel_event,
-            )
-            self.finished_ok.emit(res)
+            plan = self.segment_plan
+            if plan is None or plan.is_full_single_segment():
+                res: ExportResult = exporter.export(
+                    source_video=self.source_video,
+                    output_path=self.output_path,
+                    track_result=self.track_result,
+                    transform_params=self.transform_params,
+                    grade_params=self.grade_params,
+                    watermark_cfg=self.watermark_cfg,
+                    export_config=self.export_config,
+                    progress_callback=_on_prog,
+                    cancel_event=self._cancel_event,
+                )
+                self.finished_ok.emit(res)
+            elif plan.export_mode == ExportMode.BATCH_SPLIT:
+                def _on_batch_prog(
+                    overall_done: int,
+                    overall_total: int,
+                    seg_idx: int,
+                    seg_total: int,
+                    _fname: str,
+                ) -> None:
+                    nonlocal last_emit, last_seg_idx
+                    now = time.perf_counter()
+                    if (
+                        seg_idx == last_seg_idx
+                        and overall_done < overall_total
+                        and (now - last_emit) < 0.15
+                    ):
+                        return
+                    last_emit = now
+                    last_seg_idx = seg_idx
+                    elapsed = max(1e-6, now - t0)
+                    fps = overall_done / elapsed
+                    eta = max(0, overall_total - overall_done) / max(1e-3, fps)
+                    self.batch_progress.emit(
+                        seg_idx, seg_total, overall_done, overall_total, fps, eta
+                    )
+
+                batch_res: BatchExportResult = exporter.export_segments_batch(
+                    source_video=self.source_video,
+                    output_dir=self.output_path,
+                    track_result=self.track_result,
+                    transform_params=self.transform_params,
+                    segment_plan=plan,
+                    grade_params=self.grade_params,
+                    watermark_cfg=self.watermark_cfg,
+                    export_config=self.export_config,
+                    progress_callback=_on_batch_prog,
+                    cancel_event=self._cancel_event,
+                )
+                self.finished_ok.emit(batch_res)
+            else:
+                res = exporter.export_segments_merged(
+                    source_video=self.source_video,
+                    output_path=self.output_path,
+                    track_result=self.track_result,
+                    transform_params=self.transform_params,
+                    segment_plan=plan,
+                    grade_params=self.grade_params,
+                    watermark_cfg=self.watermark_cfg,
+                    export_config=self.export_config,
+                    progress_callback=_on_prog,
+                    cancel_event=self._cancel_event,
+                )
+                self.finished_ok.emit(res)
         except InterruptedError:
             self.cancelled.emit()
         except Exception as exc:

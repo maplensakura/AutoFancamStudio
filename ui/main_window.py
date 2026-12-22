@@ -34,6 +34,7 @@ from PySide6.QtWidgets import (
 from core.env_check import find_ffmpeg, find_ffprobe
 from core.exporter import (
     AutoMatchStrategy,
+    BatchExportResult,
     CQTier,
     ExportCodec,
     ExportConfig,
@@ -54,7 +55,7 @@ from core.paths import (
     safe_cuda_available,
 )
 from core.sampler import SampledKeyframe, YOLOPersonDetector
-from core.segments import SegmentPlan
+from core.segments import ExportMode, SegmentPlan
 from core.tracker import (
     TrackResult,
     recompute_smoothing,
@@ -432,6 +433,7 @@ class MainWindow(QMainWindow):
         self.inspector.segment_jump_requested.connect(self._on_segment_jump_requested)
         self.inspector.segment_reset_requested.connect(self._on_segment_reset_requested)
         self.inspector.transition_changed.connect(self._on_transition_changed)
+        self.inspector.export_mode_changed.connect(self._on_export_mode_changed)
         self.inspector.pick_target_from_trim_requested.connect(
             lambda: self._open_target_picker(use_segments=True)
         )
@@ -714,6 +716,7 @@ class MainWindow(QMainWindow):
         if self.segment_plan is None:
             return
         if self.segment_plan.set_segment_label(seg_idx, label):
+            self.inspector.refresh_export_mode_preview()
             self._schedule_undo_snapshot("trim_label")
 
     def _on_segment_jump_requested(self, start_sec: float) -> None:
@@ -734,6 +737,13 @@ class MainWindow(QMainWindow):
         if self.segment_plan.set_transition(trans_type, duration_sec):
             self._sync_export_context()
             self._schedule_undo_snapshot("trim_transition")
+
+    def _on_export_mode_changed(self, mode_str: str) -> None:
+        if self.segment_plan is None:
+            return
+        if self.segment_plan.set_export_mode(mode_str):
+            self._sync_export_context()
+            self._commit_undo_snapshot("export_mode")
 
     def _cleanup_preview_proxy(self) -> None:
         if self._proxy_worker is not None:
@@ -1135,8 +1145,9 @@ class MainWindow(QMainWindow):
         eff_dur: float | None = None
         if self.segment_plan is not None and not self.segment_plan.is_full_single_segment():
             eff_dur = self.segment_plan.effective_duration_sec()
+        src_stem = Path(self.video_path).stem if self.video_path else None
         self.inspector.set_export_context(
-            self.video_meta, w, h, effective_duration_sec=eff_dur
+            self.video_meta, w, h, effective_duration_sec=eff_dur, source_stem=src_stem
         )
 
     def _on_top_export_combo_changed(self) -> None:
@@ -1821,12 +1832,27 @@ class MainWindow(QMainWindow):
         export_cfg = self.inspector.get_export_config()
         src = Path(self.video_path)
         ext = export_cfg.container_extension()
-        default_name = str(src.with_name(f"{src.stem}_fancam{ext}"))
-        flt = tr("dialog.mov_filter") if ext == ".mov" else tr("dialog.mp4_filter")
+        plan = self.segment_plan
+        is_batch = bool(
+            plan is not None
+            and not plan.is_full_single_segment()
+            and plan.export_mode == ExportMode.BATCH_SPLIT
+        )
 
-        out_path, _ = QFileDialog.getSaveFileName(self, tr("dialog.export_title"), default_name, flt)
-        if not out_path:
-            return
+        if is_batch:
+            target_path = QFileDialog.getExistingDirectory(
+                self, tr("dialog.batch_export_dir_title"), str(src.parent)
+            )
+            if not target_path:
+                return
+        else:
+            default_name = str(src.with_name(f"{src.stem}_fancam{ext}"))
+            flt = tr("dialog.mov_filter") if ext == ".mov" else tr("dialog.mp4_filter")
+            target_path, _ = QFileDialog.getSaveFileName(
+                self, tr("dialog.export_title"), default_name, flt
+            )
+            if not target_path:
+                return
 
         self.btn_export.setEnabled(False)
         self.btn_open.setEnabled(False)
@@ -1839,15 +1865,17 @@ class MainWindow(QMainWindow):
 
         self._export_worker = ExportWorker(
             source_video=self.video_path,
-            output_path=out_path,
+            output_path=target_path,
             track_result=self.track_result,
             transform_params=self.get_transform_params(),
             grade_params=self.inspector.get_color_params(),
             watermark_cfg=self.inspector.get_watermark_config(),
             export_config=export_cfg,
+            segment_plan=plan,
             parent=self,
         )
         self._export_worker.progress.connect(self._on_export_progress)
+        self._export_worker.batch_progress.connect(self._on_batch_export_progress)
         self._export_worker.finished_ok.connect(self._on_export_ok)
         self._export_worker.cancelled.connect(self._on_export_cancelled)
         self._export_worker.failed.connect(self._on_export_fail)
@@ -1861,6 +1889,30 @@ class MainWindow(QMainWindow):
             tr("status.export_progress", pct=pct, fps=fps, m=m, s=s)
         )
 
+    def _on_batch_export_progress(
+        self,
+        seg_idx: int,
+        seg_total: int,
+        written: int,
+        total: int,
+        fps: float,
+        eta: float,
+    ) -> None:
+        pct = min(100, int(round(100.0 * written / float(max(1, total)))))
+        self.export_progress.setValue(pct)
+        m, s = divmod(max(0, int(round(eta))), 60)
+        self.lbl_export_eta.setText(
+            tr(
+                "status.batch_export_progress",
+                idx=seg_idx,
+                tot=seg_total,
+                pct=pct,
+                fps=fps,
+                m=m,
+                s=s,
+            )
+        )
+
     def _reset_export_ui(self) -> None:
         self._export_worker = None
         self.export_progress.hide()
@@ -1870,8 +1922,27 @@ class MainWindow(QMainWindow):
         self.btn_open.setEnabled(True)
         self.btn_pick_target.setEnabled(self.video_path is not None)
 
-    def _on_export_ok(self, res: ExportResult) -> None:
+    def _on_export_ok(self, res: object) -> None:
         self._reset_export_ui()
+        if isinstance(res, BatchExportResult):
+            names = [Path(r.output_path).name for r in res.results[:6]]
+            if len(res.results) > 6:
+                names.append(f"... (+{len(res.results) - 6})")
+            QMessageBox.information(
+                self,
+                tr("dialog.batch_export_complete_title"),
+                tr(
+                    "dialog.batch_export_complete_body",
+                    count=res.total_segments,
+                    dir=res.output_dir,
+                    encoder=res.encoder_used,
+                    audio=res.audio_mode_used or "none",
+                    elapsed=res.total_elapsed_sec,
+                    files="\n".join(names),
+                ),
+            )
+            return
+        assert isinstance(res, ExportResult)
         audio_desc = res.audio_mode_used or ("copy" if res.has_audio else "none")
         QMessageBox.information(
             self,

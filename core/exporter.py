@@ -31,6 +31,14 @@ from .color_grade import (
 )
 from .env_check import ffmpeg_supports_encoder, find_ffmpeg, probe_export_capabilities
 from .paths import safe_cuda_available, subprocess_no_window_kwargs
+from .segments import (
+    ExportMode,
+    SegmentPlan,
+    TransitionType,
+    VideoSegment,
+    build_segment_output_filename,
+    clamp_transition_duration,
+)
 from .tracker import TrackResult
 from .transform import (
     ASPECT_PRESETS,
@@ -780,6 +788,207 @@ class ExportResult:
     codec_used: str = ""
 
 
+@dataclass(frozen=True)
+class QuantizedSegmentSpec:
+    """Enabled segment quantized to exact CFR integer frame boundaries."""
+
+    seg_id: str
+    label: str
+    start_sec: float
+    end_sec: float
+    frame_count: int
+    duration_sec: float
+
+
+@dataclass(frozen=True)
+class QuantizedSeamSpec:
+    """Transition seam between two adjacent enabled segments quantized to CFR frames."""
+
+    transition_type: TransitionType
+    transition_frames: int
+    half_frames: int
+    duration_sec: float
+
+
+@dataclass
+class BatchExportResult:
+    """Summary of completed Batch Split multi-segment export run."""
+
+    output_dir: str
+    results: list[ExportResult]
+    total_segments: int
+    total_duration_sec: float
+    total_elapsed_sec: float
+    encoder_used: str
+    audio_mode_used: str
+
+
+def quantize_segment_plan(
+    segment_plan: SegmentPlan,
+    target_fps: float,
+) -> tuple[list[QuantizedSegmentSpec], list[QuantizedSeamSpec], int]:
+    """Quantize enabled segments and transition seams to exact CFR frame boundaries."""
+    fps = max(1.0, float(target_fps))
+    enabled = segment_plan.enabled_segments()
+    if not enabled:
+        return [], [], 0
+
+    q_segs: list[QuantizedSegmentSpec] = []
+    for seg in enabled:
+        n_frames = max(1, int(round(seg.duration_sec * fps)))
+        dur = n_frames / fps
+        q_segs.append(
+            QuantizedSegmentSpec(
+                seg_id=seg.seg_id,
+                label=seg.label,
+                start_sec=float(seg.start_sec),
+                end_sec=float(seg.start_sec) + dur,
+                frame_count=n_frames,
+                duration_sec=dur,
+            )
+        )
+
+    q_seams: list[QuantizedSeamSpec] = []
+    for a, b in zip(q_segs, q_segs[1:]):
+        if segment_plan.transition_type == TransitionType.HARD_CUT:
+            q_seams.append(QuantizedSeamSpec(TransitionType.HARD_CUT, 0, 0, 0.0))
+            continue
+        d_clamped = clamp_transition_duration(
+            segment_plan.transition_duration_sec, a.duration_sec, b.duration_sec
+        )
+        max_m = int(math.floor(0.45 * min(a.frame_count, b.frame_count)))
+        if segment_plan.transition_type == TransitionType.CROSS_DISSOLVE:
+            m = min(max_m, int(round(d_clamped * fps)))
+            if m < 1:
+                q_seams.append(QuantizedSeamSpec(TransitionType.HARD_CUT, 0, 0, 0.0))
+            else:
+                q_seams.append(
+                    QuantizedSeamSpec(TransitionType.CROSS_DISSOLVE, m, 0, m / fps)
+                )
+        else:
+            h = min(max_m // 2, int(round(d_clamped * fps * 0.5)))
+            if h < 1:
+                q_seams.append(QuantizedSeamSpec(TransitionType.HARD_CUT, 0, 0, 0.0))
+            else:
+                m = 2 * h
+                q_seams.append(
+                    QuantizedSeamSpec(segment_plan.transition_type, m, h, m / fps)
+                )
+
+    total_frames = sum(s.frame_count for s in q_segs) - sum(
+        sm.transition_frames
+        for sm in q_seams
+        if sm.transition_type == TransitionType.CROSS_DISSOLVE
+    )
+    return q_segs, q_seams, max(1, total_frames)
+
+
+def build_segment_audio_filtergraph(
+    segment_plan: SegmentPlan,
+    target_fps: float,
+    has_audio: bool,
+    container_ext: str = ".mp4",
+    copy_audio: bool = True,
+    input_index: int = 1,
+) -> tuple[str | None, list[str], str]:
+    """Build exact CFR-quantized FFmpeg filter_complex audio graph and codec args."""
+    if not (has_audio and copy_audio):
+        return (None, [], "none")
+
+    q_segs, q_seams, _ = quantize_segment_plan(segment_plan, target_fps)
+    if not q_segs:
+        return (None, [], "none")
+
+    ext = container_ext.strip().lower()
+    if ext == ".mov":
+        audio_codec_args = ["-c:a", "pcm_s24le"]
+        audio_mode = "pcm_s24le"
+    else:
+        audio_codec_args = ["-c:a", "aac", "-b:a", "320k"]
+        audio_mode = "aac_320k"
+
+    k = len(q_segs)
+    filters: list[str] = []
+    for i, seg in enumerate(q_segs):
+        start = max(0.0, seg.start_sec)
+        dur = max(1.0 / max(1.0, float(target_fps)), seg.duration_sec)
+        chain: list[str] = [
+            f"atrim=start={start:.6f}:duration={dur:.6f}",
+            "asetpts=PTS-STARTPTS",
+        ]
+
+        # Left boundary fade-in
+        if i == 0:
+            if start > 0.005:
+                d_in = min(0.020, 0.25 * dur)
+                chain.append(f"afade=t=in:st=0:d={d_in:.6f}")
+        else:
+            left_seam = q_seams[i - 1]
+            if left_seam.transition_type == TransitionType.HARD_CUT:
+                d_in = min(0.020, 0.25 * dur)
+                chain.append(f"afade=t=in:st=0:d={d_in:.6f}")
+            elif left_seam.transition_type == TransitionType.DIP_BLACK:
+                d_in = min(left_seam.duration_sec * 0.5, 0.45 * dur)
+                if d_in > 1e-4:
+                    chain.append(f"afade=t=in:st=0:d={d_in:.6f}:curve=tri")
+            elif left_seam.transition_type == TransitionType.DIP_WHITE:
+                d_in = min(0.15, left_seam.duration_sec * 0.5, 0.25 * dur)
+                if d_in > 1e-4:
+                    chain.append(f"afade=t=in:st=0:d={d_in:.6f}:curve=tri")
+
+        # Right boundary fade-out
+        if i == k - 1:
+            if (
+                segment_plan.duration_sec > 0.0
+                and (segment_plan.duration_sec - seg.end_sec) > 0.005
+            ):
+                d_out = min(0.020, 0.25 * dur)
+                st_out = max(0.0, dur - d_out)
+                chain.append(f"afade=t=out:st={st_out:.6f}:d={d_out:.6f}")
+        else:
+            right_seam = q_seams[i]
+            if right_seam.transition_type == TransitionType.HARD_CUT:
+                d_out = min(0.020, 0.25 * dur)
+                st_out = max(0.0, dur - d_out)
+                chain.append(f"afade=t=out:st={st_out:.6f}:d={d_out:.6f}")
+            elif right_seam.transition_type == TransitionType.DIP_BLACK:
+                d_out = min(right_seam.duration_sec * 0.5, 0.45 * dur)
+                if d_out > 1e-4:
+                    st_out = max(0.0, dur - d_out)
+                    chain.append(f"afade=t=out:st={st_out:.6f}:d={d_out:.6f}:curve=tri")
+            elif right_seam.transition_type == TransitionType.DIP_WHITE:
+                d_out = min(0.15, right_seam.duration_sec * 0.5, 0.25 * dur)
+                if d_out > 1e-4:
+                    st_out = max(0.0, dur - d_out)
+                    chain.append(f"afade=t=out:st={st_out:.6f}:d={d_out:.6f}:curve=tri")
+
+        out_pad = "[aout]" if k == 1 else f"[a{i}]"
+        filters.append(f"[{input_index}:a]{','.join(chain)}{out_pad}")
+
+    if k > 1:
+        has_cross = any(
+            sm.transition_type == TransitionType.CROSS_DISSOLVE for sm in q_seams
+        )
+        if not has_cross:
+            pads = "".join(f"[a{i}]" for i in range(k))
+            filters.append(f"{pads}concat=n={k}:v=0:a=1[aout]")
+        else:
+            cur = "[a0]"
+            for j in range(k - 1):
+                nxt = f"[a{j + 1}]"
+                out_lbl = "[aout]" if j == k - 2 else f"[amix{j + 1}]"
+                seam = q_seams[j]
+                if seam.transition_type == TransitionType.CROSS_DISSOLVE:
+                    filters.append(
+                        f"{cur}{nxt}acrossfade=d={seam.duration_sec:.6f}:c1=tri:c2=tri{out_lbl}"
+                    )
+                else:
+                    filters.append(f"{cur}{nxt}concat=n=2:v=0:a=1{out_lbl}")
+                cur = out_lbl
+
+    return (";".join(filters), audio_codec_args, audio_mode)
+
+
 def _yuv_matrix_coeffs(color_meta: ColorMetadata | None) -> tuple[float, float, float, float, float]:
     """Return (kr, kb, y_offset, y_scale, c_scale) matching source YUV metadata."""
     cs = (color_meta.colorspace if color_meta else None) or "bt709"
@@ -888,35 +1097,200 @@ class GPUFrameRenderer:
             return torch.rot90(tensor_nchw, k=1, dims=(2, 3))
         return tensor_nchw
 
+    def _warp_yuv_to_bgr01(
+        self,
+        yuv_arr: np.ndarray,
+        fmt: str,
+        coded_w: int,
+        coded_h: int,
+        rotation: int,
+        center_xy: tuple[float, float],
+        zoom_override: float | None = None,
+    ):
+        import torch
+        import torch.nn.functional as F
+
+        eff_tp = self._effective_transform(zoom_override)
+        t_u8 = self._pinned_upload(yuv_arr)
+        self._ev0.record()
+
+        y_p = t_u8[:coded_h, :coded_w].unsqueeze(0).unsqueeze(0).float()
+        if fmt == "nv12":
+            uv_p = (
+                t_u8[coded_h:, :coded_w]
+                .reshape(coded_h // 2, coded_w // 2, 2)
+                .permute(2, 0, 1)
+                .unsqueeze(0)
+                .float()
+            )
+        else:
+            u_rows = coded_h // 4
+            u_p = t_u8[coded_h : coded_h + u_rows, :coded_w].reshape(
+                1, 1, coded_h // 2, coded_w // 2
+            ).float()
+            v_p = t_u8[coded_h + u_rows :, :coded_w].reshape(
+                1, 1, coded_h // 2, coded_w // 2
+            ).float()
+            uv_p = torch.cat([u_p, v_p], dim=1)
+
+        if rotation in (90, 180, 270):
+            y_p = self._apply_gpu_rotation(y_p, rotation)
+            uv_p = self._apply_gpu_rotation(uv_p, rotation)
+
+        disp_h = int(y_p.shape[2])
+        disp_w = int(y_p.shape[3])
+
+        matrix, _ = compute_clamped_affine(disp_w, disp_h, center_xy, eff_tp)
+        theta_np = affine_to_torch_theta(matrix, disp_w, disp_h, self.out_w, self.out_h)
+        theta_gpu = torch.from_numpy(theta_np).unsqueeze(0).to(self.device, non_blocking=True)
+
+        gy = F.affine_grid(theta_gpu, (1, 1, self.out_h, self.out_w), align_corners=True)
+        wy = F.grid_sample(
+            y_p, gy, mode="bicubic", padding_mode="reflection", align_corners=True
+        )[0, 0]
+
+        uv_key = (disp_w, disp_h)
+        uv_scale = self._uv_scale_cache.get(uv_key)
+        if uv_scale is None:
+            uv_scale = torch.tensor(
+                [(disp_w - 1.0) / float(disp_w), (disp_h - 1.0) / float(disp_h)],
+                device=self.device,
+                dtype=torch.float32,
+            ).view(1, 1, 1, 2)
+            self._uv_scale_cache[uv_key] = uv_scale
+
+        wuv = F.grid_sample(
+            uv_p,
+            gy * uv_scale,
+            mode="bilinear",
+            padding_mode="reflection",
+            align_corners=False,
+        )[0]
+
+        y_lin = (wy - self._y_off) * self._y_scale
+        cb = (wuv[0] - 128.0) * self._c_scale
+        cr = (wuv[1] - 128.0) * self._c_scale
+
+        r = y_lin + self._cr_to_r * cr
+        b = y_lin + self._cb_to_b * cb
+        g = y_lin - self._cr_to_g * cr - self._cb_to_g * cb
+        return torch.stack([b, g, r], dim=2).clamp_(0.0, 255.0).mul_(1.0 / 255.0)
+
+    def _warp_bgr_to_bgr01(
+        self,
+        frame_bgr: np.ndarray,
+        center_xy: tuple[float, float],
+        zoom_override: float | None = None,
+    ):
+        import torch
+        import torch.nn.functional as F
+
+        eff_tp = self._effective_transform(zoom_override)
+        src_h, src_w = frame_bgr.shape[:2]
+        t_u8 = self._pinned_upload(frame_bgr)
+        self._ev0.record()
+
+        src_nchw = t_u8.permute(2, 0, 1).unsqueeze(0).float().mul_(1.0 / 255.0)
+        matrix, _ = compute_clamped_affine(src_w, src_h, center_xy, eff_tp)
+        theta_np = affine_to_torch_theta(matrix, src_w, src_h, self.out_w, self.out_h)
+        theta_gpu = torch.from_numpy(theta_np).unsqueeze(0).to(self.device, non_blocking=True)
+
+        grid = F.affine_grid(theta_gpu, (1, 3, self.out_h, self.out_w), align_corners=True)
+        warped = F.grid_sample(
+            src_nchw, grid, mode="bicubic", padding_mode="reflection", align_corners=True
+        )[0]
+        return warped.permute(1, 2, 0).contiguous().clamp_(0.0, 1.0)
+
+    def render_graded_only(
+        self,
+        frame_arr: np.ndarray,
+        fmt: str,
+        coded_w: int,
+        coded_h: int,
+        rotation: int,
+        center_xy: tuple[float, float],
+        zoom_override: float | None = None,
+        as_tensor: bool = False,
+    ):
+        """Stage 1 + Stage 2: Warp (Affine + Auto Zoom) and apply 33^3 LUT without watermark."""
+        import torch
+
+        with torch.inference_mode():
+            if fmt in ("nv12", "yuv420p"):
+                t_bgr_01 = self._warp_yuv_to_bgr01(
+                    frame_arr,
+                    fmt,
+                    coded_w,
+                    coded_h,
+                    rotation,
+                    center_xy,
+                    zoom_override=zoom_override,
+                )
+            else:
+                t_bgr_01 = self._warp_bgr_to_bgr01(
+                    frame_arr,
+                    center_xy,
+                    zoom_override=zoom_override,
+                )
+            self._ev1.record()
+            if self._lut_tensor is not None:
+                t_bgr_01 = apply_lut3d_tensor(t_bgr_01, self._lut_tensor)
+            self._ev2.record()
+            if as_tensor:
+                return t_bgr_01
+            out_u8 = torch.round(t_bgr_01.mul(255.0)).clamp_(0.0, 255.0).to(torch.uint8)
+            return out_u8.cpu().numpy()
+
+    def apply_watermark_only(
+        self,
+        graded,
+        out_pin=None,
+        in_place: bool = True,
+    ) -> tuple[np.ndarray, tuple[float, float, float]]:
+        """Stage 4: Composite watermark ROI onto graded frame and download uint8 BGR."""
+        import torch
+
+        with torch.inference_mode():
+            if isinstance(graded, np.ndarray):
+                t_u8 = self._pinned_upload(graded)
+                self._ev0.record()
+                self._ev1.record()
+                self._ev2.record()
+                t_bgr_01 = t_u8.float().mul_(1.0 / 255.0)
+            else:
+                t_bgr_01 = graded if in_place else graded.clone()
+
+            if self._wm_rect is not None and self._wm_fg is not None and self._wm_alpha is not None:
+                x0, y0, x1, y1 = self._wm_rect
+                roi = t_bgr_01[y0:y1, x0:x1]
+                t_bgr_01[y0:y1, x0:x1] = self._wm_fg * self._wm_alpha + roi * (1.0 - self._wm_alpha)
+
+            self._ev3.record()
+            out_u8 = torch.round(t_bgr_01.mul_(255.0)).clamp_(0.0, 255.0).to(torch.uint8)
+            if out_pin is not None:
+                out_pin.copy_(out_u8, non_blocking=False)
+                out_np = out_pin.numpy()
+            else:
+                out_np = out_u8.cpu().numpy()
+
+            try:
+                t_xfm = self._ev0.elapsed_time(self._ev1) * 1e-3
+                t_grd = self._ev1.elapsed_time(self._ev2) * 1e-3
+                t_wm = self._ev2.elapsed_time(self._ev3) * 1e-3
+            except Exception:
+                t_xfm = t_grd = t_wm = 0.0
+            return out_np, (t_xfm, t_grd, t_wm)
+
     def _finish_frame(
         self,
         t_bgr_01,
         out_pin,
     ) -> tuple[np.ndarray, tuple[float, float, float]]:
-        import torch
-
         self._ev1.record()
         if self._lut_tensor is not None:
             t_bgr_01 = apply_lut3d_tensor(t_bgr_01, self._lut_tensor)
-
         self._ev2.record()
-        if self._wm_rect is not None and self._wm_fg is not None and self._wm_alpha is not None:
-            x0, y0, x1, y1 = self._wm_rect
-            roi = t_bgr_01[y0:y1, x0:x1]
-            t_bgr_01[y0:y1, x0:x1] = self._wm_fg * self._wm_alpha + roi * (1.0 - self._wm_alpha)
-
-        self._ev3.record()
-        out_u8 = torch.round(t_bgr_01.mul_(255.0)).clamp_(0.0, 255.0).to(torch.uint8)
-        if out_pin is not None:
-            out_pin.copy_(out_u8, non_blocking=False)
-            out_np = out_pin.numpy()
-        else:
-            out_np = out_u8.cpu().numpy()
-
-        t_xfm = self._ev0.elapsed_time(self._ev1) * 1e-3
-        t_grd = self._ev1.elapsed_time(self._ev2) * 1e-3
-        t_wm = self._ev2.elapsed_time(self._ev3) * 1e-3
-        return out_np, (t_xfm, t_grd, t_wm)
+        return self.apply_watermark_only(t_bgr_01, out_pin=out_pin, in_place=True)
 
     def _effective_transform(self, zoom_override: float | None) -> TransformParams:
         if (
@@ -946,76 +1320,17 @@ class GPUFrameRenderer:
         zoom_override: float | None = None,
     ) -> tuple[np.ndarray, tuple[float, float, float]]:
         """Warp YUV420/NV12 on GPU before YUV->BGR conversion, then grade & watermark."""
-        import torch
-        import torch.nn.functional as F
-
-        eff_tp = self._effective_transform(zoom_override)
-        with torch.inference_mode():
-            t_u8 = self._pinned_upload(yuv_arr)
-            self._ev0.record()
-
-            y_p = t_u8[:coded_h, :coded_w].unsqueeze(0).unsqueeze(0).float()
-            if fmt == "nv12":
-                uv_p = (
-                    t_u8[coded_h:, :coded_w]
-                    .reshape(coded_h // 2, coded_w // 2, 2)
-                    .permute(2, 0, 1)
-                    .unsqueeze(0)
-                    .float()
-                )
-            else:
-                u_rows = coded_h // 4
-                u_p = t_u8[coded_h : coded_h + u_rows, :coded_w].reshape(
-                    1, 1, coded_h // 2, coded_w // 2
-                ).float()
-                v_p = t_u8[coded_h + u_rows :, :coded_w].reshape(
-                    1, 1, coded_h // 2, coded_w // 2
-                ).float()
-                uv_p = torch.cat([u_p, v_p], dim=1)
-
-            if rotation in (90, 180, 270):
-                y_p = self._apply_gpu_rotation(y_p, rotation)
-                uv_p = self._apply_gpu_rotation(uv_p, rotation)
-
-            disp_h = int(y_p.shape[2])
-            disp_w = int(y_p.shape[3])
-
-            matrix, _ = compute_clamped_affine(disp_w, disp_h, center_xy, eff_tp)
-            theta_np = affine_to_torch_theta(matrix, disp_w, disp_h, self.out_w, self.out_h)
-            theta_gpu = torch.from_numpy(theta_np).unsqueeze(0).to(self.device, non_blocking=True)
-
-            gy = F.affine_grid(theta_gpu, (1, 1, self.out_h, self.out_w), align_corners=True)
-            wy = F.grid_sample(
-                y_p, gy, mode="bicubic", padding_mode="reflection", align_corners=True
-            )[0, 0]
-
-            uv_key = (disp_w, disp_h)
-            uv_scale = self._uv_scale_cache.get(uv_key)
-            if uv_scale is None:
-                uv_scale = torch.tensor(
-                    [(disp_w - 1.0) / float(disp_w), (disp_h - 1.0) / float(disp_h)],
-                    device=self.device,
-                    dtype=torch.float32,
-                ).view(1, 1, 1, 2)
-                self._uv_scale_cache[uv_key] = uv_scale
-
-            wuv = F.grid_sample(
-                uv_p,
-                gy * uv_scale,
-                mode="bilinear",
-                padding_mode="reflection",
-                align_corners=False,
-            )[0]
-
-            y_lin = (wy - self._y_off) * self._y_scale
-            cb = (wuv[0] - 128.0) * self._c_scale
-            cr = (wuv[1] - 128.0) * self._c_scale
-
-            r = y_lin + self._cr_to_r * cr
-            b = y_lin + self._cb_to_b * cb
-            g = y_lin - self._cr_to_g * cr - self._cb_to_g * cb
-            t_bgr_01 = torch.stack([b, g, r], dim=2).clamp_(0.0, 255.0).mul_(1.0 / 255.0)
-            return self._finish_frame(t_bgr_01, out_pin)
+        t_bgr_01 = self.render_graded_only(
+            yuv_arr,
+            fmt,
+            coded_w,
+            coded_h,
+            rotation,
+            center_xy,
+            zoom_override=zoom_override,
+            as_tensor=True,
+        )
+        return self.apply_watermark_only(t_bgr_01, out_pin=out_pin, in_place=True)
 
     def render_bgr(
         self,
@@ -1025,26 +1340,17 @@ class GPUFrameRenderer:
         zoom_override: float | None = None,
     ) -> tuple[np.ndarray, tuple[float, float, float]]:
         """Warp post-rotation BGR24 on GPU (bicubic), then grade & watermark."""
-        import torch
-        import torch.nn.functional as F
-
-        eff_tp = self._effective_transform(zoom_override)
-        src_h, src_w = frame_bgr.shape[:2]
-        with torch.inference_mode():
-            t_u8 = self._pinned_upload(frame_bgr)
-            self._ev0.record()
-
-            src_nchw = t_u8.permute(2, 0, 1).unsqueeze(0).float().mul_(1.0 / 255.0)
-            matrix, _ = compute_clamped_affine(src_w, src_h, center_xy, eff_tp)
-            theta_np = affine_to_torch_theta(matrix, src_w, src_h, self.out_w, self.out_h)
-            theta_gpu = torch.from_numpy(theta_np).unsqueeze(0).to(self.device, non_blocking=True)
-
-            grid = F.affine_grid(theta_gpu, (1, 3, self.out_h, self.out_w), align_corners=True)
-            warped = F.grid_sample(
-                src_nchw, grid, mode="bicubic", padding_mode="reflection", align_corners=True
-            )[0]
-            t_bgr_01 = warped.permute(1, 2, 0).contiguous().clamp_(0.0, 1.0)
-            return self._finish_frame(t_bgr_01, out_pin)
+        t_bgr_01 = self.render_graded_only(
+            frame_bgr,
+            "bgr24",
+            frame_bgr.shape[1],
+            frame_bgr.shape[0],
+            0,
+            center_xy,
+            zoom_override=zoom_override,
+            as_tensor=True,
+        )
+        return self.apply_watermark_only(t_bgr_01, out_pin=out_pin, in_place=True)
 
 
 def _iter_export_frames(
@@ -1161,6 +1467,199 @@ def _to_bgr24_cpu(
     else:
         bgr = cv2.cvtColor(arr, cv2.COLOR_YUV2BGR_I420)
     return np.ascontiguousarray(_apply_rotation(bgr, rotation))
+
+
+def _iter_segment_cfr_frames(
+    source_video: str | Path,
+    meta: VideoMetadata,
+    start_sec: float,
+    frame_count: int,
+    target_fps: float,
+    use_hw_decode: bool = True,
+    cancel_event: threading.Event | None = None,
+    timing: ExportTiming | None = None,
+) -> Iterator[tuple[int, int, float, str, np.ndarray | None, int, int, int]]:
+    """Decode exact CFR slots [0..frame_count-1] starting at start_sec with seek fallback."""
+    if frame_count <= 0:
+        return
+    fps = max(1.0, float(target_fps))
+    frame_step = 1.0 / fps
+    rotation = meta.rotation
+    src_fps = meta.fps if meta.fps > 1e-3 else fps
+
+    def _calc_pts(frame: av.VideoFrame, stream: av.video.stream.VideoStream, idx: int) -> float:
+        if frame.pts is not None and stream.time_base is not None:
+            return float(frame.pts * stream.time_base)
+        if frame.time is not None:
+            return float(frame.time)
+        return idx / src_fps
+
+    def _convert_frame(fr: av.VideoFrame, fmt: str) -> np.ndarray:
+        if fmt == "bgr24":
+            bgr = fr.to_ndarray(format="bgr24")
+            return np.ascontiguousarray(_apply_rotation(bgr, rotation))
+        return fr.to_ndarray(format=fmt)
+
+    container = None
+    stream = None
+    fmt = "bgr24"
+    backend = "pyav_cpu_bgr24"
+    first_frame = None
+    first_arr = None
+
+    def _open_with_seek(use_cuda: bool) -> tuple[object | None, object | None, str, str, object | None, np.ndarray | None]:
+        cand_c = None
+        try:
+            if use_cuda:
+                from av.codec.hwaccel import HWAccel
+
+                cand_c = av.open(
+                    str(source_video),
+                    hwaccel=HWAccel(device_type="cuda", allow_software_fallback=True),
+                )
+            else:
+                cand_c = av.open(str(source_video))
+            cand_s = cand_c.streams.video[0]
+            if not use_cuda:
+                cand_s.thread_type = "AUTO"
+            tb = float(cand_s.time_base) if cand_s.time_base is not None else 0.0
+            if start_sec > 0.5 and tb > 0.0:
+                try:
+                    cand_c.seek(
+                        max(0, int((start_sec - 0.5) / tb)),
+                        stream=cand_s,
+                        backward=True,
+                        any_frame=False,
+                    )
+                except Exception:
+                    cand_c.seek(0, any_frame=False, backward=True)
+
+            fr0 = None
+            arr0 = None
+            f_fmt = "bgr24"
+            b_name = "pyav_cpu_bgr24"
+            for fr in cand_c.decode(cand_s):
+                fr0 = fr
+                cw, ch = int(fr.width), int(fr.height)
+                if use_cuda:
+                    try:
+                        cand_arr = fr.to_ndarray(format="nv12")
+                        if (
+                            cw % 2 == 0
+                            and ch % 2 == 0
+                            and cand_arr.ndim == 2
+                            and cand_arr.shape == (ch * 3 // 2, cw)
+                        ):
+                            arr0 = cand_arr
+                            f_fmt = "nv12"
+                            b_name = "pyav_cuda_nv12"
+                    except Exception:
+                        arr0 = None
+                    if arr0 is None:
+                        cand_c.close()
+                        return None, None, "bgr24", "", None, None
+                else:
+                    pname = getattr(getattr(fr, "format", None), "name", "")
+                    if pname in ("yuv420p", "yuvj420p") and cw % 2 == 0 and ch % 2 == 0:
+                        cand_arr = fr.to_ndarray(format="yuv420p")
+                        if cand_arr.ndim == 2 and cand_arr.shape == (ch * 3 // 2, cw):
+                            arr0 = cand_arr
+                            f_fmt = "yuv420p"
+                            b_name = "pyav_cpu_yuv420p"
+                    if arr0 is None:
+                        arr0 = _convert_frame(fr, "bgr24")
+                        f_fmt = "bgr24"
+                        b_name = "pyav_cpu_bgr24"
+                break
+            if fr0 is None or arr0 is None:
+                cand_c.close()
+                return None, None, "bgr24", "", None, None
+            # Sparse-keyframe safety: if seek landed after start_sec + 0.08s, restart from 0
+            pts0 = _calc_pts(fr0, cand_s, 0)
+            if start_sec > 0.5 and pts0 > start_sec + 0.08:
+                cand_c.seek(0, any_frame=False, backward=True)
+                for fr in cand_c.decode(cand_s):
+                    fr0 = fr
+                    arr0 = _convert_frame(fr, f_fmt)
+                    break
+            return cand_c, cand_s, f_fmt, b_name, fr0, arr0
+        except Exception:
+            if cand_c is not None:
+                try:
+                    cand_c.close()
+                except Exception:
+                    pass
+            return None, None, "bgr24", "", None, None
+
+    if use_hw_decode:
+        container, stream, fmt, backend, first_frame, first_arr = _open_with_seek(True)
+    if container is None:
+        container, stream, fmt, backend, first_frame, first_arr = _open_with_seek(False)
+
+    try:
+        if container is None or stream is None or first_frame is None or first_arr is None:
+            return
+        if timing is not None and not timing.decode_backend:
+            timing.decode_backend = backend
+
+        dec_gen = container.decode(stream)
+        src_idx = 0
+        curr_item = (
+            src_idx,
+            _calc_pts(first_frame, stream, src_idx),
+            first_arr,
+            int(first_frame.width),
+            int(first_frame.height),
+        )
+        prev_item = None
+        last_emitted_idx = -1
+
+        for slot_idx in range(frame_count):
+            if cancel_event is not None and cancel_event.is_set():
+                raise InterruptedError("Export cancelled by user")
+            target_t = start_sec + slot_idx * frame_step
+            while curr_item is not None and curr_item[1] < target_t:
+                prev_item = curr_item
+                t_d0 = time.perf_counter()
+                try:
+                    fr = next(dec_gen)
+                    src_idx += 1
+                    arr = _convert_frame(fr, fmt)
+                    curr_item = (
+                        src_idx,
+                        _calc_pts(fr, stream, src_idx),
+                        arr,
+                        int(fr.width),
+                        int(fr.height),
+                    )
+                except StopIteration:
+                    curr_item = None
+                if timing is not None:
+                    timing.decode_sec += time.perf_counter() - t_d0
+
+            if curr_item is None:
+                chosen = prev_item
+            elif prev_item is not None and (
+                abs(prev_item[1] - target_t) <= abs(curr_item[1] - target_t)
+            ):
+                chosen = prev_item
+            else:
+                chosen = curr_item
+
+            if chosen is None:
+                break
+            c_idx, c_pts, c_arr, c_w, c_h = chosen
+            if c_idx == last_emitted_idx:
+                yield (slot_idx, c_idx, c_pts, "dup", None, c_w, c_h, rotation)
+            else:
+                yield (slot_idx, c_idx, c_pts, fmt, c_arr, c_w, c_h, rotation)
+                last_emitted_idx = c_idx
+    finally:
+        if container is not None:
+            try:
+                container.close()
+            except Exception:
+                pass
 
 
 class VideoExporter:
@@ -1535,6 +2034,89 @@ class VideoExporter:
         if out_path.suffix.lower() in (".mp4", ".mov"):
             cmd.extend(["-movflags", "+faststart"])
 
+        cmd.append(str(out_path))
+        return cmd, encoder_name, audio_mode, out_path
+
+    def build_segmented_ffmpeg_command(
+        self,
+        source_video: str | Path,
+        output_path: str | Path,
+        meta: VideoMetadata,
+        out_w: int,
+        out_h: int,
+        segment_plan: SegmentPlan,
+        config: ExportConfig,
+        capabilities: dict[str, bool] | None = None,
+    ) -> tuple[list[str], str, str, Path]:
+        """Build FFmpeg CLI command for multi-segment export with CFR-aligned audio graph."""
+        ff = config.ffmpeg_path or self.ffmpeg_path
+        assert ff is not None
+
+        target_fps = float(config.target_fps or meta.fps or 30.0)
+        if target_fps <= 0.0:
+            target_fps = 30.0
+
+        req_ext = config.container_extension()
+        out_path = _sanitize_output_path(output_path, req_ext)
+
+        encoder_name, codec_args, target_pix_fmt = self.resolve_encoder_spec(
+            config=config,
+            out_w=out_w,
+            out_h=out_h,
+            target_fps=target_fps,
+            src_meta=meta,
+            capabilities=capabilities,
+        )
+
+        filter_complex, audio_codec_args, audio_mode = build_segment_audio_filtergraph(
+            segment_plan=segment_plan,
+            target_fps=target_fps,
+            has_audio=meta.has_audio,
+            container_ext=out_path.suffix.lower(),
+            copy_audio=config.copy_audio,
+            input_index=1,
+        )
+        use_audio = filter_complex is not None
+
+        cmd: list[str] = [
+            ff,
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "warning",
+            "-f",
+            "rawvideo",
+            "-vcodec",
+            "rawvideo",
+            "-pix_fmt",
+            "bgr24",
+            "-s",
+            f"{out_w}x{out_h}",
+            "-r",
+            f"{target_fps:.6f}",
+            "-i",
+            "-",
+        ]
+
+        if use_audio:
+            cmd.extend(["-i", str(Path(source_video))])
+            cmd.extend(["-filter_complex", filter_complex])
+            cmd.extend(["-map", "0:v:0", "-map", "[aout]"])
+            cmd.extend(audio_codec_args)
+        else:
+            cmd.extend(["-map", "0:v:0"])
+
+        # Never attach FFmpeg lut3d here so Stage 3 transitions & Stage 4 watermark stay un-tinted
+        vf_parts: list[str] = []
+        if config.preserve_color_metadata:
+            vf_parts.append(meta.color.to_ffmpeg_filter(target_pix_fmt, default_bt709=True))
+            cmd.extend(meta.color.to_ffmpeg_args(default_bt709=True))
+        if vf_parts:
+            cmd.extend(["-vf", ",".join(vf_parts)])
+
+        cmd.extend(codec_args)
+        if out_path.suffix.lower() in (".mp4", ".mov"):
+            cmd.extend(["-movflags", "+faststart"])
         cmd.append(str(out_path))
         return cmd, encoder_name, audio_mode, out_path
 
@@ -2108,4 +2690,568 @@ class VideoExporter:
             timing=timing,
             audio_mode_used=audio_mode,
             codec_used=cfg.effective_codec().value,
+        )
+
+    def export_segments_merged(
+        self,
+        source_video: str | Path,
+        output_path: str | Path,
+        track_result: TrackResult,
+        transform_params: TransformParams,
+        segment_plan: SegmentPlan | None = None,
+        grade_params: ColorGradeParams | None = None,
+        watermark_cfg: WatermarkConfig | None = None,
+        export_config: ExportConfig | None = None,
+        progress_callback: Callable[[int, int], None] | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> ExportResult:
+        """Export merged enabled segments with strict 4-stage order and 2-frame lockstep dissolve."""
+        # Fast path: 100% unchanged v3.2 pipeline + -c:a copy for unedited single-segment video
+        if segment_plan is None or segment_plan.is_full_single_segment():
+            return self.export(
+                source_video=source_video,
+                output_path=output_path,
+                track_result=track_result,
+                transform_params=transform_params,
+                grade_params=grade_params,
+                watermark_cfg=watermark_cfg,
+                export_config=export_config,
+                progress_callback=progress_callback,
+                cancel_event=cancel_event,
+            )
+
+        t_start = time.perf_counter()
+        cfg = export_config or ExportConfig()
+        grade = grade_params or ColorGradeParams()
+        wm_renderer = WatermarkRenderer()
+        has_watermark = bool(watermark_cfg is not None and watermark_cfg.enabled)
+
+        meta: VideoMetadata = track_result.video_meta
+        target_fps = float(cfg.target_fps or meta.fps or 30.0)
+        if target_fps <= 0.0:
+            target_fps = 30.0
+
+        q_segs, q_seams, total_out_frames = quantize_segment_plan(segment_plan, target_fps)
+        if not q_segs:
+            raise ValueError("No enabled segments to export.")
+
+        out_w = int(transform_params.output_width)
+        out_h = int(transform_params.output_height)
+        timing = ExportTiming()
+
+        cuda_ok, _ = safe_cuda_available()
+        effective_hw_decode = bool(cfg.use_hw_decode and cuda_ok)
+        effective_gpu_pipeline = bool(cfg.use_gpu_pipeline and cuda_ok)
+        effective_gpu_grade = bool(cfg.use_gpu_grade and cuda_ok)
+
+        gpu_renderer: GPUFrameRenderer | None = None
+        out_pin = None
+        if effective_gpu_pipeline:
+            try:
+                import torch
+
+                gpu_renderer = GPUFrameRenderer(
+                    transform_params=transform_params,
+                    grade_params=grade,
+                    watermark_cfg=watermark_cfg,
+                    color_meta=meta.color,
+                    apply_grade_on_gpu=effective_gpu_grade,
+                )
+                timing.render_backend = "torch_cuda"
+                out_pin = torch.empty((out_h, out_w, 3), dtype=torch.uint8, pin_memory=True)
+            except Exception:
+                gpu_renderer = None
+                out_pin = None
+
+        if gpu_renderer is None:
+            timing.render_backend = "cpu_cv2_numpy"
+
+        cmd, encoder_name, audio_mode, out_path = self.build_segmented_ffmpeg_command(
+            source_video=source_video,
+            output_path=output_path,
+            meta=meta,
+            out_w=out_w,
+            out_h=out_h,
+            segment_plan=segment_plan,
+            config=cfg,
+        )
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        use_audio = audio_mode != "none"
+
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            bufsize=_PIPE_CHUNK_BYTES,
+            **subprocess_no_window_kwargs(),
+        )
+        assert proc.stdin is not None and proc.stderr is not None
+
+        stderr_chunks: list[bytes] = []
+
+        def _drain_stderr() -> None:
+            while True:
+                chunk = proc.stderr.read(4096)  # type: ignore[union-attr]
+                if not chunk:
+                    break
+                stderr_chunks.append(chunk)
+
+        stderr_thread = threading.Thread(target=_drain_stderr, daemon=True)
+        stderr_thread.start()
+
+        source_frames_read = 0
+        cfr_frames_written = 0
+        frames_duplicated = 0
+        broken_pipe = False
+        pipe_write_error: BaseException | None = None
+        cancelled = False
+
+        def _render_graded_frame(item, last_graded):
+            nonlocal source_frames_read, frames_duplicated
+            _slot, _c_idx, c_pts, c_fmt, c_arr, c_w, c_h, c_rot = item
+            if c_fmt == "dup" or c_arr is None:
+                frames_duplicated += 1
+                if last_graded is not None:
+                    return last_graded
+                raise RuntimeError("Duplicate frame received before initial decoded frame.")
+            source_frames_read += 1
+            center = self._center_for_pts(track_result, c_pts)
+            frame_zoom = self._zoom_for_pts(track_result, c_pts, transform_params.zoom)
+
+            if gpu_renderer is not None:
+                t0 = time.perf_counter()
+                g_t = gpu_renderer.render_graded_only(
+                    c_arr,
+                    c_fmt,
+                    c_w,
+                    c_h,
+                    c_rot,
+                    center,
+                    zoom_override=frame_zoom,
+                    as_tensor=effective_gpu_grade,
+                )
+                timing.transform_sec += time.perf_counter() - t0
+                if not effective_gpu_grade and not grade.is_identity():
+                    t_g0 = time.perf_counter()
+                    g_np = apply_grade(g_t, grade, use_gpu=False)
+                    timing.grade_sec += time.perf_counter() - t_g0
+                    return g_np
+                return g_t
+
+            t0_x = time.perf_counter()
+            src_bgr = _to_bgr24_cpu(c_arr, c_fmt, c_w, c_h, c_rot)
+            eff_tp = (
+                transform_params
+                if abs(frame_zoom - transform_params.zoom) <= 1e-6
+                else TransformParams(
+                    output_width=transform_params.output_width,
+                    output_height=transform_params.output_height,
+                    zoom=frame_zoom,
+                    rotation_deg=transform_params.rotation_deg,
+                    headroom_x=transform_params.headroom_x,
+                    headroom_y=transform_params.headroom_y,
+                    interpolation=transform_params.interpolation,
+                )
+            )
+            reframed = transform_frame(src_bgr, center, eff_tp)
+            t1_g = time.perf_counter()
+            graded_cpu = apply_grade(reframed, grade, use_gpu=False)
+            t2_g = time.perf_counter()
+            timing.transform_sec += t1_g - t0_x
+            timing.grade_sec += t2_g - t1_g
+            return graded_cpu
+
+        def _blend_pair(g_a, g_b, alpha: float):
+            a = float(max(0.0, min(1.0, alpha)))
+            if isinstance(g_a, np.ndarray) or isinstance(g_b, np.ndarray):
+                arr_a = g_a if isinstance(g_a, np.ndarray) else np.round(g_a.mul(255.0)).clamp(0, 255).byte().cpu().numpy()
+                arr_b = g_b if isinstance(g_b, np.ndarray) else np.round(g_b.mul(255.0)).clamp(0, 255).byte().cpu().numpy()
+                return np.clip(
+                    np.round(arr_a.astype(np.float32) * (1.0 - a) + arr_b.astype(np.float32) * a),
+                    0.0,
+                    255.0,
+                ).astype(np.uint8)
+            return g_a * (1.0 - a) + g_b * a
+
+        def _apply_dip(g, dip_type: TransitionType, weight: float):
+            w = float(max(0.0, min(1.0, weight)))
+            if w <= 0.0:
+                return g
+            if isinstance(g, np.ndarray):
+                if w >= 1.0 - 1e-6:
+                    fill_val = 255 if dip_type == TransitionType.DIP_WHITE else 0
+                    return np.full_like(g, fill_val, dtype=np.uint8)
+                target = 255.0 if dip_type == TransitionType.DIP_WHITE else 0.0
+                return np.clip(
+                    np.round(g.astype(np.float32) * (1.0 - w) + target * w),
+                    0.0,
+                    255.0,
+                ).astype(np.uint8)
+            if w >= 1.0 - 1e-6:
+                import torch
+
+                return torch.ones_like(g) if dip_type == TransitionType.DIP_WHITE else torch.zeros_like(g)
+            if dip_type == TransitionType.DIP_WHITE:
+                return g * (1.0 - w) + w
+            return g * (1.0 - w)
+
+        def _emit_frame(g_frame, can_mutate: bool) -> None:
+            nonlocal cfr_frames_written
+            if gpu_renderer is not None and gpu_renderer._apply_wm_on_gpu:
+                out_np, (_t_x, _t_g, t_w) = gpu_renderer.apply_watermark_only(
+                    g_frame, out_pin=out_pin, in_place=can_mutate
+                )
+                timing.watermark_sec += t_w
+            else:
+                t_w0 = time.perf_counter()
+                if isinstance(g_frame, np.ndarray):
+                    base_np = g_frame
+                else:
+                    base_np = np.round(g_frame.mul(255.0)).clamp(0, 255).byte().cpu().numpy()
+                if has_watermark and watermark_cfg is not None:
+                    out_np = np.ascontiguousarray(wm_renderer.apply(base_np, watermark_cfg))
+                else:
+                    out_np = np.ascontiguousarray(base_np)
+                timing.watermark_sec += time.perf_counter() - t_w0
+
+            t_p0 = time.perf_counter()
+            _write_pipe_frame(proc.stdin, out_np, proc)  # type: ignore[arg-type]
+            timing.pipe_write_sec += time.perf_counter() - t_p0
+            cfr_frames_written += 1
+            if progress_callback is not None:
+                progress_callback(cfr_frames_written, total_out_frames)
+
+        cur_stream: Iterator | None = None
+        next_stream: Iterator | None = None
+
+        try:
+            k = len(q_segs)
+            cur_stream = _iter_segment_cfr_frames(
+                source_video,
+                meta,
+                q_segs[0].start_sec,
+                q_segs[0].frame_count,
+                target_fps,
+                use_hw_decode=effective_hw_decode,
+                cancel_event=cancel_event,
+                timing=timing,
+            )
+            cur_last_graded = None
+            cur_start_slot = 0
+
+            for seg_i in range(k):
+                if cancel_event is not None and cancel_event.is_set():
+                    cancelled = True
+                    break
+
+                seg_spec = q_segs[seg_i]
+                left_seam = q_seams[seg_i - 1] if seg_i > 0 else None
+                right_seam = q_seams[seg_i] if seg_i < k - 1 else None
+
+                body_end = seg_spec.frame_count
+                if right_seam is not None and right_seam.transition_type == TransitionType.CROSS_DISSOLVE:
+                    body_end = seg_spec.frame_count - right_seam.transition_frames
+
+                # Body frames (including incoming dip head and outgoing dip tail)
+                for slot in range(cur_start_slot, body_end):
+                    if cancel_event is not None and cancel_event.is_set():
+                        cancelled = True
+                        break
+                    try:
+                        item = next(cur_stream)  # type: ignore[arg-type]
+                    except StopIteration:
+                        if cur_last_graded is None:
+                            break
+                        g_a = cur_last_graded
+                    else:
+                        g_a = _render_graded_frame(item, cur_last_graded)
+                        cur_last_graded = g_a
+
+                    g_out = g_a
+                    can_mutate = False
+                    if (
+                        left_seam is not None
+                        and left_seam.transition_type in (TransitionType.DIP_BLACK, TransitionType.DIP_WHITE)
+                        and slot < left_seam.half_frames
+                    ):
+                        w = (left_seam.half_frames - slot) / float(left_seam.half_frames)
+                        g_out = _apply_dip(g_out, left_seam.transition_type, w)
+                        can_mutate = True
+                    elif (
+                        right_seam is not None
+                        and right_seam.transition_type in (TransitionType.DIP_BLACK, TransitionType.DIP_WHITE)
+                        and slot >= seg_spec.frame_count - right_seam.half_frames
+                    ):
+                        p = slot - (seg_spec.frame_count - right_seam.half_frames)
+                        w = (p + 1) / float(right_seam.half_frames)
+                        g_out = _apply_dip(g_out, right_seam.transition_type, w)
+                        can_mutate = True
+
+                    _emit_frame(g_out, can_mutate=can_mutate)
+
+                if cancelled:
+                    break
+
+                # Seam handling into next segment
+                if right_seam is not None and right_seam.transition_type == TransitionType.CROSS_DISSOLVE:
+                    nxt_spec = q_segs[seg_i + 1]
+                    m_frames = right_seam.transition_frames
+                    next_stream = _iter_segment_cfr_frames(
+                        source_video,
+                        meta,
+                        nxt_spec.start_sec,
+                        nxt_spec.frame_count,
+                        target_fps,
+                        use_hw_decode=effective_hw_decode,
+                        cancel_event=cancel_event,
+                        timing=timing,
+                    )
+                    nxt_last_graded = None
+                    # 2-frame lockstep blend (strictly bounded memory for 4K60)
+                    for step in range(m_frames):
+                        if cancel_event is not None and cancel_event.is_set():
+                            cancelled = True
+                            break
+                        try:
+                            item_a = next(cur_stream)  # type: ignore[arg-type]
+                        except StopIteration:
+                            g_a = cur_last_graded
+                        else:
+                            g_a = _render_graded_frame(item_a, cur_last_graded)
+                            cur_last_graded = g_a
+
+                        try:
+                            item_b = next(next_stream)
+                        except StopIteration:
+                            g_b = nxt_last_graded if nxt_last_graded is not None else g_a
+                        else:
+                            g_b = _render_graded_frame(item_b, nxt_last_graded)
+                            nxt_last_graded = g_b
+
+                        if g_a is None and g_b is None:
+                            continue
+                        if g_a is None:
+                            g_blend = g_b
+                        elif g_b is None:
+                            g_blend = g_a
+                        else:
+                            alpha = (step + 1) / float(m_frames + 1)
+                            g_blend = _blend_pair(g_a, g_b, alpha)
+                        _emit_frame(g_blend, can_mutate=True)
+
+                    try:
+                        cur_stream.close()  # type: ignore[union-attr]
+                    except Exception:
+                        pass
+                    cur_stream = next_stream
+                    next_stream = None
+                    cur_last_graded = nxt_last_graded
+                    cur_start_slot = m_frames
+                elif seg_i + 1 < k:
+                    try:
+                        cur_stream.close()  # type: ignore[union-attr]
+                    except Exception:
+                        pass
+                    nxt_spec = q_segs[seg_i + 1]
+                    cur_stream = _iter_segment_cfr_frames(
+                        source_video,
+                        meta,
+                        nxt_spec.start_sec,
+                        nxt_spec.frame_count,
+                        target_fps,
+                        use_hw_decode=effective_hw_decode,
+                        cancel_event=cancel_event,
+                        timing=timing,
+                    )
+                    cur_last_graded = None
+                    cur_start_slot = 0
+        except InterruptedError:
+            cancelled = True
+        except (BrokenPipeError, OSError) as exc:
+            broken_pipe = True
+            pipe_write_error = exc
+        finally:
+            for st in (cur_stream, next_stream):
+                if st is not None:
+                    try:
+                        st.close()  # type: ignore[union-attr]
+                    except Exception:
+                        pass
+            try:
+                proc.stdin.close()
+            except Exception:
+                pass
+
+        if cancelled or (cancel_event is not None and cancel_event.is_set()):
+            try:
+                proc.terminate()
+                proc.wait(timeout=3.0)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+            stderr_thread.join(timeout=2.0)
+            try:
+                if out_path.is_file():
+                    out_path.unlink()
+            except Exception:
+                pass
+            raise InterruptedError("Export cancelled by user")
+
+        returncode = proc.wait()
+        stderr_thread.join(timeout=5.0)
+        stderr_text = b"".join(stderr_chunks).decode("utf-8", errors="replace").strip()
+
+        if broken_pipe or returncode != 0:
+            err_msg = _format_ffmpeg_failure(
+                cmd=cmd,
+                returncode=returncode,
+                encoder_name=encoder_name,
+                stderr_text=stderr_text,
+                pipe_error=pipe_write_error,
+            )
+            logger.error(err_msg)
+            print(f"[Exporter] {err_msg}", flush=True)
+            try:
+                if out_path.is_file():
+                    out_path.unlink()
+            except Exception:
+                pass
+            raise RuntimeError(err_msg) from pipe_write_error
+
+        elapsed = time.perf_counter() - t_start
+        timing.total_sec = elapsed
+        unique_written = max(0, cfr_frames_written - frames_duplicated)
+        frames_dropped = max(0, source_frames_read - unique_written)
+
+        if cfg.verbose:
+            eff_fps = cfr_frames_written / max(1e-6, elapsed)
+            print(
+                f"[Exporter] Merged {len(q_segs)} segments ({segment_plan.transition_type.value}) | "
+                f"decode={timing.decode_backend or 'none'} | render={timing.render_backend} | "
+                f"encoder={encoder_name} | audio={audio_mode} | "
+                f"{cfr_frames_written} frames @ {eff_fps:.1f} fps ({elapsed:.2f}s)",
+                flush=True,
+            )
+
+        return ExportResult(
+            output_path=str(out_path.resolve()),
+            encoder_used=encoder_name,
+            width=out_w,
+            height=out_h,
+            target_fps=target_fps,
+            source_frames_read=source_frames_read,
+            cfr_frames_written=cfr_frames_written,
+            frames_duplicated=frames_duplicated,
+            frames_dropped=frames_dropped,
+            duration_sec=cfr_frames_written / target_fps,
+            elapsed_sec=elapsed,
+            has_audio=use_audio,
+            timing=timing,
+            audio_mode_used=audio_mode,
+            codec_used=cfg.effective_codec().value,
+        )
+
+    def export_segments_batch(
+        self,
+        source_video: str | Path,
+        output_dir: str | Path,
+        track_result: TrackResult,
+        transform_params: TransformParams,
+        segment_plan: SegmentPlan,
+        grade_params: ColorGradeParams | None = None,
+        watermark_cfg: WatermarkConfig | None = None,
+        export_config: ExportConfig | None = None,
+        progress_callback: Callable[[int, int, int, int, str], None] | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> BatchExportResult:
+        """Export each enabled segment as a standalone sanitized file with weighted progress."""
+        t_start = time.perf_counter()
+        cfg = export_config or ExportConfig()
+        enabled = segment_plan.enabled_segments()
+        if not enabled:
+            raise ValueError("No enabled segments to export.")
+
+        out_dir = Path(output_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        src_stem = Path(source_video).stem
+        ext = cfg.container_extension()
+
+        meta = track_result.video_meta
+        target_fps = float(cfg.target_fps or meta.fps or 30.0)
+        if target_fps <= 0.0:
+            target_fps = 30.0
+
+        seg_frames = [max(1, int(round(s.duration_sec * target_fps))) for s in enabled]
+        total_frames = max(1, sum(seg_frames))
+        completed_before = 0
+        results: list[ExportResult] = []
+        n_segs = len(enabled)
+
+        for i, seg in enumerate(enabled):
+            if cancel_event is not None and cancel_event.is_set():
+                raise InterruptedError("Export cancelled by user")
+
+            idx_1 = i + 1
+            fname = build_segment_output_filename(src_stem, idx_1, n_segs, seg.label, ext)
+            seg_out_path = out_dir / fname
+            this_total = seg_frames[i]
+
+            if segment_plan.is_full_single_segment():
+                sub_plan: SegmentPlan | None = segment_plan
+            else:
+                sub_plan = SegmentPlan(
+                    duration_sec=segment_plan.duration_sec,
+                    segments=[
+                        VideoSegment(
+                            seg_id=seg.seg_id,
+                            start_sec=seg.start_sec,
+                            end_sec=seg.end_sec,
+                            enabled=True,
+                            label=seg.label,
+                        )
+                    ],
+                    transition_type=TransitionType.HARD_CUT,
+                    export_mode=ExportMode.MERGE,
+                )
+
+            def _seg_prog(done: int, _seg_tot: int, _base=completed_before, _cap=this_total, _idx=idx_1, _fn=fname) -> None:
+                if progress_callback is not None:
+                    overall_done = min(total_frames, _base + min(done, _cap))
+                    progress_callback(overall_done, total_frames, _idx, n_segs, _fn)
+
+            try:
+                res = self.export_segments_merged(
+                    source_video=source_video,
+                    output_path=seg_out_path,
+                    track_result=track_result,
+                    transform_params=transform_params,
+                    segment_plan=sub_plan,
+                    grade_params=grade_params,
+                    watermark_cfg=watermark_cfg,
+                    export_config=cfg,
+                    progress_callback=_seg_prog,
+                    cancel_event=cancel_event,
+                )
+            except InterruptedError:
+                try:
+                    seg_out_path.unlink(missing_ok=True)
+                except Exception:
+                    pass
+                raise
+
+            results.append(res)
+            completed_before += this_total
+
+        total_elapsed = time.perf_counter() - t_start
+        return BatchExportResult(
+            output_dir=str(out_dir.resolve()),
+            results=results,
+            total_segments=n_segs,
+            total_duration_sec=sum(r.duration_sec for r in results),
+            total_elapsed_sec=total_elapsed,
+            encoder_used=results[0].encoder_used if results else "",
+            audio_mode_used=results[0].audio_mode_used if results else "none",
         )

@@ -359,6 +359,24 @@ STRINGS: dict[str, dict[str, str]] = {
         "export.audio_disabled": "Audio: Disabled (video only)",
         "export.audio_copy_ok": "Audio: {codec} -> Stream Copy (-c:a copy) into {ext}",
         "export.audio_fallback": "Audio: {codec} incompatible with {ext} -> Fallback AAC 320k",
+        "export.audio_edited_aac": "Audio: Trim/transition smoothing active -> Re-encode AAC 320k (.mp4)",
+        "export.audio_edited_pcm": "Audio: Trim/transition smoothing active -> Re-encode PCM 24-bit (.mov)",
+        "export.group_mode": "Multi-Segment Export Mode",
+        "export.mode_merge": "Merge into Single Video",
+        "export.mode_batch": "Batch Split (Individual Files)",
+        "export.mode_merge_summary": "{n} segments · {trans} ({dur:.2f}s) · Est. total {eff:.1f}s",
+        "export.mode_merge_single_summary": "1 trimmed segment · Est. output {eff:.1f}s",
+        "export.mode_batch_summary": "{n} individual files · Total duration {eff:.1f}s",
+        "export.filename_preview_label": "Output Filename Preview:",
+        "export.filename_preview_more": "... (+{n} more)",
+        "status.batch_export_progress": "Seg {idx}/{tot} · {pct}% | {fps:.1f} fps | ETA {m:02d}:{s:02d}",
+        "dialog.batch_export_dir_title": "Select Folder for Batch Segment Export",
+        "dialog.batch_export_complete_title": "Batch Export Complete",
+        "dialog.batch_export_complete_body": (
+            "Exported {count} segments to:\n{dir}\n\n"
+            "Encoder: {encoder} | Audio: {audio}\n"
+            "Elapsed: {elapsed:.1f}s\n\nFiles:\n{files}"
+        ),
         "export.group_est": "Estimated Output",
         "export.est_output": "Output: {fmt} · {w}×{h} @ {fps:.2f}fps",
         "export.est_bitrate": "Est. Bitrate: {prefix}{mbps:.1f} Mbps (video)",
@@ -749,6 +767,24 @@ STRINGS: dict[str, dict[str, str]] = {
         "export.audio_disabled": "音訊：已停用（僅匯出畫面）",
         "export.audio_copy_ok": "音訊：{codec} -> 無損串流複製 (-c:a copy) 至 {ext}",
         "export.audio_fallback": "音訊：{codec} 與 {ext} 不相容 -> 自動轉碼 AAC 320k",
+        "export.audio_edited_aac": "音訊：已啟用剪輯／轉場平滑 -> 重編碼 AAC 320k（.mp4）",
+        "export.audio_edited_pcm": "音訊：已啟用剪輯／轉場平滑 -> 重編碼 PCM 24-bit（.mov）",
+        "export.group_mode": "多段匯出模式",
+        "export.mode_merge": "合併為單一影片 (Merge)",
+        "export.mode_batch": "逐段獨立批次輸出 (Batch Split)",
+        "export.mode_merge_summary": "保留 {n} 段 · {trans}（{dur:.2f}s）· 預計總長 {eff:.1f}s",
+        "export.mode_merge_single_summary": "已裁剪 1 段 · 預計輸出 {eff:.1f}s",
+        "export.mode_batch_summary": "逐段獨立輸出 {n} 個檔案 · 合計 {eff:.1f}s",
+        "export.filename_preview_label": "輸出檔名預覽：",
+        "export.filename_preview_more": "...（另有 {n} 個檔案）",
+        "status.batch_export_progress": "段 {idx}/{tot} · {pct}% | {fps:.1f} fps | 剩餘 {m:02d}:{s:02d}",
+        "dialog.batch_export_dir_title": "選擇批次分段匯出資料夾",
+        "dialog.batch_export_complete_title": "批次匯出完成",
+        "dialog.batch_export_complete_body": (
+            "已成功匯出 {count} 段獨立影片至：\n{dir}\n\n"
+            "編碼器：{encoder} | 音訊：{audio}\n"
+            "總耗時：{elapsed:.1f} 秒\n\n輸出檔案：\n{files}"
+        ),
         "export.group_est": "預估輸出資訊",
         "export.est_output": "輸出格式：{fmt} · {w}×{h} @ {fps:.2f}fps",
         "export.est_bitrate": "預估碼率：{prefix}{mbps:.1f} Mbps（視訊）",
@@ -1139,6 +1175,24 @@ STRINGS: dict[str, dict[str, str]] = {
         "export.audio_disabled": "音声：無効（映像のみ）",
         "export.audio_copy_ok": "音声：{codec} -> 無劣化コピー (-c:a copy) → {ext}",
         "export.audio_fallback": "音声：{codec} は {ext} 非互換 -> AAC 320k へ自動変換",
+        "export.audio_edited_aac": "音声：トリミング／トランジション補正有効 -> AAC 320k 再エンコード（.mp4）",
+        "export.audio_edited_pcm": "音声：トリミング／トランジション補正有効 -> PCM 24-bit 再エンコード（.mov）",
+        "export.group_mode": "複数区間の書き出しモード",
+        "export.mode_merge": "1本の動画に結合 (Merge)",
+        "export.mode_batch": "区間ごとに個別書き出し (Batch Split)",
+        "export.mode_merge_summary": "保持 {n} 区間 · {trans}（{dur:.2f}s）· 合計約 {eff:.1f}s",
+        "export.mode_merge_single_summary": "トリム済み 1 区間 · 出力約 {eff:.1f}s",
+        "export.mode_batch_summary": "{n} 個の個別ファイル · 合計 {eff:.1f}s",
+        "export.filename_preview_label": "出力ファイル名プレビュー：",
+        "export.filename_preview_more": "...（他 {n} 件）",
+        "status.batch_export_progress": "区間 {idx}/{tot} · {pct}% | {fps:.1f} fps | 残り {m:02d}:{s:02d}",
+        "dialog.batch_export_dir_title": "一括書き出し先フォルダを選択",
+        "dialog.batch_export_complete_title": "一括書き出し完了",
+        "dialog.batch_export_complete_body": (
+            "{count} 個の区間動画を書き出しました：\n{dir}\n\n"
+            "エンコーダー：{encoder} | 音声：{audio}\n"
+            "所要時間：{elapsed:.1f}秒\n\nファイル：\n{files}"
+        ),
         "export.group_est": "出力プレビュー見積り",
         "export.est_output": "出力形式：{fmt} · {w}×{h} @ {fps:.2f}fps",
         "export.est_bitrate": "推定ビットレート：{prefix}{mbps:.1f} Mbps（映像）",
@@ -1529,6 +1583,24 @@ STRINGS: dict[str, dict[str, str]] = {
         "export.audio_disabled": "오디오: 비활성화 (영상만 출력)",
         "export.audio_copy_ok": "오디오: {codec} -> 무손실 복사 (-c:a copy) → {ext}",
         "export.audio_fallback": "오디오: {codec}은(는) {ext}와 호환되지 않음 -> AAC 320k 자동 변환",
+        "export.audio_edited_aac": "오디오: 편집/전환 스무딩 적용됨 -> AAC 320k 재인코딩 (.mp4)",
+        "export.audio_edited_pcm": "오디오: 편집/전환 스무딩 적용됨 -> PCM 24-bit 재인코딩 (.mov)",
+        "export.group_mode": "다중 구간 내보내기 모드",
+        "export.mode_merge": "하나의 영상으로 병합 (Merge)",
+        "export.mode_batch": "구간별 개별 파일 일괄 출력 (Batch Split)",
+        "export.mode_merge_summary": "유지 {n}개 구간 · {trans} ({dur:.2f}s) · 예상 총 길이 {eff:.1f}s",
+        "export.mode_merge_single_summary": "편집된 1개 구간 · 예상 길이 {eff:.1f}s",
+        "export.mode_batch_summary": "개별 파일 {n}개 출력 · 총 {eff:.1f}s",
+        "export.filename_preview_label": "출력 파일명 미리보기:",
+        "export.filename_preview_more": "... (외 {n}개)",
+        "status.batch_export_progress": "구간 {idx}/{tot} · {pct}% | {fps:.1f} fps | 남은 시간 {m:02d}:{s:02d}",
+        "dialog.batch_export_dir_title": "일괄 내보내기 폴더 선택",
+        "dialog.batch_export_complete_title": "일괄 내보내기 완료",
+        "dialog.batch_export_complete_body": (
+            "{count}개 구간 영상을 내보냈습니다:\n{dir}\n\n"
+            "인코더: {encoder} | 오디오: {audio}\n"
+            "소요 시간: {elapsed:.1f}초\n\n파일:\n{files}"
+        ),
         "export.group_est": "예상 출력 정보",
         "export.est_output": "출력 형식: {fmt} · {w}×{h} @ {fps:.2f}fps",
         "export.est_bitrate": "예상 비트레이트: {prefix}{mbps:.1f} Mbps (비디오)",
@@ -1891,6 +1963,10 @@ TOOLTIPS: dict[str, dict[str, str]] = {
             "Copies the original audio stream bit-for-bit (-c:a copy) with zero re-encoding loss whenever the container supports it; "
             "automatically falls back to high-quality AAC 320 kbps if incompatible (e.g., PCM into MP4)."
         ),
+        "export.mode": "Choose whether to merge all enabled segments into one video or export each segment as its own file.",
+        "export.mode_merge": "Merge all kept segments in order with the selected transition (Hard Cut, Cross Dissolve, Dip to Black/White).",
+        "export.mode_batch": "Export each kept segment as a standalone file inside a chosen folder using sanitized segment labels as suffixes.",
+        "export.filename_preview": "Live preview of sanitized output filenames based on source name, segment order, labels, and container format.",
         # Timeline & Re-Lock & Picker
         "timeline.scrubber": "Drag to scrub through the video. Red spans mark occlusion warnings; green ticks mark manual re-locks.",
         "timeline.issues": "Number of segments where the performer was heavily occluded or had low tracking confidence.",
@@ -2136,6 +2212,10 @@ TOOLTIPS: dict[str, dict[str, str]] = {
             "當輸出容器相容時，直接以 -c:a copy 無損複製原片音軌（零重新壓縮失真）；\n"
             "若不相容（如 PCM 寫入 MP4）則自動回退至高音質 AAC 320 kbps。"
         ),
+        "export.mode": "選擇將保留段落合併成單一影片，或逐段獨立輸出為多個檔案。",
+        "export.mode_merge": "按順序將所有啟用段落合併為單一影片，並套用所選轉場效果（硬切、疊化、黑場／閃白）。",
+        "export.mode_batch": "逐個啟用段落獨立匯出至指定資料夾，並自動以清理後嘅段落標籤命名。",
+        "export.filename_preview": "依原片檔名、段落序號、標籤同容器格式即時預覽最終輸出檔名。",
         # Timeline & Re-Lock & Picker
         "timeline.scrubber": "拖曳快速定位時間點。紅色區段代表遮擋／低信心警示；綠色刻度代表手動重鎖點。",
         "timeline.issues": "追蹤過程中出現嚴重遮擋或信心度偏低的區段數量。",
@@ -2380,6 +2460,10 @@ TOOLTIPS: dict[str, dict[str, str]] = {
             "コンテナ互換時は元音声を -c:a copy で無劣化コピーします。\n"
             "非互換時（MP4 に PCM 等）は自動で高品質な AAC 320 kbps へ変換されます。"
         ),
+        "export.mode": "有効区間を 1 本に結合するか、区間ごとに個別ファイルで書き出すか選択します。",
+        "export.mode_merge": "選択中のトランジション（ハードカット・ディゾルブ・黒／白フェード）で結合出力します。",
+        "export.mode_batch": "指定フォルダへ各区間を個別ファイルとして書き出します（ラベルを安全化して付与）。",
+        "export.filename_preview": "元ファイル名・番号・ラベル・形式から生成される出力ファイル名のプレビューです。",
         # Timeline & Re-Lock & Picker
         "timeline.scrubber": "ドラッグで任意の位置へ移動。赤帯は遮蔽・低信頼警告、緑線は手動再ロック位置です。",
         "timeline.issues": "人物が大きく遮蔽された、または追尾信頼度が低下した区間の件数です。",
@@ -2624,6 +2708,10 @@ TOOLTIPS: dict[str, dict[str, str]] = {
             "컨테이너와 호환될 때 원본 오디오를 재인코딩 없이 -c:a copy로 무손실 복사합니다.\n"
             "비호환 시(예: PCM → MP4) 고음질 AAC 320 kbps로 자동 변환됩니다."
         ),
+        "export.mode": "유지 구간을 하나의 영상으로 병합할지, 구간별 개별 파일로 출력할지 선택합니다.",
+        "export.mode_merge": "선택한 전환 효과(하드 컷, 디졸브, 블랙/화이트 딥)로 모든 유지 구간을 병합합니다.",
+        "export.mode_batch": "선택한 폴더에 각 유지 구간을 정리된 라벨 파일명으로 개별 저장합니다.",
+        "export.filename_preview": "원본 이름, 순서, 라벨, 포맷에 따른 출력 파일명 실시간 미리보기입니다.",
         # Timeline & Re-Lock & Picker
         "timeline.scrubber": "드래그하여 원하는 시점으로 이동합니다. 빨간 구간은 가림 경고, 초록 눈금은 수동 재잠금 지점입니다.",
         "timeline.issues": "추적 중 인물이 크게 가려지거나 신뢰도가 낮아진 구간 수입니다.",

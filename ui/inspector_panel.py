@@ -68,8 +68,10 @@ from core.segments import (
     DEFAULT_TRANSITION_DURATION_SEC,
     MAX_TRANSITION_DURATION_SEC,
     MIN_TRANSITION_DURATION_SEC,
+    ExportMode,
     SegmentPlan,
     TransitionType,
+    build_segment_output_filename,
     is_range_covered_by,
 )
 from core.scopes import (
@@ -642,6 +644,7 @@ class InspectorPanel(QFrame):
     segment_reset_requested = Signal()
     transition_changed = Signal(str, float)
     pick_target_from_trim_requested = Signal()
+    export_mode_changed = Signal(str)
 
     framing_changed = Signal()
     smoothing_changed = Signal()
@@ -691,6 +694,7 @@ class InspectorPanel(QFrame):
         self._trim_active_pts: float = 0.0
         self._trim_row_sig: tuple | None = None
         self._trim_rows: list[dict[str, object]] = []
+        self._export_source_stem: str = "video"
         self._encoder_caps: dict[str, bool] | None = None
         self._smart_rec: ExportRecommendation | None = None
         self._export_user_customized: bool = False
@@ -827,6 +831,7 @@ class InspectorPanel(QFrame):
         t_type = str(self.combo_transition.currentData() or TransitionType.HARD_CUT.value)
         dur = float(self.sl_transition_dur.value())
         self._sync_transition_enabled_state()
+        self.refresh_export_mode_preview()
         self.transition_changed.emit(t_type, dur)
 
     def _sync_transition_enabled_state(self) -> None:
@@ -875,6 +880,7 @@ class InspectorPanel(QFrame):
             self.lbl_trim_untracked_warn.hide()
             self.btn_trim_reset.setEnabled(False)
             self._sync_transition_enabled_state()
+            self.refresh_export_mode_preview()
             return
 
         self.lbl_trim_empty.hide()
@@ -909,6 +915,7 @@ class InspectorPanel(QFrame):
         if not self.sl_transition_dur.is_dragging():
             self.sl_transition_dur.set_value(plan.transition_duration_sec, emit=False)
         self._sync_transition_enabled_state()
+        self.refresh_export_mode_preview()
 
         # Rebuild row widgets only when structural signature changes (preserves QLineEdit focus!)
         new_sig = tuple(
@@ -1782,6 +1789,33 @@ class InspectorPanel(QFrame):
         fl.addWidget(self.lbl_audio_meta)
         lay.addWidget(self.gb_fid)
 
+        # 4.5) Multi-Segment Export Mode (shown when trimmed / multiple segments)
+        self.gb_export_mode = QGroupBox()
+        eml = QVBoxLayout(self.gb_export_mode)
+        eml.setSpacing(5)
+        self.combo_export_mode = QComboBox()
+        self.combo_export_mode.addItem("", ExportMode.MERGE.value)
+        self.combo_export_mode.addItem("", ExportMode.BATCH_SPLIT.value)
+        self.combo_export_mode.currentIndexChanged.connect(self._on_export_mode_ui_changed)
+        eml.addWidget(self.combo_export_mode)
+
+        self.lbl_export_mode_summary = QLabel()
+        self.lbl_export_mode_summary.setObjectName("MutedLabel")
+        self.lbl_export_mode_summary.setWordWrap(True)
+        eml.addWidget(self.lbl_export_mode_summary)
+
+        self.lbl_export_filename_preview_title = QLabel()
+        self.lbl_export_filename_preview_title.setObjectName("MutedLabel")
+        eml.addWidget(self.lbl_export_filename_preview_title)
+
+        self.lbl_export_filename_preview = QLabel()
+        self.lbl_export_filename_preview.setObjectName("MutedLabel")
+        self.lbl_export_filename_preview.setWordWrap(True)
+        self.lbl_export_filename_preview.setStyleSheet("font-size: 11px;")
+        eml.addWidget(self.lbl_export_filename_preview)
+        self.gb_export_mode.hide()
+        lay.addWidget(self.gb_export_mode)
+
         # 5) Realtime Bitrate & File Size Estimate
         self.gb_est = QGroupBox()
         el = QVBoxLayout(self.gb_est)
@@ -2629,12 +2663,68 @@ class InspectorPanel(QFrame):
         self.combo_codec.blockSignals(False)
         self._refresh_export_ui()
 
+    def _on_export_mode_ui_changed(self) -> None:
+        mode = str(self.combo_export_mode.currentData() or ExportMode.MERGE.value)
+        self.export_mode_changed.emit(mode)
+
+    def refresh_export_mode_preview(self) -> None:
+        if not hasattr(self, "gb_export_mode"):
+            return
+        plan = self._trim_plan
+        show = bool(
+            self._trim_has_video and plan is not None and not plan.is_full_single_segment()
+        )
+        self.gb_export_mode.setVisible(show)
+        if not show or plan is None:
+            return
+
+        self.combo_export_mode.blockSignals(True)
+        idx_m = self.combo_export_mode.findData(plan.export_mode.value)
+        if idx_m >= 0:
+            self.combo_export_mode.setCurrentIndex(idx_m)
+        self.combo_export_mode.blockSignals(False)
+
+        ext = codec_container_extension(self.get_export_codec())
+        stem = self._export_source_stem or "video"
+        enabled = plan.enabled_segments()
+        eff = plan.effective_duration_sec()
+
+        if plan.export_mode == ExportMode.BATCH_SPLIT:
+            self.lbl_export_mode_summary.setText(
+                tr("export.mode_batch_summary", n=len(enabled), eff=eff)
+            )
+            lines = [
+                build_segment_output_filename(stem, i + 1, len(enabled), seg.label, ext)
+                for i, seg in enumerate(enabled[:3])
+            ]
+            if len(enabled) > 3:
+                lines.append(tr("export.filename_preview_more", n=len(enabled) - 3))
+            self.lbl_export_filename_preview.setText("\n".join(lines))
+        else:
+            if len(enabled) > 1:
+                trans_lbl = tr(f"trim.trans_{plan.transition_type.value}")
+                self.lbl_export_mode_summary.setText(
+                    tr(
+                        "export.mode_merge_summary",
+                        n=len(enabled),
+                        trans=trans_lbl,
+                        dur=plan.transition_duration_sec,
+                        eff=eff,
+                    )
+                )
+            else:
+                self.lbl_export_mode_summary.setText(
+                    tr("export.mode_merge_single_summary", eff=eff)
+                )
+            self.lbl_export_filename_preview.setText(f"{stem}_fancam{ext}")
+
     def set_export_context(
         self,
         video_meta: VideoMetadata | None,
         out_w: int,
         out_h: int,
         effective_duration_sec: float | None = None,
+        source_stem: str | None = None,
     ) -> None:
         """Sync loaded source video metadata and output resolution for live estimation."""
         self._export_video_meta = video_meta
@@ -2643,6 +2733,8 @@ class InspectorPanel(QFrame):
         self._export_effective_dur = (
             float(effective_duration_sec) if effective_duration_sec is not None else None
         )
+        if source_stem is not None:
+            self._export_source_stem = str(source_stem).strip() or "video"
         self._refresh_export_ui()
 
     def set_export_codec(self, codec: ExportCodec, emit: bool = False) -> None:
@@ -2862,11 +2954,16 @@ class InspectorPanel(QFrame):
         elif not cfg.copy_audio:
             self.lbl_audio_meta.setText(tr("export.audio_disabled"))
         else:
-            ac = meta.audio_codec or "unknown"
-            if is_audio_copy_compatible(meta.audio_codec, ext):
-                self.lbl_audio_meta.setText(tr("export.audio_copy_ok", codec=ac, ext=ext))
+            if self._trim_plan is not None and not self._trim_plan.is_full_single_segment():
+                self.lbl_audio_meta.setText(
+                    tr("export.audio_edited_pcm" if ext == ".mov" else "export.audio_edited_aac")
+                )
             else:
-                self.lbl_audio_meta.setText(tr("export.audio_fallback", codec=ac, ext=ext))
+                ac = meta.audio_codec or "unknown"
+                if is_audio_copy_compatible(meta.audio_codec, ext):
+                    self.lbl_audio_meta.setText(tr("export.audio_copy_ok", codec=ac, ext=ext))
+                else:
+                    self.lbl_audio_meta.setText(tr("export.audio_fallback", codec=ac, ext=ext))
 
         # Live bitrate & file size estimate
         fps = (meta.fps if meta and meta.fps > 1e-3 else 30.0)
@@ -2906,6 +3003,7 @@ class InspectorPanel(QFrame):
         else:
             self.lbl_est_filesize.setText(tr("export.est_filesize_none"))
         self.lbl_est_note.setText(est.note)
+        self.refresh_export_mode_preview()
 
     def retranslate_ui(self) -> None:
         """Refresh all localized labels, combo box display texts, and hover tooltips live."""
@@ -3268,6 +3366,24 @@ class InspectorPanel(QFrame):
         self.chk_copy_audio.setText(tr("export.copy_audio"))
         self.chk_copy_audio.setToolTip(tip("export.copy_audio"))
         self.lbl_audio_meta.setToolTip(tip("export.copy_audio"))
+
+        self.gb_export_mode.setTitle(tr("export.group_mode"))
+        self.gb_export_mode.setToolTip(tip("export.mode"))
+        self.combo_export_mode.setToolTip(tip("export.mode"))
+        mode_map = {
+            ExportMode.MERGE.value: ("export.mode_merge", "export.mode_merge"),
+            ExportMode.BATCH_SPLIT.value: ("export.mode_batch", "export.mode_batch"),
+        }
+        self.combo_export_mode.blockSignals(True)
+        for i in range(self.combo_export_mode.count()):
+            val = str(self.combo_export_mode.itemData(i))
+            if val in mode_map:
+                lbl_k, tip_k = mode_map[val]
+                self.combo_export_mode.setItemText(i, tr(lbl_k))
+                self.combo_export_mode.setItemData(i, tip(tip_k), Qt.ItemDataRole.ToolTipRole)
+        self.combo_export_mode.blockSignals(False)
+        self.lbl_export_filename_preview_title.setText(tr("export.filename_preview_label"))
+        self.lbl_export_filename_preview.setToolTip(tip("export.filename_preview"))
 
         self.gb_est.setTitle(tr("export.group_est"))
         self._refresh_smart_rec_card()
