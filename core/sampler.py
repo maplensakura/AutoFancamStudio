@@ -54,6 +54,7 @@ class IdentitySampleRecord:
     angle_label: str
     has_face: bool
     has_body: bool
+    face_bbox: tuple[float, float, float, float] | None = None
 
 
 class YOLOPersonDetector:
@@ -430,12 +431,27 @@ class IdentityBank:
         box = (float(bbox[0]), float(bbox[1]), float(bbox[2]), float(bbox[3]))
         has_face = False
         has_body = False
+        face_bbox: tuple[float, float, float, float] | None = None
 
         if face_extractor is not None:
-            face_emb = face_extractor.extract_in_person_crop(frame_bgr, box)
+            face_emb: np.ndarray | None = None
+            raw_fbox: Sequence[float] | None = None
+            if hasattr(face_extractor, "extract_in_person_crop_with_box"):
+                res_wb = face_extractor.extract_in_person_crop_with_box(frame_bgr, box)
+                if res_wb is not None:
+                    face_emb, raw_fbox = res_wb
+            else:
+                face_emb = face_extractor.extract_in_person_crop(frame_bgr, box)
             if face_emb is not None and float(np.linalg.norm(face_emb)) > 0.0:
                 self.face_embeddings.append(_l2_normalize(face_emb))
                 has_face = True
+                if raw_fbox is not None and len(raw_fbox) >= 4:
+                    face_bbox = (
+                        float(raw_fbox[0]),
+                        float(raw_fbox[1]),
+                        float(raw_fbox[2]),
+                        float(raw_fbox[3]),
+                    )
 
         if reid_extractor is not None:
             feats = reid_extractor.extract(frame_bgr, [box])
@@ -452,9 +468,45 @@ class IdentityBank:
             angle_label=angle_label,
             has_face=has_face,
             has_body=has_body,
+            face_bbox=face_bbox,
         )
         self.samples.append(record)
+        if len(self.face_embeddings) >= 4:
+            self.prune_outlier_faces()
         return record
+
+    def prune_outlier_faces(self, min_max_sim: float = 0.20) -> int:
+        """Drop outlier positive face embeddings whose max cosine similarity to others is < min_max_sim."""
+        n = len(self.face_embeddings)
+        if n < 4:
+            return 0
+        normed = [_l2_normalize(e) for e in self.face_embeddings]
+        keep_mask: list[bool] = []
+        for i in range(n):
+            max_other = max(
+                float(np.dot(normed[i], normed[j])) for j in range(n) if j != i
+            )
+            keep_mask.append(max_other >= min_max_sim)
+        if all(keep_mask) or not any(keep_mask):
+            return 0
+
+        face_sample_indices = [
+            idx for idx, s in enumerate(self.samples) if getattr(s, "has_face", False)
+        ]
+        aligned = len(face_sample_indices) == n
+        new_embs: list[np.ndarray] = []
+        removed = 0
+        for i, keep in enumerate(keep_mask):
+            if keep:
+                new_embs.append(self.face_embeddings[i])
+            else:
+                removed += 1
+                if aligned:
+                    rec = self.samples[face_sample_indices[i]]
+                    rec.has_face = False
+                    rec.face_bbox = None
+        self.face_embeddings = new_embs
+        return removed
 
     def add_negative_face(
         self,
@@ -659,6 +711,11 @@ class IdentityBank:
                 angle_label=str(s["angle_label"]),
                 has_face=bool(s["has_face"]),
                 has_body=bool(s["has_body"]),
+                face_bbox=(
+                    tuple(float(x) for x in s["face_bbox"][:4])  # type: ignore[arg-type]
+                    if isinstance(s.get("face_bbox"), (list, tuple)) and len(s["face_bbox"]) >= 4
+                    else None
+                ),
             )
             for s in payload.get("samples", [])
         ]

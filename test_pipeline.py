@@ -5213,6 +5213,369 @@ def run_v30_polish_tests() -> None:
     assert best_rec == 1, f"Impostor recovery failed: expected 1, got {best_rec}"
     print("    OK: Anti-LED Guard (scale jump, continuity, floor gate, recovery) passed.")
 
+    # 5) Layer 1: Face-Scale Anti-LED Guard A2 + _TargetGeometryBaseline face baseline
+    gb_face = _TargetGeometryBaseline()
+    gb_face.seed_from_boxes([real_box], src_w, src_h)
+    norm_face_box = (440.0, 740.0, 480.0, 790.0)  # 40x50, area=2000
+    gb_face.seed_from_face_boxes([norm_face_box], src_w, src_h)
+    assert gb_face.ref_face_w == 40.0 and gb_face.ref_face_h == 50.0 and gb_face.ref_face_area == 2000.0
+    # Ignore edge-clipped and giant 1.6x faces; accept gradual 1.15x zoom
+    gb_face.update_face((0.0, 100.0, 42.0, 152.0), src_w, src_h)
+    assert gb_face.ref_face_w == 40.0
+    gb_face.update_face((440.0, 740.0, 504.0, 820.0), src_w, src_h)  # 64x80 (1.6x)
+    assert gb_face.ref_face_w == 40.0
+    gb_face.update_face((440.0, 740.0, 486.0, 797.5), src_w, src_h)  # 46x57.5 (1.15x)
+    assert gb_face.ref_face_w == 43.0 and abs((gb_face.ref_face_h or 0.0) - 53.75) < 1e-3
+
+    # Reset baseline cleanly to 40x50 for ratio checks
+    gb_face = _TargetGeometryBaseline()
+    gb_face.seed_from_boxes([real_box], src_w, src_h)
+    gb_face.seed_from_face_boxes([norm_face_box], src_w, src_h)
+
+    # Non-overlapping giant LED face inside a normal-sized person bbox -> Hard Veto
+    def _face_giant_normal_box(pbox):
+        # 64x80 full-res face => fw_ratio=1.60 >= 1.48, farea_ratio=2.56 >= 2.15
+        fbox = (pbox[0] + 10.0 / sx, pbox[1] + 5.0 / sy, pbox[0] + 74.0 / sx, pbox[1] + 85.0 / sy)
+        return (0.96 * target_face + 0.04 * _unit(3, 64), fbox, True)
+
+    tr_fg = _new_tracker(_face_giant_normal_box)
+    p_fg, f_fg = _make_det_pair([distant_real_box])
+    tm_fg = _TrackletManager(max_age_sec=1.0)
+    tids_fg = tm_fg.update(f_fg, 0.5, src_w, src_h)
+    best_fg, *_ = tr_fg._score_candidates(
+        proxy_bgr=proxy_bgr,
+        proxy_dets=p_fg,
+        full_dets=f_fg,
+        det_tids=tids_fg,
+        tracklets=tm_fg.tracklets,
+        active_target_tid=None,
+        identity_bank=bank,
+        last_confident_bbox=real_box,
+        last_confident_pts=0.4,
+        current_pts=0.5,
+        src_w=src_w,
+        src_h=src_h,
+        body_feats=[target_body],
+        force_face_check=True,
+        geom_baseline=gb_face,
+        has_causal_lock=True,
+    )
+    assert best_fg is None, f"Non-overlapping giant LED face must be hard-vetoed, got {best_fg}"
+    assert not tm_fg.tracklets[tids_fg[0]].is_target_confirmed
+
+    # Overlapping giant LED face (iou_with_last >= 0.35) -> disallow_face_lock_led (no locked_face)
+    p_fgo, f_fgo = _make_det_pair([real_box])
+    tm_fgo = _TrackletManager(max_age_sec=1.0)
+    tids_fgo = tm_fgo.update(f_fgo, 0.5, src_w, src_h)
+    best_fgo, _, _, _, st_fgo, _ = tr_fg._score_candidates(
+        proxy_bgr=proxy_bgr,
+        proxy_dets=p_fgo,
+        full_dets=f_fgo,
+        det_tids=tids_fgo,
+        tracklets=tm_fgo.tracklets,
+        active_target_tid=tids_fgo[0],
+        identity_bank=bank,
+        last_confident_bbox=real_box,
+        last_confident_pts=0.4,
+        current_pts=0.5,
+        src_w=src_w,
+        src_h=src_h,
+        body_feats=[target_body],
+        force_face_check=True,
+        geom_baseline=gb_face,
+        has_causal_lock=True,
+    )
+    assert st_fgo != "locked_face", f"Overlapping giant face must not achieve locked_face, got {st_fgo}"
+    assert not tm_fgo.tracklets[tids_fgo[0]].is_target_confirmed
+
+    # 6) Layer 2: Floor-level LED (floor_lift < 0) anti-teleport Guard C2 + 2-frame distant re-acquire
+    floor_led_box = (1250.0, 760.0, 1390.0, 1040.0)  # y2=1040 > ref_y2=960 -> floor_lift=-0.33 < 0
+
+    def _face_normal_target(pbox):
+        fbox = (pbox[0] + 10.0 / sx, pbox[1] + 10.0 / sy, pbox[0] + 50.0 / sx, pbox[1] + 60.0 / sy)
+        return (0.92 * target_face + 0.08 * _unit(3, 64), fbox, True)
+
+    tr_c2 = _new_tracker(_face_normal_target)
+    p_fl, f_fl = _make_det_pair([floor_led_box])
+    tm_c2 = _TrackletManager(max_age_sec=1.0)
+    tids_fl = tm_c2.update(f_fl, 0.467, src_w, src_h)
+    best_fl, *_ = tr_c2._score_candidates(
+        proxy_bgr=proxy_bgr,
+        proxy_dets=p_fl,
+        full_dets=f_fl,
+        det_tids=tids_fl,
+        tracklets=tm_c2.tracklets,
+        active_target_tid=None,
+        identity_bank=bank,
+        last_confident_bbox=real_box,
+        last_confident_pts=0.4,
+        current_pts=0.467,  # 0.067s gap <= 1.2s
+        src_w=src_w,
+        src_h=src_h,
+        body_feats=[target_body],
+        force_face_check=True,
+        geom_baseline=gb_face,
+        has_causal_lock=True,
+    )
+    assert best_fl is None, f"Floor-level LED teleport at 0.067s must be vetoed, got {best_fl}"
+    assert not tm_c2.tracklets[tids_fl[0]].is_target_confirmed
+
+    # Next frame real performer returns near real_box (0.133s) -> immediate re-lock
+    p_back, f_back = _make_det_pair([real_box])
+    tids_back = tm_c2.update(f_back, 0.533, src_w, src_h)
+    best_back, _, _, _, st_back, _ = tr_c2._score_candidates(
+        proxy_bgr=proxy_bgr,
+        proxy_dets=p_back,
+        full_dets=f_back,
+        det_tids=tids_back,
+        tracklets=tm_c2.tracklets,
+        active_target_tid=None,
+        identity_bank=bank,
+        last_confident_bbox=real_box,
+        last_confident_pts=0.4,
+        current_pts=0.533,
+        src_w=src_w,
+        src_h=src_h,
+        body_feats=[target_body],
+        force_face_check=True,
+        geom_baseline=gb_face,
+        has_causal_lock=True,
+    )
+    assert best_back == 0 and st_back == "locked_face", f"Failed immediate return lock: {best_back}, {st_back}"
+
+    # Distant re-acquire hysteresis after > 1.2s occlusion (2 consecutive frames required)
+    tm_dr = _TrackletManager(max_age_sec=1.0)
+    p_dr, f_dr = _make_det_pair([distant_real_box])
+    tids_dr1 = tm_dr.update(f_dr, 1.9, src_w, src_h)
+    best_dr1, _, _, _, st_dr1, _ = tr_c2._score_candidates(
+        proxy_bgr=proxy_bgr,
+        proxy_dets=p_dr,
+        full_dets=f_dr,
+        det_tids=tids_dr1,
+        tracklets=tm_dr.tracklets,
+        active_target_tid=None,
+        identity_bank=bank,
+        last_confident_bbox=real_box,
+        last_confident_pts=0.4,
+        current_pts=1.9,  # 1.5s > 1.2s
+        src_w=src_w,
+        src_h=src_h,
+        body_feats=[target_body],
+        force_face_check=True,
+        geom_baseline=gb_face,
+        has_causal_lock=True,
+    )
+    assert best_dr1 is None and tm_dr.tracklets[tids_dr1[0]].distant_reacquire_streak == 1
+    assert not tm_dr.tracklets[tids_dr1[0]].is_target_confirmed
+
+    # Broken streak (no face match) resets streak to 0
+    tr_no_face = _new_tracker(lambda _b: None)
+    tids_dr_brk = tm_dr.update(f_dr, 1.97, src_w, src_h)
+    best_brk, *_ = tr_no_face._score_candidates(
+        proxy_bgr=proxy_bgr,
+        proxy_dets=p_dr,
+        full_dets=f_dr,
+        det_tids=tids_dr_brk,
+        tracklets=tm_dr.tracklets,
+        active_target_tid=None,
+        identity_bank=bank,
+        last_confident_bbox=real_box,
+        last_confident_pts=0.4,
+        current_pts=1.97,
+        src_w=src_w,
+        src_h=src_h,
+        body_feats=[target_body],
+        force_face_check=True,
+        geom_baseline=gb_face,
+        has_causal_lock=True,
+    )
+    assert best_brk is None and tm_dr.tracklets[tids_dr_brk[0]].distant_reacquire_streak == 0
+
+    # Two consecutive matching frames -> locked on frame 2
+    tids_dr2a = tm_dr.update(f_dr, 2.1, src_w, src_h)
+    best_dr2a, *_ = tr_c2._score_candidates(
+        proxy_bgr=proxy_bgr,
+        proxy_dets=p_dr,
+        full_dets=f_dr,
+        det_tids=tids_dr2a,
+        tracklets=tm_dr.tracklets,
+        active_target_tid=None,
+        identity_bank=bank,
+        last_confident_bbox=real_box,
+        last_confident_pts=0.4,
+        current_pts=2.1,
+        src_w=src_w,
+        src_h=src_h,
+        body_feats=[target_body],
+        force_face_check=True,
+        geom_baseline=gb_face,
+        has_causal_lock=True,
+    )
+    assert best_dr2a is None and tm_dr.tracklets[tids_dr2a[0]].distant_reacquire_streak == 1
+    tids_dr2b = tm_dr.update(f_dr, 2.17, src_w, src_h)
+    best_dr2b, _, _, _, st_dr2b, _ = tr_c2._score_candidates(
+        proxy_bgr=proxy_bgr,
+        proxy_dets=p_dr,
+        full_dets=f_dr,
+        det_tids=tids_dr2b,
+        tracklets=tm_dr.tracklets,
+        active_target_tid=None,
+        identity_bank=bank,
+        last_confident_bbox=real_box,
+        last_confident_pts=0.4,
+        current_pts=2.17,
+        src_w=src_w,
+        src_h=src_h,
+        body_feats=[target_body],
+        force_face_check=True,
+        geom_baseline=gb_face,
+        has_causal_lock=True,
+    )
+    assert best_dr2b == 0 and st_dr2b == "locked_face"
+    assert tm_dr.tracklets[tids_dr2b[0]].is_target_confirmed
+    assert tm_dr.tracklets[tids_dr2b[0]].distant_reacquire_streak == 0
+
+    # 7) Layer 3a: strong_override dead-code fix on impostor tracklet
+    def _make_sim_face(sim: float, giant: bool = False):
+        def _fn(pbox):
+            w_px = 64.0 if giant else 40.0
+            h_px = 80.0 if giant else 50.0
+            fbox = (pbox[0] + 10.0 / sx, pbox[1] + 10.0 / sy, pbox[0] + (10.0 + w_px) / sx, pbox[1] + (10.0 + h_px) / sy)
+            orth = math.sqrt(max(0.0, 1.0 - sim * sim))
+            return (sim * target_face + orth * _unit(7, 64), fbox, True)
+        return _fn
+
+    p_imp, f_imp = _make_det_pair([real_box])
+    tm_imp = _TrackletManager(max_age_sec=1.0)
+    tids_imp = tm_imp.update(f_imp, 0.5, src_w, src_h)
+    tm_imp.tracklets[tids_imp[0]].is_impostor_confirmed = True
+
+    # 0.43 >= 0.40 but < 0.48 -> must stay banned!
+    tr_mid = _new_tracker(_make_sim_face(0.43))
+    best_mid, *_ = tr_mid._score_candidates(
+        proxy_bgr=proxy_bgr,
+        proxy_dets=p_imp,
+        full_dets=f_imp,
+        det_tids=tids_imp,
+        tracklets=tm_imp.tracklets,
+        active_target_tid=None,
+        identity_bank=bank,
+        last_confident_bbox=real_box,
+        last_confident_pts=0.4,
+        current_pts=0.5,
+        src_w=src_w,
+        src_h=src_h,
+        body_feats=[target_body],
+        force_face_check=True,
+        geom_baseline=gb_face,
+        has_causal_lock=True,
+    )
+    assert best_mid is None and tm_imp.tracklets[tids_imp[0]].is_impostor_confirmed
+    assert not tm_imp.tracklets[tids_imp[0]].is_target_confirmed
+
+    # Giant face with 0.90 sim must NOT override impostor ban
+    tr_imp_giant = _new_tracker(_make_sim_face(0.90, giant=True))
+    best_ig, *_ = tr_imp_giant._score_candidates(
+        proxy_bgr=proxy_bgr,
+        proxy_dets=p_imp,
+        full_dets=f_imp,
+        det_tids=tids_imp,
+        tracklets=tm_imp.tracklets,
+        active_target_tid=None,
+        identity_bank=bank,
+        last_confident_bbox=real_box,
+        last_confident_pts=0.4,
+        current_pts=0.5,
+        src_w=src_w,
+        src_h=src_h,
+        body_feats=[target_body],
+        force_face_check=True,
+        geom_baseline=gb_face,
+        has_causal_lock=True,
+    )
+    assert tm_imp.tracklets[tids_imp[0]].is_impostor_confirmed
+    assert not tm_imp.tracklets[tids_imp[0]].is_target_confirmed
+    assert best_ig is None
+
+    # Normal-sized strong match (0.55 >= 0.48) -> unbans and confirms
+    tr_str = _new_tracker(_make_sim_face(0.55))
+    best_str, _, _, _, st_str, _ = tr_str._score_candidates(
+        proxy_bgr=proxy_bgr,
+        proxy_dets=p_imp,
+        full_dets=f_imp,
+        det_tids=tids_imp,
+        tracklets=tm_imp.tracklets,
+        active_target_tid=None,
+        identity_bank=bank,
+        last_confident_bbox=real_box,
+        last_confident_pts=0.4,
+        current_pts=0.5,
+        src_w=src_w,
+        src_h=src_h,
+        body_feats=[target_body],
+        force_face_check=True,
+        geom_baseline=gb_face,
+        has_causal_lock=True,
+    )
+    assert best_str == 0 and st_str == "locked_face"
+    assert not tm_imp.tracklets[tids_imp[0]].is_impostor_confirmed
+    assert tm_imp.tracklets[tids_imp[0]].is_target_confirmed
+
+    # 8) Layer 3b: IdentityBank outlier face filtering & face_bbox save/load backward compat
+    import json as _json
+    import tempfile as _tf
+
+    class _BankStubFace:
+        def __init__(self, embs, boxes):
+            self._embs = list(embs)
+            self._boxes = list(boxes)
+            self._i = 0
+
+        def extract_in_person_crop_with_box(self, _img, _box):
+            e, b = self._embs[self._i], self._boxes[self._i]
+            self._i += 1
+            return e, b
+
+    ob = IdentityBank()
+    stub_f = _BankStubFace(
+        [
+            _unit(0, 16),
+            _unit(0, 16),
+            _unit(0, 16),
+            _unit(5, 16),  # orthogonal outlier (max sim = 0.0 < 0.20)
+        ],
+        [
+            (10.0, 20.0, 50.0, 70.0),
+            (12.0, 22.0, 52.0, 72.0),
+            (14.0, 24.0, 54.0, 74.0),
+            (100.0, 100.0, 220.0, 250.0),
+        ],
+    )
+    stub_r = _StubReID()
+    dummy_img = np.zeros((300, 300, 3), dtype=np.uint8)
+    for k in range(4):
+        ob.add_sample(dummy_img, (0.0, 0.0, 100.0, 200.0), timestamp=float(k), face_extractor=stub_f, reid_extractor=stub_r)  # type: ignore[arg-type]
+    assert len(ob.face_embeddings) == 3, f"Expected 3 faces after pruning outlier, got {len(ob.face_embeddings)}"
+    assert len(ob.body_embeddings) == 4, "Outlier pruning must keep body embeddings"
+    assert ob.samples[3].has_face is False and ob.samples[3].face_bbox is None and ob.samples[3].has_body is True
+    assert all(ob.samples[k].has_face and ob.samples[k].face_bbox is not None for k in range(3))
+
+    with _tf.TemporaryDirectory() as td_b:
+        bp = Path(td_b) / "bank.json"
+        ob.save(bp)
+        ob_loaded = IdentityBank.load(bp)
+        assert ob_loaded.samples[0].face_bbox == (10.0, 20.0, 50.0, 70.0)
+        assert ob_loaded.samples[3].face_bbox is None
+        # Backward compat: legacy JSON without face_bbox field
+        raw_j = _json.loads(bp.read_text(encoding="utf-8"))
+        for s in raw_j["samples"]:
+            s.pop("face_bbox", None)
+        bp_old = Path(td_b) / "bank_old.json"
+        bp_old.write_text(_json.dumps(raw_j), encoding="utf-8")
+        ob_old = IdentityBank.load(bp_old)
+        assert len(ob_old.samples) == 4 and all(s.face_bbox is None for s in ob_old.samples)
+    print("    OK: Layers 1-3 (Face-Scale A2, Floor LED C2, Distant Re-Acquire, strong_override, Outlier Pruning) passed.")
+
     # ------------------------------------------------------------------
     # B. Real-Time Preview Transitions & Watermark Isolation
     # ------------------------------------------------------------------
