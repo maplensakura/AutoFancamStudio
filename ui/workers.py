@@ -33,6 +33,11 @@ from core.tracker import (
 from core.transform import TransformParams
 from core.video_io import VideoMetadata
 from core.watermark import WatermarkConfig
+from core.waveform import (
+    DEFAULT_WAVEFORM_BINS,
+    DEFAULT_WAVEFORM_SAMPLE_RATE,
+    extract_audio_waveform,
+)
 
 
 class KeyframeExtractWorker(QThread):
@@ -602,3 +607,45 @@ class PreviewProxyWorker(QThread):
         except Exception as exc:
             if not self._cancel_event.is_set():
                 self.failed.emit(str(exc))
+
+
+class AudioWaveformWorker(QThread):
+    """Extracts a lightweight mono audio waveform envelope in a background thread."""
+
+    finished_ok = Signal(str, object)  # video_path, AudioWaveformData | None
+
+    def __init__(
+        self,
+        video_path: str,
+        duration_sec: float = 0.0,
+        target_bins: int = DEFAULT_WAVEFORM_BINS,
+        sample_rate: int = DEFAULT_WAVEFORM_SAMPLE_RATE,
+        ffmpeg_path: str | None = None,
+        parent=None,
+    ) -> None:
+        super().__init__(parent)
+        self.video_path = str(video_path)
+        self.duration_sec = float(duration_sec)
+        self.target_bins = int(target_bins)
+        self.sample_rate = int(sample_rate)
+        self.ffmpeg_path = ffmpeg_path
+        self._cancel_event = threading.Event()
+
+    def request_cancel(self) -> None:
+        self._cancel_event.set()
+
+    def run(self) -> None:
+        try:
+            data = extract_audio_waveform(
+                video_path=self.video_path,
+                duration_sec=self.duration_sec,
+                target_bins=self.target_bins,
+                sample_rate=self.sample_rate,
+                ffmpeg_path=self.ffmpeg_path,
+                cancel_event=self._cancel_event,
+            )
+            if not self._cancel_event.is_set():
+                self.finished_ok.emit(self.video_path, data)
+        except Exception:
+            if not self._cancel_event.is_set():
+                self.finished_ok.emit(self.video_path, None)

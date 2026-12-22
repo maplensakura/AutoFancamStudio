@@ -7,7 +7,7 @@ import math
 
 import cv2
 import numpy as np
-from PySide6.QtCore import QPointF, QRectF, QTimer, Qt, Signal
+from PySide6.QtCore import QEvent, QPointF, QRectF, QTimer, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QImage, QMouseEvent, QPainter, QPen, QPixmap, QWheelEvent
 from PySide6.QtWidgets import (
     QComboBox,
@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QPushButton,
     QSlider,
+    QToolTip,
     QVBoxLayout,
     QWidget,
 )
@@ -195,6 +196,7 @@ class _CanvasDisplay(QWidget):
         self._hover_rgb: tuple[float, float, float] | None = None
         self._wb_patch_size: int = 3
         self._tracking_status: str = ""  # "" | "locked" | "following" | "lost"
+        self._status_pill_rect = QRectF()
 
         self.setMinimumSize(360, 420)
         self.setMouseTracking(True)
@@ -203,7 +205,18 @@ class _CanvasDisplay(QWidget):
         norm = status if status in ("locked", "following", "lost") else ""
         if norm != self._tracking_status:
             self._tracking_status = norm
+            if not norm:
+                self._status_pill_rect = QRectF()
             self.update()
+
+    def event(self, evt: QEvent) -> bool:
+        if evt.type() == QEvent.Type.ToolTip and self._tracking_status and not self._status_pill_rect.isNull():
+            pos = evt.pos()  # type: ignore[attr-defined]
+            if self._status_pill_rect.contains(QPointF(pos)):
+                QToolTip.showText(evt.globalPos(), tip("preview.status_pill"), self)  # type: ignore[attr-defined]
+                return True
+            QToolTip.hideText()
+        return super().event(evt)
 
     @property
     def view_zoom(self) -> float:
@@ -694,9 +707,9 @@ class _CanvasDisplay(QWidget):
         # Minimal tracking status pill in top-right corner of preview frame
         if self._tracking_status in ("locked", "following", "lost"):
             pill_styles = {
-                "locked": ("LOCKED", QColor("#22C55E"), QColor(34, 197, 94, 135), QColor("#DCFCE7")),
-                "following": ("FOLLOWING", QColor("#38BDF8"), QColor(56, 189, 248, 135), QColor("#E0F2FE")),
-                "lost": ("LOST", QColor("#EF4444"), QColor(239, 68, 68, 165), QColor("#FEE2E2")),
+                "locked": (tr("preview.status_locked"), QColor("#22C55E"), QColor(34, 197, 94, 135), QColor("#DCFCE7")),
+                "following": (tr("preview.status_following"), QColor("#38BDF8"), QColor(56, 189, 248, 135), QColor("#E0F2FE")),
+                "lost": (tr("preview.status_lost"), QColor("#EF4444"), QColor(239, 68, 68, 165), QColor("#FEE2E2")),
             }
             label_txt, dot_col, edge_col, text_col = pill_styles[self._tracking_status]
             p.save()
@@ -715,6 +728,7 @@ class _CanvasDisplay(QWidget):
             py = max(float(bounds.top()), r.top() + 8.0)
             py = min(float(bounds.bottom()) - ph, py)
             pill_rect = QRectF(px, py, pw, ph)
+            self._status_pill_rect = pill_rect
             p.setPen(QPen(edge_col, 1.0))
             p.setBrush(QColor(14, 16, 21, 212))
             p.drawRoundedRect(pill_rect, ph * 0.5, ph * 0.5)
@@ -728,6 +742,8 @@ class _CanvasDisplay(QWidget):
                 label_txt,
             )
             p.restore()
+        else:
+            self._status_pill_rect = QRectF()
 
 
 class PreviewCanvas(QWidget):

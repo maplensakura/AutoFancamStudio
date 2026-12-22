@@ -4595,6 +4595,7 @@ def run_self_test() -> int:
     run_v33_tests()
     run_v34a_tests()
     run_v30_polish_tests()
+    run_timeline_pro_tests()
     exporter = VideoExporter(ffmpeg_path=ffmpeg_path)
     export_transform = TransformParams.from_aspect(
         "9:16", zoom=1.10, rotation_deg=8.5, headroom_y=0.08
@@ -5411,6 +5412,318 @@ def run_v30_polish_tests() -> None:
         app.processEvents()
 
 
+def run_timeline_pro_tests() -> None:
+    """Verify v3.0.0 Timeline Pro: Segment bounds fine-tune, audio waveform, 1x-20x zoom/pan & UI."""
+    print(
+        "\n[Timeline Pro] Verifying boundary fine-tune, audio waveform, 1x-20x zoom/pan & UI...",
+        flush=True,
+    )
+    import os
+    import subprocess as _sp
+    import tempfile
+    import threading
+
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtCore import QPointF, Qt
+    from PySide6.QtGui import QKeyEvent, QMouseEvent, QWheelEvent
+    from PySide6.QtWidgets import QApplication, QDoubleSpinBox, QLineEdit, QPushButton
+
+    from core.env_check import find_ffmpeg
+    from core.paths import subprocess_no_window_kwargs
+    from core.segments import MIN_SEGMENT_DURATION_SEC, SegmentPlan, VideoSegment
+    from core.tracker import WarningMarker
+    from core.waveform import DEFAULT_WAVEFORM_BINS, extract_audio_waveform
+    from ui.main_window import MainWindow
+    from ui.timeline_bar import TimelineScrubber
+    from ui.workers import AudioWaveformWorker
+
+    # 1) Zero Qt import check for core.waveform
+    chk = _sp.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys, core.waveform; assert not any('PySide6' in k for k in sys.modules)",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert chk.returncode == 0, f"core.waveform imported PySide6: {chk.stderr}"
+
+    # 2) SegmentPlan.adjust_segment_bounds() invariants
+    plan = SegmentPlan(
+        duration_sec=10.0,
+        segments=[
+            VideoSegment("seg_1", 0.0, 2.0, enabled=False),
+            VideoSegment("seg_2", 2.0, 5.0, enabled=True, label="A"),
+            VideoSegment("seg_3", 5.0, 8.0, enabled=True, label="B"),
+            VideoSegment("seg_4", 8.0, 10.0, enabled=False),
+        ],
+    )
+    # Clamps at left disabled gap start (0.0), consumes gap cleanly
+    assert plan.adjust_segment_bounds("seg_2", new_start=-1.0) is True
+    assert len(plan.segments) == 3 and plan.segments[0].seg_id == "seg_2"
+    assert abs(plan.segments[0].start_sec - 0.0) < 1e-4
+    # Cannot push right into adjacent enabled seg_3
+    assert plan.adjust_segment_bounds("seg_2", new_end=7.0) is False
+    assert abs(plan.segments[0].end_sec - 5.0) < 1e-4
+    # Shrinking seg_2 from left inserts a new leading disabled gap; seg_id stays stable
+    assert plan.adjust_segment_bounds("seg_2", new_start=1.5) is True
+    assert len(plan.segments) == 4 and not plan.segments[0].enabled
+    assert abs(plan.segments[0].end_sec - 1.5) < 1e-4
+    assert plan.segment_index_by_id("seg_2") == 1
+    # Shrinking seg_2 from right inserts disabled gap between seg_2 and seg_3
+    assert plan.adjust_segment_bounds("seg_2", new_end=4.2) is True
+    assert len(plan.segments) == 5 and not plan.segments[2].enabled
+    assert abs(plan.segments[1].end_sec - 4.2) < 1e-4
+    assert abs(plan.segments[2].start_sec - 4.2) < 1e-4
+    assert abs(plan.segments[2].end_sec - 5.0) < 1e-4
+    # Min segment duration enforced (>= 0.10s)
+    assert plan.adjust_segment_bounds("seg_2", new_start=9.9) is True
+    idx2 = plan.segment_index_by_id("seg_2")
+    assert plan.segments[idx2].duration_sec >= MIN_SEGMENT_DURATION_SEC - 1e-4
+    # Extend seg_3 to end of video consumes trailing disabled gap
+    assert plan.adjust_segment_bounds("seg_3", new_end=12.0) is True
+    idx3 = plan.segment_index_by_id("seg_3")
+    assert abs(plan.segments[idx3].end_sec - 10.0) < 1e-4
+    # Contiguous coverage [0, duration]
+    assert abs(plan.segments[0].start_sec - 0.0) < 1e-4
+    assert abs(plan.segments[-1].end_sec - 10.0) < 1e-4
+    for a, b in zip(plan.segments, plan.segments[1:]):
+        assert abs(a.end_sec - b.start_sec) < 1e-4
+    # Disabled segments refuse direct adjust_segment_bounds
+    assert plan.adjust_segment_bounds(plan.segments[0].seg_id, new_end=2.0) is False
+    print("    OK: SegmentPlan.adjust_segment_bounds() invariants passed.")
+
+    # 3) Audio waveform extraction on FFmpeg-synthesized clips (silence + 440Hz + silence, and no-audio)
+    ff = find_ffmpeg()
+    assert ff, "FFmpeg required for waveform test"
+    app = QApplication.instance() or QApplication([])
+
+    with tempfile.TemporaryDirectory(prefix="af_timeline_pro_") as td:
+        tmp = Path(td)
+        av_mp4 = tmp / "wave_test.mp4"
+        no_audio_mp4 = tmp / "no_audio.mp4"
+
+        cmd_av = [
+            ff,
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=black:s=320x180:r=30:d=3.0",
+            "-f",
+            "lavfi",
+            "-i",
+            "anullsrc=r=16000:cl=mono:d=1.0",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=16000:duration=1.0",
+            "-f",
+            "lavfi",
+            "-i",
+            "anullsrc=r=16000:cl=mono:d=1.0",
+            "-filter_complex",
+            "[2:a]volume=6.0[tone];[1:a][tone][3:a]concat=n=3:v=0:a=1[aout]",
+            "-map",
+            "0:v",
+            "-map",
+            "[aout]",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "128k",
+            "-shortest",
+            str(av_mp4),
+        ]
+        r1 = _sp.run(cmd_av, capture_output=True, text=True, check=False, **subprocess_no_window_kwargs())
+        assert r1.returncode == 0, f"FFmpeg synth audio clip failed: {r1.stderr}"
+
+        cmd_noa = [
+            ff,
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=black:s=320x180:r=30:d=1.5",
+            "-an",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            str(no_audio_mp4),
+        ]
+        r2 = _sp.run(cmd_noa, capture_output=True, text=True, check=False, **subprocess_no_window_kwargs())
+        assert r2.returncode == 0, f"FFmpeg synth no-audio clip failed: {r2.stderr}"
+
+        wf = extract_audio_waveform(av_mp4, duration_sec=3.0, target_bins=DEFAULT_WAVEFORM_BINS, ffmpeg_path=ff)
+        assert wf is not None and wf.num_bins == DEFAULT_WAVEFORM_BINS
+        n = wf.num_bins
+        sil_a_max = float(max(wf.peaks_max[int(0.15 / 3.0 * n) : int(0.85 / 3.0 * n)].max(), abs(wf.peaks_min[int(0.15 / 3.0 * n) : int(0.85 / 3.0 * n)].min())))
+        tone_max = float(wf.peaks_max[int(1.15 / 3.0 * n) : int(1.85 / 3.0 * n)].max())
+        sil_b_max = float(max(wf.peaks_max[int(2.15 / 3.0 * n) : int(2.85 / 3.0 * n)].max(), abs(wf.peaks_min[int(2.15 / 3.0 * n) : int(2.85 / 3.0 * n)].min())))
+        assert sil_a_max < 1e-4, f"Leading silence peak too high: {sil_a_max}"
+        assert tone_max > 0.50, f"440Hz tone peak too low: {tone_max}"
+        assert sil_b_max < 1e-4, f"Trailing silence peak too high: {sil_b_max}"
+        assert extract_audio_waveform(no_audio_mp4, duration_sec=1.5, ffmpeg_path=ff) is None
+        ev = threading.Event()
+        ev.set()
+        assert extract_audio_waveform(av_mp4, duration_sec=3.0, ffmpeg_path=ff, cancel_event=ev) is None
+
+        # Verify AudioWaveformWorker emits finished_ok
+        got_wf: list[object] = []
+        w_thr = AudioWaveformWorker(str(av_mp4), duration_sec=3.0, ffmpeg_path=ff)
+        w_thr.finished_ok.connect(lambda p, d: got_wf.append((p, d)))
+        w_thr.start()
+        assert w_thr.wait(8000), "AudioWaveformWorker timed out"
+        app.processEvents()
+        assert len(got_wf) == 1 and got_wf[0][0] == str(av_mp4) and got_wf[0][1] is not None
+        print(
+            f"    OK: Waveform extraction passed (bins={wf.num_bins}, sil_a={sil_a_max:.5f}, "
+            f"tone={tone_max:.3f}, sil_b={sil_b_max:.5f}, no_audio=None)."
+        )
+
+        # 4) Zoom/pan coordinate mapping, anchor invariance, hit-test & auto-scroll
+        sc = TimelineScrubber()
+        sc.resize(820, 48)
+        sc.set_track_data(900, [], [])
+        sc.set_segments(
+            [
+                VideoSegment("s1", 0.0, 10.0, enabled=False),
+                VideoSegment("s2", 10.0, 20.0, enabled=True),
+                VideoSegment("s3", 20.0, 30.0, enabled=False),
+            ],
+            30.0,
+        )
+        for z in (1.0, 5.0, 20.0):
+            sc.set_zoom(z, anchor_sec=14.0)
+            if z > 1.0:
+                sc.set_view_start(min(12.0, 30.0 - sc.view_span_sec()))
+            for t_probe in (sc.view_start_sec + 0.1, sc.view_start_sec + 0.5 * sc.view_span_sec(), sc.view_end_sec() - 0.1):
+                err = abs(sc.x_to_time(sc.time_to_x(t_probe)) - t_probe)
+                assert err < 1e-3, f"Roundtrip mapping error at zoom={z}: {err}"
+        # Anchor invariance
+        sc.reset_zoom()
+        x_before = sc.time_to_x(12.0)
+        sc.set_zoom(8.0, anchor_sec=12.0)
+        x_after = sc.time_to_x(12.0)
+        assert abs(x_after - x_before) < 1.0, f"Zoom anchor drifted: before={x_before}, after={x_after}"
+        # Hit test at 10x zoom
+        sc.set_zoom(10.0, anchor_sec=10.0)
+        ex = sc.time_to_x(10.0)
+        assert sc.hit_test_segment_edge(ex + 2.0) == ("s2", "start")
+        assert sc.hit_test_segment_edge(ex + 18.0) is None
+        # Pan clamping
+        sc.pan_by_sec(-999.0)
+        assert abs(sc.view_start_sec - 0.0) < 1e-6
+        sc.pan_by_sec(999.0)
+        assert abs(sc.view_end_sec() - 30.0) < 1e-4
+        # Auto-scroll when playhead exits window
+        sc.set_view_start(0.0)
+        sc.ensure_time_visible(15.0, playing=True)
+        assert sc.view_start_sec <= 15.0 <= sc.view_end_sec()
+        # Reset zoom
+        sc.reset_zoom()
+        assert abs(sc.zoom_factor - 1.0) < 1e-6 and abs(sc.view_start_sec - 0.0) < 1e-6
+        print("    OK: Timeline 1x-20x mapping, anchor zoom, pan clamp, hit-test & auto-scroll passed.")
+
+        # 5) Headless MainWindow UI smoke + Undo/Redo + shortcut protection + waveform grab
+        win = MainWindow()
+        try:
+            win.resize(1500, 920)
+            win.load_video(str(av_mp4))
+            deadline = time.perf_counter() + 8.0
+            while win._waveform_worker is not None and time.perf_counter() < deadline:
+                app.processEvents()
+                time.sleep(0.02)
+            app.processEvents()
+            assert win.timeline.scrubber.waveform is not None, "Waveform failed to load into MainWindow"
+            assert win.timeline.scrubber.waveform.num_bins == DEFAULT_WAVEFORM_BINS
+
+            # Split into 2 segments at 1.5s and disable nothing
+            win.seek_to_frame(45)
+            win._on_trim_split()
+            assert win.segment_plan is not None and len(win.segment_plan.segments) == 2
+            seg0_id = win.segment_plan.segments[0].seg_id
+            orig_start = win.segment_plan.segments[0].start_sec
+
+            # Simulated edge drag preview (x2) + single commit => exactly 1 Undo step
+            win._on_segment_edge_previewed(seg0_id, "start", 0.30)
+            win._on_segment_edge_previewed(seg0_id, "start", 0.60)
+            win._on_segment_edge_committed(seg0_id, "start", 0.60)
+            idx_after = win.segment_plan.segment_index_by_id(seg0_id)
+            assert abs(win.segment_plan.segments[idx_after].start_sec - 0.60) < 1e-3
+            assert win.undo() is True
+            idx_undo = win.segment_plan.segment_index_by_id(seg0_id)
+            assert abs(win.segment_plan.segments[idx_undo].start_sec - orig_start) < 1e-3
+            assert win.redo() is True
+            idx_redo = win.segment_plan.segment_index_by_id(seg0_id)
+            assert abs(win.segment_plan.segments[idx_redo].start_sec - 0.60) < 1e-3
+
+            # Trim panel nudge button (+0.1) & SpinBox sync + Undo/Redo
+            win.inspector.tabs.setCurrentIndex(0)
+            app.processEvents()
+            row_seg0 = next(r for r in win.inspector._trim_rows if r.get("seg_id") == seg0_id)
+            btn_s_inc = row_seg0["btn_s_inc"]
+            spin_s = row_seg0["spin_s"]
+            assert isinstance(btn_s_inc, QPushButton) and isinstance(spin_s, QDoubleSpinBox)
+            btn_s_inc.click()
+            app.processEvents()
+            idx_n = win.segment_plan.segment_index_by_id(seg0_id)
+            assert abs(win.segment_plan.segments[idx_n].start_sec - 0.70) < 1e-3
+            assert abs(spin_s.value() - 0.70) < 1e-3
+            assert win.undo() is True
+            idx_nu = win.segment_plan.segment_index_by_id(seg0_id)
+            assert abs(win.segment_plan.segments[idx_nu].start_sec - 0.60) < 1e-3
+
+            # Keyboard shortcuts & text-input guard
+            win.timeline.scrubber.set_zoom(4.0, anchor_sec=1.5)
+            assert win.timeline.hscroll.isVisible() or not win.timeline.hscroll.isHidden()
+            edit = row_seg0["edit"]
+            assert isinstance(edit, QLineEdit)
+            win.show()
+            app.processEvents()
+            edit.setFocus()
+            app.processEvents()
+            assert win._is_text_input_focused() is True
+            win.keyPressEvent(QKeyEvent(QKeyEvent.Type.KeyPress, Qt.Key.Key_Z, Qt.KeyboardModifier.ShiftModifier, "Z"))
+            assert abs(win.timeline.scrubber.zoom_factor - 4.0) < 1e-4, "Shift+Z fired while typing!"
+            win.keyPressEvent(QKeyEvent(QKeyEvent.Type.KeyPress, Qt.Key.Key_Equal, Qt.KeyboardModifier.ControlModifier, "="))
+            assert abs(win.timeline.scrubber.zoom_factor - 4.0) < 1e-4, "Ctrl+= fired while typing!"
+            edit.clearFocus()
+            app.processEvents()
+            win.keyPressEvent(QKeyEvent(QKeyEvent.Type.KeyPress, Qt.Key.Key_Equal, Qt.KeyboardModifier.ControlModifier, "="))
+            assert win.timeline.scrubber.zoom_factor > 4.5, "Ctrl+= did not zoom in"
+            win.keyPressEvent(QKeyEvent(QKeyEvent.Type.KeyPress, Qt.Key.Key_Minus, Qt.KeyboardModifier.ControlModifier, "-"))
+            assert abs(win.timeline.scrubber.zoom_factor - 4.0) < 0.05, "Ctrl+- did not zoom out"
+            win.keyPressEvent(QKeyEvent(QKeyEvent.Type.KeyPress, Qt.Key.Key_Z, Qt.KeyboardModifier.ShiftModifier, "Z"))
+            assert abs(win.timeline.scrubber.zoom_factor - 1.0) < 1e-4, "Shift+Z did not reset zoom"
+            assert win.timeline.hscroll.isHidden()
+
+            # Grab painted timeline with waveform, segments, 5x zoom & warnings
+            win.timeline.scrubber.set_track_data(90, [WarningMarker(20, 35, 0.67, 1.17, 0.5, "occlusion", 0.1)], [50])
+            win.timeline.scrubber.set_zoom(5.0, anchor_sec=1.5)
+            pm = win.timeline.scrubber.grab()
+            assert not pm.isNull() and pm.width() > 0 and pm.height() > 0
+            print("    OK: Headless MainWindow Timeline Pro UI smoke & Undo/Redo passed.")
+        finally:
+            win.close()
+            app.processEvents()
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="AutoFancam Studio Phase 1 Pipeline CLI")
     p.add_argument("--self-test", action="store_true", help="Run full automated self-test suite")
@@ -5478,6 +5791,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--test-v30-polish",
         action="store_true",
         help="Run v3.0.0 polish tests (Anti-LED Guard, real-time preview transitions, dark UI & 4-lang)",
+    )
+    p.add_argument(
+        "--test-timeline-pro",
+        action="store_true",
+        help="Run v3.0.0 Timeline Pro tests (boundary fine-tune, audio waveform, 1x-20x zoom/pan & UI)",
     )
     p.add_argument("--video", type=str, help="Input video path")
     p.add_argument("--output", type=str, help="Output video path")
@@ -5578,6 +5896,10 @@ def main() -> int:
     if args.test_v30_polish:
         run_v30_polish_tests()
         print("\nV3.0.0 POLISH TESTS PASSED.")
+        return 0
+    if args.test_timeline_pro:
+        run_timeline_pro_tests()
+        print("\nTIMELINE PRO TESTS PASSED.")
         return 0
     if args.self_test:
         return run_self_test()

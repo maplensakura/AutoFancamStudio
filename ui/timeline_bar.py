@@ -1,20 +1,30 @@
-"""Bottom Timeline Bar with scrubbable red occlusion markers, frame step, and Quick Re-Lock."""
+"""Bottom Timeline Bar with waveform overlay, 1x-20x zoom/pan, boundary drag, markers, and Quick Re-Lock."""
 
 from __future__ import annotations
 
-from PySide6.QtCore import QPointF, Qt, Signal
-from PySide6.QtGui import QBrush, QColor, QMouseEvent, QPainter, QPen, QPolygonF
+from PySide6.QtCore import QPointF, QRectF, Qt, Signal
+from PySide6.QtGui import (
+    QBrush,
+    QColor,
+    QMouseEvent,
+    QPainter,
+    QPen,
+    QPolygonF,
+    QWheelEvent,
+)
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
     QPushButton,
+    QScrollBar,
     QVBoxLayout,
     QWidget,
 )
 
 from core.segments import SegmentPlan, VideoSegment
 from core.tracker import TrackResult, WarningMarker
+from core.waveform import AudioWaveformData
 from ui.i18n import tip, tr
 
 
@@ -26,9 +36,17 @@ def _fmt_timecode(sec: float) -> str:
 
 
 class TimelineScrubber(QWidget):
-    """Custom timeline track painting segments, red occlusion spans, manual lock ticks, and playhead."""
+    """Custom timeline track with waveform overlay, zoom/pan, edge trimming, occlusion spans, and playhead."""
+
+    MIN_ZOOM: float = 1.0
+    MAX_ZOOM: float = 20.0
+    EDGE_HIT_TOL_PX: float = 6.0
+    TRACK_PAD: float = 10.0
 
     frame_seeked = Signal(int)
+    segment_edge_previewed = Signal(str, str, float)  # seg_id, "start"|"end", new_sec
+    segment_edge_committed = Signal(str, str, float)  # seg_id, "start"|"end", new_sec
+    view_changed = Signal(float, float, float)  # zoom_factor, view_start_sec, view_end_sec
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
@@ -39,8 +57,22 @@ class TimelineScrubber(QWidget):
         self.segments: list[VideoSegment] = []
         self.duration_sec: float = 0.0
         self.current_pts: float = 0.0
-        self._dragging = False
-        self.setMinimumHeight(34)
+        self.waveform: AudioWaveformData | None = None
+
+        self.zoom_factor: float = 1.0
+        self.view_start_sec: float = 0.0
+
+        self._drag_mode: str = ""  # "", "seek", "edge", "pan"
+        self._hover_edge: tuple[str, str] | None = None  # (seg_id, "start"|"end")
+        self._drag_edge: tuple[str, str] | None = None
+        self._drag_edge_initial_sec: float = 0.0
+        self._drag_edge_last_sec: float = 0.0
+        self._drag_edge_changed: bool = False
+        self._pan_start_x: float = 0.0
+        self._pan_start_view_sec: float = 0.0
+
+        self.setMinimumHeight(48)
+        self.setMouseTracking(True)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
 
     def set_track_data(self, total_frames: int, warnings: list[WarningMarker], manual_frames: list[int]) -> None:
@@ -52,143 +84,520 @@ class TimelineScrubber(QWidget):
     def set_segments(self, segments: list[VideoSegment], duration_sec: float) -> None:
         self.segments = list(segments)
         self.duration_sec = max(0.0, float(duration_sec))
+        self.view_start_sec = self._clamp_view_start(self.view_start_sec)
+        self.update()
+
+    def set_waveform(self, waveform: AudioWaveformData | None) -> None:
+        self.waveform = waveform
         self.update()
 
     def set_current_frame(self, idx: int, pts: float | None = None) -> None:
         self.current_frame = max(0, min(max(0, self.total_frames - 1), int(idx)))
         if pts is not None:
             self.current_pts = max(0.0, float(pts))
+        elif self.total_frames > 1:
+            self.current_pts = self._frame_to_time(self.current_frame)
         self.update()
 
-    def _x_to_frame(self, x: float) -> int:
-        if self.total_frames <= 1:
+    # ------------------------------------------------------------------
+    # Unified Coordinate Mapping (Full Duration <-> Zoomed Canvas X)
+    # ------------------------------------------------------------------
+
+    def _effective_duration(self) -> float:
+        if self.duration_sec > 1e-4:
+            return float(self.duration_sec)
+        if self.total_frames > 1:
+            return max(1e-3, (self.total_frames - 1) / 30.0)
+        return 0.0
+
+    def view_span_sec(self) -> float:
+        dur = self._effective_duration()
+        if dur <= 0.0:
+            return 0.0
+        return dur / max(self.MIN_ZOOM, float(self.zoom_factor))
+
+    def view_end_sec(self) -> float:
+        dur = self._effective_duration()
+        return min(dur, self.view_start_sec + self.view_span_sec())
+
+    def _clamp_view_start(self, start_sec: float) -> float:
+        dur = self._effective_duration()
+        span = self.view_span_sec()
+        return max(0.0, min(max(0.0, dur - span), float(start_sec)))
+
+    def time_to_x(self, t_sec: float) -> float:
+        pad = self.TRACK_PAD
+        usable = max(1.0, float(self.width()) - 2.0 * pad)
+        span = max(1e-6, self.view_span_sec())
+        return pad + ((float(t_sec) - self.view_start_sec) / span) * usable
+
+    def x_to_time(self, x_px: float) -> float:
+        dur = self._effective_duration()
+        if dur <= 0.0:
+            return 0.0
+        pad = self.TRACK_PAD
+        usable = max(1.0, float(self.width()) - 2.0 * pad)
+        frac = (float(x_px) - pad) / usable
+        t = self.view_start_sec + frac * self.view_span_sec()
+        return max(0.0, min(dur, t))
+
+    def _frame_to_time(self, idx: int) -> float:
+        dur = self._effective_duration()
+        if self.total_frames <= 1 or dur <= 0.0:
+            return 0.0
+        return (max(0, min(self.total_frames - 1, int(idx))) / float(self.total_frames - 1)) * dur
+
+    def _time_to_frame(self, t_sec: float) -> int:
+        dur = self._effective_duration()
+        if self.total_frames <= 1 or dur <= 1e-6:
             return 0
-        pad = 10.0
-        usable = max(1.0, self.width() - 2.0 * pad)
-        frac = max(0.0, min(1.0, (x - pad) / usable))
+        frac = max(0.0, min(1.0, float(t_sec) / dur))
         return int(round(frac * (self.total_frames - 1)))
 
+    def _x_to_frame(self, x: float) -> int:
+        return self._time_to_frame(self.x_to_time(x))
+
+    # ------------------------------------------------------------------
+    # Zoom, Pan & Auto-Scroll
+    # ------------------------------------------------------------------
+
+    def _emit_view_changed(self) -> None:
+        self.view_changed.emit(float(self.zoom_factor), float(self.view_start_sec), float(self.view_end_sec()))
+
+    def set_zoom(self, new_zoom: float, anchor_sec: float | None = None) -> None:
+        dur = self._effective_duration()
+        z = max(self.MIN_ZOOM, min(self.MAX_ZOOM, float(new_zoom)))
+        if dur <= 1e-6:
+            self.zoom_factor = 1.0
+            self.view_start_sec = 0.0
+            self._emit_view_changed()
+            self.update()
+            return
+
+        old_span = max(1e-6, self.view_span_sec())
+        if anchor_sec is None:
+            if self.view_start_sec <= self.current_pts <= self.view_start_sec + old_span:
+                anchor = float(self.current_pts)
+            else:
+                anchor = self.view_start_sec + 0.5 * old_span
+        else:
+            anchor = max(0.0, min(dur, float(anchor_sec)))
+
+        rel = max(0.0, min(1.0, (anchor - self.view_start_sec) / old_span))
+        self.zoom_factor = z
+        new_span = dur / z
+        self.view_start_sec = self._clamp_view_start(anchor - rel * new_span)
+        self._emit_view_changed()
+        self.update()
+
+    def zoom_by(self, factor: float, anchor_sec: float | None = None) -> None:
+        self.set_zoom(self.zoom_factor * float(factor), anchor_sec=anchor_sec)
+
+    def reset_zoom(self) -> None:
+        self.zoom_factor = 1.0
+        self.view_start_sec = 0.0
+        self._emit_view_changed()
+        self.update()
+
+    def set_view_start(self, start_sec: float) -> None:
+        clamped = self._clamp_view_start(start_sec)
+        if abs(clamped - self.view_start_sec) > 1e-6:
+            self.view_start_sec = clamped
+            self._emit_view_changed()
+            self.update()
+
+    def pan_by_sec(self, delta_sec: float) -> None:
+        self.set_view_start(self.view_start_sec + float(delta_sec))
+
+    def ensure_time_visible(self, t_sec: float, playing: bool = False) -> None:
+        if self.zoom_factor <= 1.0 + 1e-4 or self._drag_mode in ("pan", "edge"):
+            return
+        span = self.view_span_sec()
+        if span <= 1e-6:
+            return
+        t = float(t_sec)
+        right_margin = 0.05 * span if playing else 0.02 * span
+        if t < self.view_start_sec or t > self.view_start_sec + span - right_margin:
+            lead = 0.15 if playing else 0.50
+            self.set_view_start(t - lead * span)
+
+    # ------------------------------------------------------------------
+    # Segment Edge Hit-Testing & Pointer Interaction
+    # ------------------------------------------------------------------
+
+    def hit_test_segment_edge(self, x_px: float) -> tuple[str, str] | None:
+        """Return (seg_id, 'start'|'end') for nearest enabled segment boundary within ±6px."""
+        dur = self._effective_duration()
+        if not self.segments or dur <= 1e-4:
+            return None
+        span = self.view_span_sec()
+        lo_t = self.view_start_sec - 0.02 * span
+        hi_t = self.view_end_sec() + 0.02 * span
+
+        best: tuple[str, str] | None = None
+        best_dist = self.EDGE_HIT_TOL_PX + 1e-6
+        best_pref = 2
+
+        for seg in self.segments:
+            if not seg.enabled:
+                continue
+            for edge, t_val in (("start", seg.start_sec), ("end", seg.end_sec)):
+                if t_val < lo_t or t_val > hi_t:
+                    continue
+                ex = self.time_to_x(t_val)
+                dist = abs(float(x_px) - ex)
+                if dist <= self.EDGE_HIT_TOL_PX:
+                    # Touching enabled edges: left side grabs prev end, right side grabs next start
+                    pref = 0 if ((x_px <= ex and edge == "end") or (x_px > ex and edge == "start")) else 1
+                    if dist < best_dist - 1e-3 or (abs(dist - best_dist) <= 1e-3 and pref < best_pref):
+                        best_dist = dist
+                        best_pref = pref
+                        best = (seg.seg_id, edge)
+        return best
+
+    def _find_edge_sec(self, seg_id: str, edge: str) -> float:
+        for seg in self.segments:
+            if seg.seg_id == seg_id:
+                return float(seg.start_sec if edge == "start" else seg.end_sec)
+        return 0.0
+
+    def _sync_hover_cursor(self, x_px: float) -> None:
+        hit = self.hit_test_segment_edge(x_px) if self.total_frames > 0 else None
+        if hit != self._hover_edge:
+            self._hover_edge = hit
+            self.update()
+        self.setCursor(
+            Qt.CursorShape.SizeHorCursor if hit is not None else Qt.CursorShape.PointingHandCursor
+        )
+
+    def wheelEvent(self, event: QWheelEvent) -> None:
+        if self.total_frames <= 1:
+            event.ignore()
+            return
+        mods = event.modifiers()
+        dy = event.angleDelta().y()
+        dx = event.angleDelta().x()
+        if mods & Qt.KeyboardModifier.ControlModifier:
+            if dy != 0:
+                factor = 1.25 if dy > 0 else (1.0 / 1.25)
+                anchor = self.x_to_time(event.position().x())
+                self.zoom_by(factor, anchor_sec=anchor)
+                event.accept()
+                return
+        if (mods & Qt.KeyboardModifier.ShiftModifier) or dx != 0:
+            if self.zoom_factor > 1.0 + 1e-4:
+                raw = dx if dx != 0 else dy
+                if raw != 0:
+                    step = (-0.12 if raw > 0 else 0.12) * self.view_span_sec()
+                    self.pan_by_sec(step)
+                    event.accept()
+                    return
+        event.ignore()
+
     def mousePressEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.MiddleButton and self.zoom_factor > 1.0 + 1e-4:
+            self._drag_mode = "pan"
+            self._pan_start_x = float(event.position().x())
+            self._pan_start_view_sec = self.view_start_sec
+            self.setCursor(Qt.CursorShape.ClosedHandCursor)
+            event.accept()
+            return
+
         if event.button() == Qt.MouseButton.LeftButton and self.total_frames > 0:
-            self._dragging = True
-            self.frame_seeked.emit(self._x_to_frame(event.position().x()))
+            x = float(event.position().x())
+            hit = self.hit_test_segment_edge(x)
+            if hit is not None:
+                seg_id, edge = hit
+                init_sec = self._find_edge_sec(seg_id, edge)
+                self._drag_mode = "edge"
+                self._drag_edge = hit
+                self._drag_edge_initial_sec = init_sec
+                self._drag_edge_last_sec = init_sec
+                self._drag_edge_changed = False
+                self.setCursor(Qt.CursorShape.SizeHorCursor)
+                self.update()
+                event.accept()
+                return
+
+            self._drag_mode = "seek"
+            self.frame_seeked.emit(self._x_to_frame(x))
+            event.accept()
+            return
+
+        super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
-        if self._dragging and self.total_frames > 0:
-            self.frame_seeked.emit(self._x_to_frame(event.position().x()))
+        x = float(event.position().x())
+        if self._drag_mode == "pan":
+            usable = max(1.0, float(self.width()) - 2.0 * self.TRACK_PAD)
+            dx = x - self._pan_start_x
+            delta_t = -(dx / usable) * self.view_span_sec()
+            self.set_view_start(self._pan_start_view_sec + delta_t)
+            event.accept()
+            return
+
+        if self._drag_mode == "edge" and self._drag_edge is not None:
+            seg_id, edge = self._drag_edge
+            new_t = self.x_to_time(x)
+            self._drag_edge_last_sec = new_t
+            if abs(new_t - self._drag_edge_initial_sec) > 1e-4 or self._drag_edge_changed:
+                self._drag_edge_changed = True
+                self.segment_edge_previewed.emit(seg_id, edge, new_t)
+            event.accept()
+            return
+
+        if self._drag_mode == "seek" and self.total_frames > 0:
+            self.frame_seeked.emit(self._x_to_frame(x))
+            event.accept()
+            return
+
+        self._sync_hover_cursor(x)
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
-        self._dragging = False
+        if self._drag_mode == "edge" and self._drag_edge is not None:
+            seg_id, edge = self._drag_edge
+            changed = self._drag_edge_changed
+            final_t = self._drag_edge_last_sec
+            self._drag_mode = ""
+            self._drag_edge = None
+            self._drag_edge_changed = False
+            self._sync_hover_cursor(float(event.position().x()))
+            self.update()
+            if changed:
+                self.segment_edge_committed.emit(seg_id, edge, final_t)
+            event.accept()
+            return
+
+        if self._drag_mode in ("pan", "seek"):
+            self._drag_mode = ""
+            self._sync_hover_cursor(float(event.position().x()))
+            event.accept()
+            return
+
+        super().mouseReleaseEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        if not self._drag_mode and self._hover_edge is not None:
+            self._hover_edge = None
+            self.update()
+        super().leaveEvent(event)
+
+    # ------------------------------------------------------------------
+    # Painting
+    # ------------------------------------------------------------------
 
     def paintEvent(self, event) -> None:
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
 
-        pad = 10
+        pad = int(self.TRACK_PAD)
         w = max(4, self.width() - pad * 2)
-        cy = self.height() // 2
-        track_h = 12
+        cy = self.height() // 2 + 2
+        track_h = 28
         y0 = cy - track_h // 2
+        dur = self._effective_duration()
+        track_rect = QRectF(float(pad), float(y0), float(w), float(track_h))
 
-        # Base groove
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QColor("#1E2330"))
-        p.drawRoundedRect(pad, y0, w, track_h, 4, 4)
+        # 1) Base groove
+        p.setPen(QPen(QColor("#293040"), 1.0))
+        p.setBrush(QColor("#151923"))
+        p.drawRoundedRect(track_rect, 4, 4)
 
-        if self.total_frames <= 1:
+        if self.total_frames <= 1 or dur <= 1e-6:
             return
 
-        denom = float(self.total_frames - 1)
-        cur_x = pad + int(round((self.current_frame / denom) * w))
+        cur_t = self.current_pts if self.current_pts > 0.0 else self._frame_to_time(self.current_frame)
+        cur_x = self.time_to_x(cur_t)
 
-        # Segment-aware painting (enabled deep-blue blocks, hatched slate skipped blocks)
+        # Clip layers strictly inside track groove
+        p.save()
+        p.setClipRect(QRectF(float(pad), float(y0 - 3), float(w), float(track_h + 6)))
+
+        # 2) Segment blocks (or legacy single-groove fill)
+        enabled_x_spans: list[tuple[float, float]] = []
         if self.segments and self.duration_sec > 1e-4:
-            dur = self.duration_sec
             active_idx = -1
             for i, seg in enumerate(self.segments):
-                if seg.start_sec - 1e-4 <= self.current_pts <= seg.end_sec + 1e-4:
+                if seg.start_sec - 1e-4 <= cur_t <= seg.end_sec + 1e-4:
                     active_idx = i
                     break
 
             for i, seg in enumerate(self.segments):
-                x0 = pad + int(round((max(0.0, min(dur, seg.start_sec)) / dur) * w))
-                x1 = pad + int(round((max(0.0, min(dur, seg.end_sec)) / dur) * w))
-                seg_w = max(2, x1 - x0)
+                x0f = self.time_to_x(seg.start_sec)
+                x1f = self.time_to_x(seg.end_sec)
+                if seg.enabled:
+                    enabled_x_spans.append((x0f, x1f))
+                if x1f < pad - 2 or x0f > pad + w + 2:
+                    continue
+                rx0 = max(float(pad), x0f)
+                rx1 = min(float(pad + w), x1f)
+                seg_w = max(2.0, rx1 - rx0)
+                seg_rect = QRectF(rx0, float(y0), seg_w, float(track_h))
+
                 if seg.enabled:
                     p.setPen(Qt.PenStyle.NoPen)
-                    p.setBrush(QColor("#1D3557"))
-                    p.drawRoundedRect(x0, y0, seg_w, track_h, 3, 3)
-                    # Played progress highlight strictly inside enabled spans
-                    if cur_x > x0:
-                        prog_w = max(2, min(x1, cur_x) - x0)
-                        p.setBrush(QColor("#3B82F6"))
-                        p.drawRoundedRect(x0, y0, prog_w, track_h, 3, 3)
+                    p.setBrush(QColor("#182C49"))
+                    p.drawRoundedRect(seg_rect, 3, 3)
+                    # Subtle played tint keeps waveform overlay readable
+                    if cur_x > rx0:
+                        prog_w = max(2.0, min(rx1, cur_x) - rx0)
+                        p.setBrush(QColor(59, 130, 246, 85))
+                        p.drawRoundedRect(QRectF(rx0, float(y0), prog_w, float(track_h)), 3, 3)
                     if i == active_idx and len(self.segments) > 1:
-                        p.setPen(QPen(QColor("#93C5FD"), 1.0))
+                        p.setPen(QPen(QColor("#60A5FA"), 1.0))
                         p.setBrush(Qt.BrushStyle.NoBrush)
-                        p.drawRoundedRect(x0, y0, seg_w, track_h, 3, 3)
+                        p.drawRoundedRect(seg_rect.adjusted(0.5, 0.5, -0.5, -0.5), 3, 3)
                 else:
                     p.setPen(Qt.PenStyle.NoPen)
-                    p.setBrush(QColor("#171B24"))
-                    p.drawRoundedRect(x0, y0, seg_w, track_h, 3, 3)
-                    p.setBrush(QBrush(QColor(100, 116, 139, 95), Qt.BrushStyle.BDiagPattern))
-                    p.drawRoundedRect(x0, y0, seg_w, track_h, 3, 3)
+                    p.setBrush(QColor("#13161E"))
+                    p.drawRoundedRect(seg_rect, 3, 3)
+                    p.setBrush(QBrush(QColor(100, 116, 139, 80), Qt.BrushStyle.BDiagPattern))
+                    p.drawRoundedRect(seg_rect, 3, 3)
                     if i == active_idx:
                         p.setPen(QPen(QColor("#94A3B8"), 1.0))
                         p.setBrush(Qt.BrushStyle.NoBrush)
-                        p.drawRoundedRect(x0, y0, seg_w, track_h, 3, 3)
-
-            # Crisp cut divider lines between adjacent segments
-            if len(self.segments) > 1:
-                p.setPen(QPen(QColor("#E4E4E7"), 1.5))
-                for seg in self.segments[:-1]:
-                    dx = pad + int(round((max(0.0, min(dur, seg.end_sec)) / dur) * w))
-                    p.drawLine(dx, y0 - 3, dx, y0 + track_h + 3)
+                        p.drawRoundedRect(seg_rect.adjusted(0.5, 0.5, -0.5, -0.5), 3, 3)
         else:
-            # Played progress fill (legacy single-groove rendering)
-            p.setBrush(QColor("#3B82F6"))
-            p.drawRoundedRect(pad, y0, max(2, cur_x - pad), track_h, 4, 4)
+            enabled_x_spans.append((float(pad), float(pad + w)))
+            if cur_x > pad:
+                fill_w = max(2.0, min(float(pad + w), cur_x) - float(pad))
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(QColor(59, 130, 246, 85))
+                p.drawRoundedRect(QRectF(float(pad), float(y0), fill_w, float(track_h)), 4, 4)
 
-        # Red occlusion warning spans
+        # 3) Audio Waveform Overlay (translucent peak + RMS core)
+        wf = self.waveform
+        if wf is not None and wf.num_bins > 0 and wf.duration_sec > 1e-4:
+            p.setPen(QPen(QColor(148, 163, 184, 38), 1.0))
+            p.drawLine(QPointF(float(pad), float(cy)), QPointF(float(pad + w), float(cy)))
+
+            gain = min(2.2, 1.0 / max(0.25, wf.global_peak))
+            half_h = float(track_h) * 0.5 - 3.0
+            n_bins = wf.num_bins
+            wf_dur = wf.duration_sec
+            view_span = max(1e-6, self.view_span_sec())
+            usable_f = float(max(1, w))
+            view_s = self.view_start_sec
+            p_max_arr = wf.peaks_max
+            p_min_arr = wf.peaks_min
+            rms_arr = wf.rms
+
+            pen_en_peak = QPen(QColor(96, 165, 250, 145), 1.0)
+            pen_en_rms = QPen(QColor(186, 230, 253, 210), 1.0)
+            pen_dis_peak = QPen(QColor(100, 116, 139, 58), 1.0)
+            pen_dis_rms = QPen(QColor(100, 116, 139, 80), 1.0)
+
+            span_idx = 0
+            n_spans = len(enabled_x_spans)
+
+            for px in range(pad, pad + w):
+                rel0 = (px - pad) / usable_f
+                rel1 = (px + 1 - pad) / usable_f
+                t0 = view_s + rel0 * view_span
+                t1 = view_s + rel1 * view_span
+                if t1 < 0.0 or t0 > wf_dur:
+                    continue
+                i0 = max(0, min(n_bins - 1, int((t0 / wf_dur) * n_bins)))
+                i1 = max(i0 + 1, min(n_bins, int((t1 / wf_dur) * n_bins) + 1))
+
+                pk_hi = float(p_max_arr[i0:i1].max())
+                pk_lo = float(abs(p_min_arr[i0:i1].min()))
+                if pk_hi <= 1e-4 and pk_lo <= 1e-4:
+                    continue
+                rv = float(rms_arr[i0:i1].max())
+
+                mid_x = float(px) + 0.5
+                while span_idx < n_spans and enabled_x_spans[span_idx][1] < mid_x:
+                    span_idx += 1
+                is_enabled_col = (
+                    span_idx < n_spans
+                    and enabled_x_spans[span_idx][0] <= mid_x <= enabled_x_spans[span_idx][1]
+                )
+
+                top_y = float(cy) - min(1.0, pk_hi * gain) * half_h
+                bot_y = float(cy) + min(1.0, pk_lo * gain) * half_h
+                p.setPen(pen_en_peak if is_enabled_col else pen_dis_peak)
+                p.drawLine(QPointF(mid_x, top_y), QPointF(mid_x, bot_y))
+
+                if rv > 1e-4:
+                    rh = min(1.0, rv * gain) * half_h
+                    p.setPen(pen_en_rms if is_enabled_col else pen_dis_rms)
+                    p.drawLine(QPointF(mid_x, float(cy) - rh), QPointF(mid_x, float(cy) + rh))
+
+        # 4) Red occlusion warning spans (translucent body + crisp top/bottom bars so waveform stays visible)
         p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QColor(239, 68, 68, 225))
         for warn in self.warnings:
-            x0 = pad + int(round((warn.start_frame / denom) * w))
-            x1 = pad + int(round((warn.end_frame / denom) * w))
-            span_w = max(4, x1 - x0)
-            p.drawRect(x0, y0 - 3, span_w, track_h + 6)
+            wx0 = self.time_to_x(self._frame_to_time(warn.start_frame))
+            wx1 = self.time_to_x(self._frame_to_time(warn.end_frame))
+            if wx1 < pad - 2 or wx0 > pad + w + 2:
+                continue
+            span_w = max(4.0, wx1 - wx0)
+            p.setBrush(QColor(239, 68, 68, 68))
+            p.drawRect(QRectF(wx0, float(y0), span_w, float(track_h)))
+            p.setBrush(QColor(239, 68, 68, 225))
+            p.drawRect(QRectF(wx0, float(y0 - 2), span_w, 3.0))
+            p.drawRect(QRectF(wx0, float(y0 + track_h - 1), span_w, 3.0))
 
-        # Green manual re-lock markers
-        p.setPen(QPen(QColor("#22C55E"), 2))
+        # 5) Green manual re-lock markers
+        p.setPen(QPen(QColor("#22C55E"), 2.0))
         for m_idx in self.manual_frames:
-            mx = pad + int(round((m_idx / denom) * w))
-            p.drawLine(mx, y0 - 4, mx, y0 + track_h + 4)
+            mx = self.time_to_x(self._frame_to_time(m_idx))
+            if pad - 2 <= mx <= pad + w + 2:
+                p.drawLine(QPointF(mx, float(y0 - 3)), QPointF(mx, float(y0 + track_h + 3)))
 
-        # Precision NLE playhead: slim vertical line + inverted top triangle pointer
-        fx = float(cur_x)
-        line_top = float(y0 - 2)
-        line_bot = float(y0 + track_h + 5)
-        p.setPen(QPen(QColor(14, 16, 21, 185), 3.6))
-        p.drawLine(QPointF(fx, line_top), QPointF(fx, line_bot))
-        p.setPen(QPen(QColor("#F8FAFC"), 1.8))
-        p.drawLine(QPointF(fx, line_top), QPointF(fx, line_bot))
+        # 6) Cut dividers & interactive edge trim handles
+        if self.segments and self.duration_sec > 1e-4:
+            if len(self.segments) > 1:
+                p.setPen(QPen(QColor("#E4E4E7"), 1.4))
+                for seg in self.segments[:-1]:
+                    dx = self.time_to_x(seg.end_sec)
+                    if pad - 2 <= dx <= pad + w + 2:
+                        p.drawLine(QPointF(dx, float(y0 - 2)), QPointF(dx, float(y0 + track_h + 2)))
 
-        head = QPolygonF(
-            [
-                QPointF(fx - 5.0, float(y0 - 8)),
-                QPointF(fx + 5.0, float(y0 - 8)),
-                QPointF(fx + 5.0, float(y0 - 4)),
-                QPointF(fx, float(y0 + 1)),
-                QPointF(fx - 5.0, float(y0 - 4)),
-            ]
-        )
-        p.setPen(QPen(QColor("#F8FAFC"), 1.0))
-        p.setBrush(QColor("#60A5FA"))
-        p.drawPolygon(head)
+            active_edge = self._drag_edge or self._hover_edge
+            if active_edge is not None:
+                a_sid, a_edge = active_edge
+                edge_t = self._find_edge_sec(a_sid, a_edge)
+                ex = self.time_to_x(edge_t)
+                if pad - 4 <= ex <= pad + w + 4:
+                    is_dragging = self._drag_edge is not None
+                    col = QColor("#FFFFFF") if is_dragging else QColor("#93C5FD")
+                    p.setPen(QPen(col, 3.0))
+                    p.drawLine(QPointF(ex, float(y0 - 3)), QPointF(ex, float(y0 + track_h + 3)))
+                    p.setPen(Qt.PenStyle.NoPen)
+                    p.setBrush(col)
+                    p.drawRoundedRect(QRectF(ex - 2.5, float(cy - 6), 5.0, 12.0), 2, 2)
+
+        p.restore()
+
+        # 7) Precision NLE playhead (unclipped vertically for crisp top triangle pointer)
+        if pad - 4 <= cur_x <= pad + w + 4:
+            fx = float(cur_x)
+            line_top = float(y0 - 2)
+            line_bot = float(y0 + track_h + 4)
+            p.setPen(QPen(QColor(14, 16, 21, 185), 3.6))
+            p.drawLine(QPointF(fx, line_top), QPointF(fx, line_bot))
+            p.setPen(QPen(QColor("#F8FAFC"), 1.8))
+            p.drawLine(QPointF(fx, line_top), QPointF(fx, line_bot))
+
+            head = QPolygonF(
+                [
+                    QPointF(fx - 5.0, float(y0 - 8)),
+                    QPointF(fx + 5.0, float(y0 - 8)),
+                    QPointF(fx + 5.0, float(y0 - 4)),
+                    QPointF(fx, float(y0 + 1)),
+                    QPointF(fx - 5.0, float(y0 - 4)),
+                ]
+            )
+            p.setPen(QPen(QColor("#F8FAFC"), 1.0))
+            p.setBrush(QColor("#60A5FA"))
+            p.drawPolygon(head)
 
 
 class TimelineBar(QFrame):
-    """Bottom transport bar with Play/Pause, arrow stepping, compact trim controls, issue jump, and Quick Re-Lock."""
+    """Bottom transport bar with waveform scrubber, zoom/pan, trim controls, issue jump, and Quick Re-Lock."""
+
+    _SCROLL_SCALE = 10000
 
     play_toggled = Signal()
     step_requested = Signal(int)  # -1 or +1
@@ -198,6 +607,8 @@ class TimelineBar(QFrame):
     set_out_requested = Signal()
     split_requested = Signal()
     toggle_segment_requested = Signal()
+    segment_edge_previewed = Signal(str, str, float)
+    segment_edge_committed = Signal(str, str, float)
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
@@ -217,11 +628,21 @@ class TimelineBar(QFrame):
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
         root.setContentsMargins(10, 6, 10, 8)
-        root.setSpacing(6)
+        root.setSpacing(5)
 
         self.scrubber = TimelineScrubber()
         self.scrubber.frame_seeked.connect(self.frame_seeked)
+        self.scrubber.segment_edge_previewed.connect(self.segment_edge_previewed)
+        self.scrubber.segment_edge_committed.connect(self.segment_edge_committed)
+        self.scrubber.view_changed.connect(self._on_scrubber_view_changed)
         root.addWidget(self.scrubber)
+
+        self.hscroll = QScrollBar(Qt.Orientation.Horizontal)
+        self.hscroll.setFixedHeight(10)
+        self.hscroll.setRange(0, 0)
+        self.hscroll.valueChanged.connect(self._on_hscroll_changed)
+        self.hscroll.hide()
+        root.addWidget(self.hscroll)
 
         ctrl = QHBoxLayout()
         ctrl.setSpacing(6)
@@ -273,6 +694,31 @@ class TimelineBar(QFrame):
         self.btn_toggle_seg.clicked.connect(self.toggle_segment_requested)
         ctrl.addWidget(self.btn_toggle_seg)
 
+        # Compact timeline zoom controls: [-] [100%] [+]
+        sep_z = QFrame()
+        sep_z.setFrameShape(QFrame.Shape.VLine)
+        sep_z.setStyleSheet("color: #293040;")
+        ctrl.addWidget(sep_z)
+
+        self.btn_zoom_out = QPushButton("-")
+        self.btn_zoom_out.setFixedSize(24, 24)
+        self.btn_zoom_out.setStyleSheet("padding: 0;")
+        self.btn_zoom_out.clicked.connect(self.zoom_out)
+        ctrl.addWidget(self.btn_zoom_out)
+
+        self.btn_zoom_reset = QPushButton("100%")
+        self.btn_zoom_reset.setMinimumWidth(48)
+        self.btn_zoom_reset.setFixedHeight(24)
+        self.btn_zoom_reset.setStyleSheet("padding: 0 6px; font-size: 11px; font-weight: 600;")
+        self.btn_zoom_reset.clicked.connect(self.reset_zoom)
+        ctrl.addWidget(self.btn_zoom_reset)
+
+        self.btn_zoom_in = QPushButton("+")
+        self.btn_zoom_in.setFixedSize(24, 24)
+        self.btn_zoom_in.setStyleSheet("padding: 0;")
+        self.btn_zoom_in.clicked.connect(self.zoom_in)
+        ctrl.addWidget(self.btn_zoom_in)
+
         ctrl.addStretch(1)
 
         self.lbl_issues = QLabel("Issues: 0")
@@ -295,6 +741,59 @@ class TimelineBar(QFrame):
         root.addLayout(ctrl)
         self.set_enabled_controls(False)
 
+    # ------------------------------------------------------------------
+    # Zoom, Waveform & Scrollbar Sync
+    # ------------------------------------------------------------------
+
+    def set_waveform(self, waveform: AudioWaveformData | None) -> None:
+        self.scrubber.set_waveform(waveform)
+
+    def zoom_in(self) -> None:
+        self.scrubber.zoom_by(1.5)
+
+    def zoom_out(self) -> None:
+        self.scrubber.zoom_by(1.0 / 1.5)
+
+    def reset_zoom(self) -> None:
+        self.scrubber.reset_zoom()
+
+    def ensure_time_visible(self, t_sec: float, playing: bool = False) -> None:
+        self.scrubber.ensure_time_visible(t_sec, playing=playing)
+
+    def _on_scrubber_view_changed(self, zoom: float, view_start: float, _view_end: float) -> None:
+        pct = int(round(zoom * 100.0))
+        self.btn_zoom_reset.setText(tr("timeline.zoom_reset", pct=pct))
+        dur = self.scrubber._effective_duration()
+        if zoom <= 1.0 + 1e-4 or dur <= 1e-6:
+            self.hscroll.blockSignals(True)
+            self.hscroll.setRange(0, 0)
+            self.hscroll.setValue(0)
+            self.hscroll.blockSignals(False)
+            self.hscroll.hide()
+            return
+        page = max(1, int(round(self._SCROLL_SCALE / zoom)))
+        max_val = max(0, self._SCROLL_SCALE - page)
+        val = int(round((view_start / dur) * self._SCROLL_SCALE))
+        val = max(0, min(max_val, val))
+        self.hscroll.blockSignals(True)
+        self.hscroll.setPageStep(page)
+        self.hscroll.setSingleStep(max(1, page // 10))
+        self.hscroll.setRange(0, max_val)
+        self.hscroll.setValue(val)
+        self.hscroll.blockSignals(False)
+        self.hscroll.show()
+
+    def _on_hscroll_changed(self, value: int) -> None:
+        dur = self.scrubber._effective_duration()
+        if dur <= 1e-6 or self.scrubber.zoom_factor <= 1.0 + 1e-4:
+            return
+        new_start = (float(value) / float(self._SCROLL_SCALE)) * dur
+        self.scrubber.set_view_start(new_start)
+
+    # ------------------------------------------------------------------
+    # State Sync
+    # ------------------------------------------------------------------
+
     def set_enabled_controls(self, enabled: bool) -> None:
         for w in (
             self.btn_prev_frame,
@@ -304,6 +803,9 @@ class TimelineBar(QFrame):
             self.btn_set_out,
             self.btn_split,
             self.btn_toggle_seg,
+            self.btn_zoom_out,
+            self.btn_zoom_reset,
+            self.btn_zoom_in,
             self.btn_prev_issue,
             self.btn_next_issue,
             self.btn_relock,
@@ -358,6 +860,8 @@ class TimelineBar(QFrame):
         else:
             self._warnings = []
             manual = []
+        if self._segment_plan is None and self._total_frames > 1:
+            self.scrubber.duration_sec = (self._total_frames - 1) / max(1e-3, self._fps)
         self.scrubber.set_track_data(self._total_frames, self._warnings, manual)
         n_warn = len(self._warnings)
         self.lbl_issues.setText(tr("timeline.red_markers", n=n_warn))
@@ -397,6 +901,16 @@ class TimelineBar(QFrame):
         self.btn_split.setToolTip(tip("timeline.split"))
         self.btn_toggle_seg.setToolTip(tip("timeline.toggle_seg"))
         self._refresh_toggle_seg_button()
+
+        self.btn_zoom_out.setText(tr("timeline.zoom_out"))
+        self.btn_zoom_out.setToolTip(tip("timeline.zoom_out"))
+        self.btn_zoom_reset.setText(
+            tr("timeline.zoom_reset", pct=int(round(self.scrubber.zoom_factor * 100.0)))
+        )
+        self.btn_zoom_reset.setToolTip(tip("timeline.zoom_reset"))
+        self.btn_zoom_in.setText(tr("timeline.zoom_in"))
+        self.btn_zoom_in.setToolTip(tip("timeline.zoom_in"))
+
         self.btn_prev_issue.setText(tr("timeline.prev_issue"))
         self.btn_next_issue.setText(tr("timeline.next_issue"))
         self.btn_relock.setText(tr("timeline.relock"))

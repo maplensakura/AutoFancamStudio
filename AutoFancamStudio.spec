@@ -1,5 +1,5 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""PyInstaller --onedir --windowed spec for AutoFancam Studio v2.0.0."""
+"""PyInstaller --onedir --windowed spec for AutoFancam Studio v3.0.0."""
 
 from pathlib import Path
 from PyInstaller.utils.hooks import (
@@ -28,6 +28,7 @@ hiddenimports = [
     "core.scopes",
     "core.segments",
     "core.smart_cut",
+    "core.waveform",
     "core.watermark",
     "core.exporter",
     "core.preview_player",
@@ -158,5 +159,5 @@ coll = COLLECT(
     strip=False,
     upx=False,
     upx_exclude=[],
-    name="AutoFancamStudio_v2.0.0",
+    name="AutoFancamStudio_v3.0.0",
 )

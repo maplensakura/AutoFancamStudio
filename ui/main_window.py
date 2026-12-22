@@ -105,6 +105,7 @@ from ui.target_picker_dialog import TargetPickerDialog
 from ui.timeline_bar import TimelineBar
 from ui.undo_manager import StudioUndoManager
 from ui.workers import (
+    AudioWaveformWorker,
     EncoderProbeWorker,
     ExportWorker,
     KeyframeExtractWorker,
@@ -154,6 +155,7 @@ class MainWindow(QMainWindow):
         self._relock_worker: RelockTrackWorker | None = None
         self._probe_worker: EncoderProbeWorker | None = None
         self._proxy_worker: PreviewProxyWorker | None = None
+        self._waveform_worker: AudioWaveformWorker | None = None
         self._preview_proxy_path: str | None = None
         self._preview_proxy_enabled: bool = False
         self._encoder_caps: dict[str, bool] | None = None
@@ -470,6 +472,7 @@ class MainWindow(QMainWindow):
         # Trim tab bindings
         self.inspector.segment_enable_toggled.connect(self._on_segment_enable_toggled)
         self.inspector.segment_label_changed.connect(self._on_segment_label_changed)
+        self.inspector.segment_bounds_changed.connect(self._on_inspector_segment_bounds_changed)
         self.inspector.segment_jump_requested.connect(self._on_segment_jump_requested)
         self.inspector.segment_reset_requested.connect(self._on_segment_reset_requested)
         self.inspector.transition_changed.connect(self._on_transition_changed)
@@ -491,6 +494,8 @@ class MainWindow(QMainWindow):
         self.timeline.set_out_requested.connect(self._on_trim_set_out)
         self.timeline.split_requested.connect(self._on_trim_split)
         self.timeline.toggle_segment_requested.connect(self._on_trim_toggle_current_segment)
+        self.timeline.segment_edge_previewed.connect(self._on_segment_edge_previewed)
+        self.timeline.segment_edge_committed.connect(self._on_segment_edge_committed)
 
     def _on_language_changed(self) -> None:
         lang = str(self.combo_language.currentData() or "")
@@ -636,6 +641,7 @@ class MainWindow(QMainWindow):
             return
 
         self._stop_playback()
+        self._stop_waveform_worker()
         if self._relock_worker is not None:
             self._relock_worker.request_cancel()
             self._relock_worker.wait()
@@ -673,8 +679,10 @@ class MainWindow(QMainWindow):
         self.preview.set_proxy_state("idle")
         self.preview.set_audio_available(bool(meta.has_audio))
         self.timeline.set_track_result(None, meta.frame_count_estimate, meta.fps)
+        self.timeline.reset_zoom()
         self.inspector.set_smart_cut_suggestion(None, has_track=False)
         self._sync_segment_ui()
+        self._start_waveform_worker(self.video_path, meta.duration, bool(meta.has_audio))
         self._refresh_smart_recommendation(apply_now=self.inspector.chk_auto_apply_rec.isChecked())
         self._sync_export_context()
         self._undo_mgr.reset(self._capture_undo_state())
@@ -764,6 +772,108 @@ class MainWindow(QMainWindow):
             self.preview.show_warning_toast(tr("toast.trim_keep_one"), duration_ms=2600)
             return
         self._apply_trim_mutation(changed, "trim_seg_enable")
+
+    def _stop_waveform_worker(self) -> None:
+        if self._waveform_worker is not None:
+            self._waveform_worker.request_cancel()
+            self._waveform_worker.wait(3000)
+            self._waveform_worker = None
+
+    def _start_waveform_worker(self, video_path: str, duration_sec: float, has_audio: bool) -> None:
+        self._stop_waveform_worker()
+        self.timeline.set_waveform(None)
+        if not has_audio:
+            return
+        self._waveform_worker = AudioWaveformWorker(
+            video_path=video_path,
+            duration_sec=duration_sec,
+            target_bins=3000,
+            sample_rate=2000,
+            parent=self,
+        )
+        self._waveform_worker.finished_ok.connect(self._on_waveform_ready)
+        self._waveform_worker.start()
+
+    def _on_waveform_ready(self, video_path: str, data: object) -> None:
+        if self.sender() is self._waveform_worker:
+            self._waveform_worker = None
+        if self.video_path == video_path:
+            self.timeline.set_waveform(data)  # type: ignore[arg-type]
+
+    def _on_segment_edge_previewed(self, seg_id: str, edge: str, new_sec: float) -> None:
+        if self.segment_plan is None or self.video_meta is None:
+            return
+        if self._is_playing:
+            self._stop_playback()
+        changed = self.segment_plan.adjust_segment_bounds(
+            seg_id,
+            new_start=new_sec if edge == "start" else None,
+            new_end=new_sec if edge == "end" else None,
+        )
+        idx = self.segment_plan.segment_index_by_id(seg_id)
+        if idx >= 0:
+            seg = self.segment_plan.segments[idx]
+            actual_sec = seg.start_sec if edge == "start" else seg.end_sec
+        else:
+            actual_sec = new_sec
+        if changed:
+            self._clear_preview_transition_state()
+            self._sync_segment_ui()
+            self._sync_export_context()
+        self.seek_to_frame(self._match_frame_index_for_pts(actual_sec))
+
+    def _on_segment_edge_committed(self, seg_id: str, edge: str, new_sec: float) -> None:
+        if self.segment_plan is None or self.video_meta is None:
+            return
+        if self._is_playing:
+            self._stop_playback()
+        changed = self.segment_plan.adjust_segment_bounds(
+            seg_id,
+            new_start=new_sec if edge == "start" else None,
+            new_end=new_sec if edge == "end" else None,
+        )
+        idx = self.segment_plan.segment_index_by_id(seg_id)
+        if idx >= 0:
+            seg = self.segment_plan.segments[idx]
+            actual_sec = seg.start_sec if edge == "start" else seg.end_sec
+        else:
+            actual_sec = new_sec
+        if changed:
+            self._clear_preview_transition_state()
+            self._sync_segment_ui()
+            self._sync_export_context()
+        self.seek_to_frame(self._match_frame_index_for_pts(actual_sec))
+        self._commit_undo_snapshot("trim_bounds")
+
+    def _on_inspector_segment_bounds_changed(
+        self, seg_id: str, edge: str, new_sec: float, commit_undo: bool
+    ) -> None:
+        if self.segment_plan is None or self.video_meta is None or self._restoring_undo:
+            return
+        if self._is_playing:
+            self._stop_playback()
+        changed = self.segment_plan.adjust_segment_bounds(
+            seg_id,
+            new_start=new_sec if edge == "start" else None,
+            new_end=new_sec if edge == "end" else None,
+        )
+        idx = self.segment_plan.segment_index_by_id(seg_id)
+        if idx >= 0:
+            seg = self.segment_plan.segments[idx]
+            actual_sec = seg.start_sec if edge == "start" else seg.end_sec
+        else:
+            actual_sec = new_sec
+        if changed:
+            self._clear_preview_transition_state()
+            self._sync_segment_ui()
+            self._sync_export_context()
+            self.seek_to_frame(self._match_frame_index_for_pts(actual_sec))
+            if commit_undo:
+                self._commit_undo_snapshot("trim_bounds")
+            else:
+                self._schedule_undo_snapshot("trim_bounds")
+        elif commit_undo and self._undo_debounce_timer.isActive():
+            self._commit_undo_snapshot("trim_bounds")
 
     def _on_segment_label_changed(self, seg_idx: int, label: str) -> None:
         if self.segment_plan is None:
@@ -1498,6 +1608,8 @@ class MainWindow(QMainWindow):
         self._current_frame_idx = clamped
         cur_pts = self._pts_for_frame(clamped)
         self.timeline.set_current_frame(clamped, pts=cur_pts)
+        if self.timeline.scrubber._drag_mode != "seek":
+            self.timeline.ensure_time_visible(cur_pts, playing=False)
         self.inspector.refresh_trim_active_playhead(cur_pts)
         if self._is_playing:
             self._stop_playback()
@@ -1608,6 +1720,7 @@ class MainWindow(QMainWindow):
             sidx = self.segment_plan.segment_index_at(target_pts)
             self._play_seg_id = self.segment_plan.segments[sidx].seg_id
         self.timeline.set_current_frame(self._current_frame_idx, pts=target_pts)
+        self.timeline.ensure_time_visible(target_pts, playing=True)
         self.inspector.refresh_trim_active_playhead(target_pts)
 
     def _stop_playback(self) -> None:
@@ -1707,6 +1820,7 @@ class MainWindow(QMainWindow):
             self._last_hist_update_t = now
             self.inspector.update_scope(self.preview.last_graded_bgr)
         self.timeline.set_current_frame(idx, pts=fdata.pts)
+        self.timeline.ensure_time_visible(fdata.pts, playing=True)
         self.inspector.refresh_trim_active_playhead(fdata.pts)
 
     # ------------------------------------------------------------------
@@ -2314,6 +2428,30 @@ class MainWindow(QMainWindow):
             event.accept()
             return
 
+        if self.video_meta is not None:
+            mods = event.modifiers()
+            key = event.key()
+            if (
+                (mods & Qt.KeyboardModifier.ControlModifier)
+                and not (mods & Qt.KeyboardModifier.AltModifier)
+                and key in (Qt.Key.Key_Equal, Qt.Key.Key_Plus)
+            ):
+                self.timeline.zoom_in()
+                event.accept()
+                return
+            if (
+                (mods & Qt.KeyboardModifier.ControlModifier)
+                and not (mods & Qt.KeyboardModifier.AltModifier)
+                and key == Qt.Key.Key_Minus
+            ):
+                self.timeline.zoom_out()
+                event.accept()
+                return
+            if mods == Qt.KeyboardModifier.ShiftModifier and key == Qt.Key.Key_Z:
+                self.timeline.reset_zoom()
+                event.accept()
+                return
+
         if (
             self.video_meta is not None
             and event.modifiers() == Qt.KeyboardModifier.NoModifier
@@ -2340,6 +2478,7 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event) -> None:
         self._stop_playback()
+        self._stop_waveform_worker()
         self._audio_player.stop()
         if self._relock_worker is not None:
             self._relock_worker.request_cancel()

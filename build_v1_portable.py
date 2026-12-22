@@ -1,4 +1,4 @@
-"""Build portable offline Windows --onedir distribution for AutoFancam Studio v2.0.0."""
+"""Build portable offline Windows --onedir distribution for AutoFancam Studio v3.0.0."""
 
 from __future__ import annotations
 
@@ -29,33 +29,37 @@ README_TEXT = f"""==============================================================
    -> Click "More info" -> Click "Run anyway".
 
 ------------------------------------------------------------------------
-【4 步快速操作流程 / Quick 4-Step Workflow】
+【核心流程與 v3.0.0 重點功能 / Workflow & v3.0.0 Highlights】
 ------------------------------------------------------------------------
-1. 開啟影片 (Open Video):
-   點擊「Open Video」或直接將舞台直拍/橫拍影片拖曳入視窗。
-   Click "Open Video" or drag & drop your source video into the window.
+1. 開啟影片與起手分流 (Open Video: Trim First or Pick Target):
+   點擊「開啟影片」或直接將舞台直拍／橫拍影片拖曳入視窗；載入後可選擇：
+   - ✂️ 先剪輯片段：先於時間軸或 [剪輯] 分頁切段、停用無關片段（只針對啟用段抽樣與追蹤）。
+   - 🎯 直接全片選取目標：跳轉至 Pick Target 多影格鎖定目標人物。
 
-2. 揀選追蹤目標 (Pick Target):
-   點擊「Pick Target」，喺多張關鍵格上點擊要追蹤嘅目標人物（建議選 4-8 張唔同正面/側面/轉身角度）。
-   每格縮圖右上角提供「↻」按鈕，可獨立重新抽取附近時間點嘅清晰畫面。
-   Click "Pick Target", select the subject across 4-8 keyframes (front/side/back), then click "Start Auto-Tracking".
-   Use the "↻" button on any thumbnail to resample a clearer frame independently.
-   * 若個別轉身/遮擋位有偏差，可在下方 Timeline 按「Quick Re-Lock」快速微調。
+2. 多段專業時間軸剪輯 (Timeline Pro & Smart Cut):
+   - 音訊聲浪圖覆蓋層（自動低採樣抽音，無音軌安全略過），方便對準靜音與講話起落點。
+   - DaVinci 風格時間軸縮放與平移（1x–20x）：Ctrl+滾輪 / Ctrl+= / Ctrl+- 縮放、中鍵拖曳或 Shift+滾輪平移、Shift+Z 一鍵還原全覽、播放自動跟隨捲動。
+   - 段落邊界 Fine-Tune：直接拖拉啟用段左右邊緣（即時預覽邊界幀，放手計 1 步 Undo），或於 [剪輯] 分頁用 ±0.10s 微調掣與 SpinBox 精準設定起止時間。
+   - 快捷鍵：I / O / S / Delete（停用段），具文字輸入框防誤觸保護。
+   - 追蹤完成後提供 Smart Cut Advisor 智能剪輯建議（非破壞式預覽與套用）。
 
-3. 調整構圖、調色與水印 (Framing / Color / Watermark):
-   - 支援通用手持防震預設（Stationary Lock + Vertical Lock）及直覺頭頂留白調整。
-   - 支援 9:16、4:5、1:1、3:4、2:3、3:2 及 Custom 自訂比例／解像度（自動 mod-2 偶數安全夾限）。
-   - Color 分頁提供即時 RGB/Luma 直方圖、Basic（含 Whites/Blacks）、7-Vector Color Slice 及 .cube 3D LUT（統一 33^3 烘焙）。
-   - 預覽畫布支援滾輪 1x–8x 縮放平移與 WB 3x3 / 5x5 中位數精準吸色；支援 PNG/文字水印。
-   - Top Bar 左側提供四語切換（繁體中文 / English / 日本語 / 한국어）。
-   - Save / Load Preset 會預設儲存於本資料夾的 presets/ 目錄內。
+3. 目標追蹤、防誤鎖與實時修復 (Anti-LED Guard & Quick Re-Lock):
+   - 內建舞台 LED 大螢幕防誤鎖（Anti-LED Jumbotron Guard）：體型突變過濾、同幀雙重命中留守真人與懸空門檻保護。
+   - 每格縮圖右上角「↻」可獨立重抽附近時間點；偏差處可按「Re-Lock」執行真正前向／局部區段重追並強化 IdentityBank。
 
-4. 智慧推薦與匯出成品 (Smart Auto Export):
-   切換至「Export」分頁即可查看原片分析與智慧推薦設定，或自訂 10 種 Codec 與碼率控制：
-   - H.264 / H.265（8-bit / 10-bit main10）: 支援 Auto-Match Source、Custom VBR 與 CQ/CRF。
-   - ProRes 422（Proxy / LT / Standard）、DNxHR（SQ / HQ / HQX 10-bit）、AV1（libsvtav1 / av1_nvenc）。
-   - 自動保留原片無損音訊（-c:a copy，容器不相容時自動轉為 AAC 320k）與色彩中繼資料。
-   然後點擊「Export」即可匯出成品。
+4. 實時 4K60 聲畫同步預覽與 60 步 Undo/Redo:
+   - 支援 720p 流暢預覽代理（一鍵建置／切換／關閉自動清理）、GPU 33^3 LUT 快取、實時 4 種轉場預覽（Hard Cut / Cross Dissolve / Dip to Black / Dip to White）、右上角 LOCKED / FOLLOWING / LOST 狀態膠囊與全域 60 步 Undo/Redo（Ctrl+Z / Ctrl+Y / Ctrl+Shift+Z）。
+
+5. 構圖、專業調色與浮水印 (Framing / Color / Watermark):
+   - 通用手持防震預設（Stationary Lock + Vertical Lock）及動態 Auto Zoom（防呼吸死區＋零黑角保護）。
+   - 支援 9:16、2:3、3:2、4:5、3:4、1:1、16:9 及 Custom 自訂比例／解像度（mod-2 偶數防呆）。
+   - Color 分頁提供 Histogram / Rec.709 Vectorscope 同位切換、臉部局部 Skin ROI 取樣、獨立 Color Profile（presets/color/）、Basic（含 Whites/Blacks）、7-Vector Color Slice 及 .cube 3D LUT（統一 33^3 烘焙，NumPy/CUDA/FFmpeg 一致）。
+   - 浮水印支援掃描 Windows 系統字型與匯入自訂字型至 fonts/，拖曳時具 ±1.5% 水平／垂直中線磁吸輔助線。
+   - Top Bar 左側提供四語即時切換（繁體中文 / English / 日本語 / 한국어）。
+
+6. 智慧推薦與多段匯出 (Smart Auto Export / Merge & Batch Split):
+   - [匯出設定] 分頁自動分析原片並推薦解像度、10-bit Codec 與碼率；支援 10 種 Codec（H.264 / H.265 8-bit & 10-bit main10 / ProRes 422 Proxy/LT/Std / DNxHR SQ/HQ/HQX / AV1）。
+   - 多段剪輯支援 Merge 合併（4 種轉場＋Hard Cut 20ms 防爆音微淡入出／Cross Dissolve 交疊混音）或 Batch Split 逐段獨立輸出（自動清理檔名與取消無殘檔）；單段未剪輯維持無損 -c:a copy 直通。
 
 ------------------------------------------------------------------------
 【硬體加速與自動降級 / Hardware & CPU Fallback】
@@ -202,7 +206,8 @@ def main() -> int:
     reid_out.mkdir(parents=True, exist_ok=True)
     shutil.copy2(reid_weights, reid_out / reid_weights.name)
 
-    (DIST_DIR / "presets").mkdir(parents=True, exist_ok=True)
+    (DIST_DIR / "presets" / "color").mkdir(parents=True, exist_ok=True)
+    (DIST_DIR / "fonts").mkdir(parents=True, exist_ok=True)
     (DIST_DIR / "logs").mkdir(parents=True, exist_ok=True)
 
     readme_path = DIST_DIR / "使用說明_README.txt"

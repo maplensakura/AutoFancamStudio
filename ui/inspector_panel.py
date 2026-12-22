@@ -647,6 +647,7 @@ class InspectorPanel(QFrame):
 
     segment_enable_toggled = Signal(int, bool)
     segment_label_changed = Signal(int, str)
+    segment_bounds_changed = Signal(str, str, float, bool)  # seg_id, "start"|"end", new_sec, commit_undo
     segment_jump_requested = Signal(float)
     segment_reset_requested = Signal()
     transition_changed = Signal(str, float)
@@ -973,9 +974,9 @@ class InspectorPanel(QFrame):
         self._sync_transition_enabled_state()
         self.refresh_export_mode_preview()
 
-        # Rebuild row widgets only when structural signature changes (preserves QLineEdit focus!)
+        # Rebuild row widgets only when structural identity/enabled state changes (preserves focus!)
         new_sig = tuple(
-            (s.seg_id, round(s.start_sec, 4), round(s.end_sec, 4), bool(s.enabled))
+            (s.seg_id, bool(s.enabled))
             for s in plan.segments
         )
         if new_sig != self._trim_row_sig:
@@ -999,6 +1000,7 @@ class InspectorPanel(QFrame):
                 )
                 top_l.addWidget(chk)
 
+                sid = seg.seg_id
                 btn_jump = QPushButton(
                     f"#{i + 1}  {self._fmt_seg_time(seg.start_sec)}–{self._fmt_seg_time(seg.end_sec)} "
                     f"({seg.duration_sec:.1f}s)"
@@ -1010,10 +1012,87 @@ class InspectorPanel(QFrame):
                 btn_jump.setCursor(Qt.CursorShape.PointingHandCursor)
                 btn_jump.setToolTip(tip("trim.segment_jump"))
                 btn_jump.clicked.connect(
-                    lambda _c=False, t=seg.start_sec: self.segment_jump_requested.emit(float(t))
+                    lambda _c=False, _sid=sid: self._emit_segment_jump_by_id(_sid)
                 )
                 top_l.addWidget(btn_jump, 1)
                 rl.addLayout(top_l)
+
+                bounds_row: dict[str, object] = {}
+                if seg.enabled:
+                    nudge_btn_ss = (
+                        "QPushButton { padding: 1px 4px; border: 1px solid #293040; border-radius: 4px; "
+                        "background: #1C202B; color: #CBD5E1; font-size: 10px; font-weight: 600; } "
+                        "QPushButton:hover { background: #263044; border-color: #60A5FA; color: #EFF6FF; }"
+                    )
+                    spin_ss = (
+                        "QDoubleSpinBox { background: #0E1015; border: 1px solid #293040; border-radius: 4px; "
+                        "padding: 1px 4px; font-family: Consolas, monospace; font-size: 11px; color: #F4F4F5; }"
+                    )
+                    for edge_key, lbl_key, tip_key, init_val in (
+                        ("start", "trim.seg_start_short", "trim.seg_start", seg.start_sec),
+                        ("end", "trim.seg_end_short", "trim.seg_end", seg.end_sec),
+                    ):
+                        bl = QHBoxLayout()
+                        bl.setContentsMargins(0, 0, 0, 0)
+                        bl.setSpacing(4)
+
+                        lbl_b = QLabel(tr(lbl_key))
+                        lbl_b.setFixedWidth(28)
+                        lbl_b.setStyleSheet("color: #94A3B8; font-size: 10px; font-weight: 600; border: none; background: transparent;")
+                        lbl_b.setToolTip(tip(tip_key))
+                        bl.addWidget(lbl_b)
+
+                        btn_dec = QPushButton("-0.1")
+                        btn_dec.setFixedSize(38, 22)
+                        btn_dec.setStyleSheet(nudge_btn_ss)
+                        btn_dec.setToolTip(tip("trim.seg_nudge"))
+                        bl.addWidget(btn_dec)
+
+                        spin_b = QDoubleSpinBox()
+                        spin_b.setDecimals(2)
+                        spin_b.setSingleStep(0.10)
+                        spin_b.setSuffix(" s")
+                        spin_b.setMinimumWidth(78)
+                        spin_b.setFixedHeight(22)
+                        spin_b.setStyleSheet(spin_ss)
+                        spin_b.setRange(0.0, max(0.0, float(plan.duration_sec)))
+                        spin_b.setValue(float(init_val))
+                        spin_b.setToolTip(tip(tip_key))
+                        bl.addWidget(spin_b, 1)
+
+                        btn_inc = QPushButton("+0.1")
+                        btn_inc.setFixedSize(38, 22)
+                        btn_inc.setStyleSheet(nudge_btn_ss)
+                        btn_inc.setToolTip(tip("trim.seg_nudge"))
+                        bl.addWidget(btn_inc)
+
+                        btn_dec.clicked.connect(
+                            lambda _c=False, _sid=sid, _e=edge_key, _sp=spin_b: self.segment_bounds_changed.emit(
+                                _sid, _e, float(_sp.value()) - 0.10, True
+                            )
+                        )
+                        btn_inc.clicked.connect(
+                            lambda _c=False, _sid=sid, _e=edge_key, _sp=spin_b: self.segment_bounds_changed.emit(
+                                _sid, _e, float(_sp.value()) + 0.10, True
+                            )
+                        )
+                        spin_b.valueChanged.connect(
+                            lambda val, _sid=sid, _e=edge_key: self.segment_bounds_changed.emit(
+                                _sid, _e, float(val), False
+                            )
+                        )
+                        spin_b.editingFinished.connect(
+                            lambda _sid=sid, _e=edge_key, _sp=spin_b: self.segment_bounds_changed.emit(
+                                _sid, _e, float(_sp.value()), True
+                            )
+                        )
+
+                        rl.addLayout(bl)
+                        prefix = "s" if edge_key == "start" else "e"
+                        bounds_row[f"lbl_{prefix}"] = lbl_b
+                        bounds_row[f"btn_{prefix}_dec"] = btn_dec
+                        bounds_row[f"spin_{prefix}"] = spin_b
+                        bounds_row[f"btn_{prefix}_inc"] = btn_inc
 
                 edit_lbl = QLineEdit()
                 edit_lbl.setPlaceholderText(tr("trim.label_placeholder"))
@@ -1026,10 +1105,17 @@ class InspectorPanel(QFrame):
 
                 self.trim_segments_layout.addWidget(row_w)
                 self._trim_rows.append(
-                    {"widget": row_w, "chk": chk, "btn_jump": btn_jump, "edit": edit_lbl}
+                    {
+                        "widget": row_w,
+                        "seg_id": sid,
+                        "chk": chk,
+                        "btn_jump": btn_jump,
+                        "edit": edit_lbl,
+                        **bounds_row,
+                    }
                 )
 
-        # In-place active highlight & label sync (never steals focus)
+        # In-place active highlight, time header, bounds & label sync (never steals focus)
         active_idx = plan.segment_index_at(self._trim_active_pts)
         for i, (seg, row) in enumerate(zip(plan.segments, self._trim_rows)):
             row_w = row["widget"]
@@ -1041,6 +1127,10 @@ class InspectorPanel(QFrame):
             assert isinstance(btn_jump, QPushButton)
             assert isinstance(edit_lbl, QLineEdit)
 
+            btn_jump.setText(
+                f"#{i + 1}  {self._fmt_seg_time(seg.start_sec)}–{self._fmt_seg_time(seg.end_sec)} "
+                f"({seg.duration_sec:.1f}s)"
+            )
             if i == active_idx:
                 border = "#3B82F6" if seg.enabled else "#71717A"
                 bg = "#17253B" if seg.enabled else "#26262E"
@@ -1056,6 +1146,17 @@ class InspectorPanel(QFrame):
                 f"text-align: left; border: none; background: transparent; padding: 2px 4px; "
                 f"font-family: Consolas, monospace; font-size: 11px; color: {text_color};"
             )
+            if seg.enabled:
+                for edge_key, prefix in (("start", "s"), ("end", "e")):
+                    spin_b = row.get(f"spin_{prefix}")
+                    if isinstance(spin_b, QDoubleSpinBox):
+                        lo, hi = plan.segment_bound_limits(seg.seg_id, edge_key)
+                        val = seg.start_sec if edge_key == "start" else seg.end_sec
+                        spin_b.blockSignals(True)
+                        spin_b.setRange(float(lo), float(hi))
+                        if not spin_b.hasFocus():
+                            spin_b.setValue(float(val))
+                        spin_b.blockSignals(False)
             if not edit_lbl.hasFocus() and edit_lbl.text() != seg.label:
                 edit_lbl.blockSignals(True)
                 edit_lbl.setText(seg.label)
@@ -1064,6 +1165,13 @@ class InspectorPanel(QFrame):
                 chk.blockSignals(True)
                 chk.setChecked(seg.enabled)
                 chk.blockSignals(False)
+
+    def _emit_segment_jump_by_id(self, seg_id: str) -> None:
+        if self._trim_plan is None:
+            return
+        idx = self._trim_plan.segment_index_by_id(seg_id)
+        if idx >= 0:
+            self.segment_jump_requested.emit(float(self._trim_plan.segments[idx].start_sec))
 
     def get_smart_cut_params(self) -> CutAdvisorParams:
         """Return current anti-fragmentation thresholds from Smart Cut Advisor sliders."""
@@ -3161,6 +3269,23 @@ class InspectorPanel(QFrame):
                 chk.setToolTip(tip("trim.segment_toggle"))
             if isinstance(btn_jump, QPushButton):
                 btn_jump.setToolTip(tip("trim.segment_jump"))
+            for prefix, lbl_key, tip_key in (
+                ("s", "trim.seg_start_short", "trim.seg_start"),
+                ("e", "trim.seg_end_short", "trim.seg_end"),
+            ):
+                lbl_b = row.get(f"lbl_{prefix}")
+                spin_b = row.get(f"spin_{prefix}")
+                btn_dec = row.get(f"btn_{prefix}_dec")
+                btn_inc = row.get(f"btn_{prefix}_inc")
+                if isinstance(lbl_b, QLabel):
+                    lbl_b.setText(tr(lbl_key))
+                    lbl_b.setToolTip(tip(tip_key))
+                if isinstance(spin_b, QDoubleSpinBox):
+                    spin_b.setToolTip(tip(tip_key))
+                if isinstance(btn_dec, QPushButton):
+                    btn_dec.setToolTip(tip("trim.seg_nudge"))
+                if isinstance(btn_inc, QPushButton):
+                    btn_inc.setToolTip(tip("trim.seg_nudge"))
         self.set_segment_plan(
             self._trim_plan,
             active_pts=self._trim_active_pts,

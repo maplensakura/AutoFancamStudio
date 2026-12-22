@@ -353,6 +353,126 @@ class SegmentPlan:
                 return i
         return len(self.segments) - 1
 
+    def segment_index_by_id(self, seg_id: str) -> int:
+        """Return the index of the segment matching seg_id, or -1 if not found."""
+        target = str(seg_id)
+        for i, seg in enumerate(self.segments):
+            if seg.seg_id == target:
+                return i
+        return -1
+
+    def _resolve_seg_index(self, index_or_id: int | str) -> int:
+        if isinstance(index_or_id, str):
+            return self.segment_index_by_id(index_or_id)
+        idx = int(index_or_id)
+        return idx if 0 <= idx < len(self.segments) else -1
+
+    def segment_bound_limits(
+        self,
+        index_or_id: int | str,
+        edge: str,
+        min_dur: float = MIN_SEGMENT_DURATION_SEC,
+    ) -> tuple[float, float]:
+        """Return valid (min_sec, max_sec) bounds for an enabled segment edge."""
+        idx = self._resolve_seg_index(index_or_id)
+        if idx < 0:
+            return (0.0, self.duration_sec)
+        seg = self.segments[idx]
+        md = max(0.01, float(min_dur))
+        if edge == "start":
+            hi = max(seg.start_sec, seg.end_sec - md)
+            if idx == 0:
+                lo = 0.0
+            else:
+                prev = self.segments[idx - 1]
+                lo = prev.start_sec if not prev.enabled else seg.start_sec
+            return (min(lo, hi), hi)
+        if edge == "end":
+            lo = min(seg.end_sec, seg.start_sec + md)
+            if idx == len(self.segments) - 1:
+                hi = self.duration_sec
+            else:
+                nxt = self.segments[idx + 1]
+                hi = nxt.end_sec if not nxt.enabled else seg.end_sec
+            return (lo, max(lo, hi))
+        return (seg.start_sec, seg.end_sec)
+
+    def adjust_segment_bounds(
+        self,
+        index_or_id: int | str,
+        new_start: float | None = None,
+        new_end: float | None = None,
+        min_dur: float = MIN_SEGMENT_DURATION_SEC,
+    ) -> bool:
+        """Fine-tune an enabled segment's start/end bounds without overlapping adjacent enabled spans."""
+        idx = self._resolve_seg_index(index_or_id)
+        if idx < 0 or self.duration_sec <= 0.0:
+            return False
+        if not self.segments[idx].enabled:
+            return False
+
+        target_id = self.segments[idx].seg_id
+        changed = False
+        eps = 1e-4
+
+        if new_start is not None:
+            idx = self.segment_index_by_id(target_id)
+            if idx >= 0:
+                lo, hi = self.segment_bound_limits(idx, "start", min_dur=min_dur)
+                seg = self.segments[idx]
+                clamped = max(lo, min(hi, float(new_start)))
+                if abs(clamped - seg.start_sec) > eps:
+                    if idx > 0 and not self.segments[idx - 1].enabled:
+                        prev = self.segments[idx - 1]
+                        if clamped <= prev.start_sec + eps:
+                            seg.start_sec = prev.start_sec
+                            del self.segments[idx - 1]
+                        else:
+                            prev.end_sec = clamped
+                            seg.start_sec = clamped
+                    else:
+                        if clamped - seg.start_sec > eps:
+                            gap = VideoSegment(
+                                seg_id=self._next_seg_id(),
+                                start_sec=seg.start_sec,
+                                end_sec=clamped,
+                                enabled=False,
+                                label="",
+                            )
+                            seg.start_sec = clamped
+                            self.segments.insert(idx, gap)
+                    changed = True
+
+        if new_end is not None:
+            idx = self.segment_index_by_id(target_id)
+            if idx >= 0:
+                lo, hi = self.segment_bound_limits(idx, "end", min_dur=min_dur)
+                seg = self.segments[idx]
+                clamped = max(lo, min(hi, float(new_end)))
+                if abs(clamped - seg.end_sec) > eps:
+                    if idx < len(self.segments) - 1 and not self.segments[idx + 1].enabled:
+                        nxt = self.segments[idx + 1]
+                        if nxt.end_sec - clamped <= eps:
+                            seg.end_sec = nxt.end_sec
+                            del self.segments[idx + 1]
+                        else:
+                            seg.end_sec = clamped
+                            nxt.start_sec = clamped
+                    else:
+                        if seg.end_sec - clamped > eps:
+                            gap = VideoSegment(
+                                seg_id=self._next_seg_id(),
+                                start_sec=clamped,
+                                end_sec=seg.end_sec,
+                                enabled=False,
+                                label="",
+                            )
+                            seg.end_sec = clamped
+                            self.segments.insert(idx + 1, gap)
+                    changed = True
+
+        return changed
+
     def set_in(self, t: float) -> bool:
         """Non-destructively mark everything before t as disabled, keeping [t, seg.end] enabled."""
         if not self.segments or self.duration_sec <= MIN_SEGMENT_DURATION_SEC:
