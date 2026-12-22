@@ -4,9 +4,11 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QColor
+import numpy as np
+from PySide6.QtCore import QPointF, QRectF, Qt, Signal
+from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen, QPolygonF
 from PySide6.QtWidgets import (
+    QButtonGroup,
     QCheckBox,
     QColorDialog,
     QComboBox,
@@ -18,16 +20,24 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QMessageBox,
     QPushButton,
     QScrollArea,
     QSlider,
     QSpinBox,
+    QStackedWidget,
     QTabWidget,
     QVBoxLayout,
     QWidget,
 )
 
-from core.color_grade import ColorGradeParams
+from core.color_grade import (
+    COLOR_SLICE_ORDER,
+    ColorGradeParams,
+    ColorSliceAdjustment,
+    default_color_slices,
+    load_cube_lut,
+)
 from core.exporter import (
     CQ_TIER_VALUES,
     QUICK_EXPORT_PRESETS,
@@ -35,6 +45,7 @@ from core.exporter import (
     CQTier,
     ExportCodec,
     ExportConfig,
+    ExportRecommendation,
     RateControlMode,
     codec_container_extension,
     codec_to_legacy_preset,
@@ -46,6 +57,9 @@ from core.transform import (
     ANCHOR_BBOX_CENTER,
     ANCHOR_SMART_CORE,
     TrajectoryStabilizationConfig,
+    default_handheld_stabilization_config,
+    format_aspect_ratio_label,
+    snap_even_dimension,
 )
 from core.video_io import VideoMetadata
 from core.watermark import WatermarkConfig
@@ -71,6 +85,123 @@ _WM_CORNER_TR_KEYS: dict[str, str] = {
     "bottom-left": "wm.pos_bottom_left",
     "bottom-right": "wm.pos_bottom_right",
 }
+
+_SLICE_SWATCH_HEX: dict[str, str] = {
+    "red": "#EF4444",
+    "yellow": "#EAB308",
+    "green": "#22C55E",
+    "cyan": "#06B6D4",
+    "blue": "#3B82F6",
+    "magenta": "#D946EF",
+    "skin": "#F2B694",
+}
+
+
+class MiniHistogramWidget(QWidget):
+    """Compact realtime RGB + Rec.709 Luma histogram for the Color tab."""
+
+    _BINS = 64
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self.setFixedHeight(68)
+        self.setMinimumWidth(180)
+        self._r: np.ndarray | None = None
+        self._g: np.ndarray | None = None
+        self._b: np.ndarray | None = None
+        self._y: np.ndarray | None = None
+        self._empty_text: str = "Histogram"
+
+    def set_empty_text(self, text: str) -> None:
+        self._empty_text = text
+        if self._y is None:
+            self.update()
+
+    def clear(self) -> None:
+        self._r = self._g = self._b = self._y = None
+        self.update()
+
+    def update_from_bgr(self, frame_bgr: np.ndarray | None) -> None:
+        if frame_bgr is None or frame_bgr.size == 0 or frame_bgr.ndim != 3:
+            self.clear()
+            return
+        # Stride down large previews so histogram update stays sub-millisecond
+        step = max(1, int(max(frame_bgr.shape[0], frame_bgr.shape[1]) // 240))
+        sub = frame_bgr[::step, ::step]
+        b_ch = sub[:, :, 0]
+        g_ch = sub[:, :, 1]
+        r_ch = sub[:, :, 2]
+        y_ch = np.clip(
+            0.0722 * b_ch.astype(np.float32)
+            + 0.7152 * g_ch.astype(np.float32)
+            + 0.2126 * r_ch.astype(np.float32),
+            0.0,
+            255.0,
+        ).astype(np.uint8)
+
+        hb, _ = np.histogram(b_ch, bins=self._BINS, range=(0, 256))
+        hg, _ = np.histogram(g_ch, bins=self._BINS, range=(0, 256))
+        hr, _ = np.histogram(r_ch, bins=self._BINS, range=(0, 256))
+        hy, _ = np.histogram(y_ch, bins=self._BINS, range=(0, 256))
+
+        peak = float(max(hr.max(), hg.max(), hb.max(), hy.max(), 1))
+        self._r = (hr.astype(np.float32) / peak).clip(0.0, 1.0)
+        self._g = (hg.astype(np.float32) / peak).clip(0.0, 1.0)
+        self._b = (hb.astype(np.float32) / peak).clip(0.0, 1.0)
+        self._y = (hy.astype(np.float32) / peak).clip(0.0, 1.0)
+        self.update()
+
+    def paintEvent(self, event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        rect = QRectF(0.5, 0.5, float(self.width() - 1), float(self.height() - 1))
+        p.setPen(QPen(QColor("#2E2E36"), 1))
+        p.setBrush(QColor("#121215"))
+        p.drawRoundedRect(rect, 6, 6)
+
+        inner = rect.adjusted(4, 5, -4, -4)
+        # Subtle vertical grid lines at 25% / 50% / 75%
+        p.setPen(QPen(QColor(255, 255, 255, 20), 1))
+        for frac in (0.25, 0.5, 0.75):
+            gx = inner.left() + inner.width() * frac
+            p.drawLine(QPointF(gx, inner.top()), QPointF(gx, inner.bottom()))
+
+        if self._y is None or self._r is None or self._g is None or self._b is None:
+            p.setPen(QColor("#71717A"))
+            p.drawText(inner, Qt.AlignmentFlag.AlignCenter, self._empty_text)
+            return
+
+        def _poly(vals: np.ndarray, closed: bool) -> QPolygonF:
+            n = len(vals)
+            pts: list[QPointF] = []
+            if closed:
+                pts.append(QPointF(inner.left(), inner.bottom()))
+            for i, v in enumerate(vals):
+                fx = i / float(max(1, n - 1))
+                px = inner.left() + fx * inner.width()
+                py = inner.bottom() - float(v) * inner.height()
+                pts.append(QPointF(px, py))
+            if closed:
+                pts.append(QPointF(inner.right(), inner.bottom()))
+            return QPolygonF(pts)
+
+        # Clip channels inside rounded histogram frame
+        clip_path = QPainterPath()
+        clip_path.addRoundedRect(rect.adjusted(1, 1, -1, -1), 5, 5)
+        p.setClipPath(clip_path)
+
+        for vals, fill_rgba, stroke_rgba in (
+            (self._r, QColor(239, 68, 68, 80), QColor(239, 68, 68, 175)),
+            (self._g, QColor(34, 197, 94, 80), QColor(34, 197, 94, 175)),
+            (self._b, QColor(59, 130, 246, 85), QColor(59, 130, 246, 185)),
+        ):
+            p.setPen(QPen(stroke_rgba, 1.0))
+            p.setBrush(fill_rgba)
+            p.drawPolygon(_poly(vals, closed=True))
+
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.setPen(QPen(QColor(244, 244, 245, 225), 1.3))
+        p.drawPolyline(_poly(self._y, closed=False))
 
 
 class PrecisionSliderRow(QWidget):
@@ -179,8 +310,14 @@ class InspectorPanel(QFrame):
     color_changed = Signal()
     watermark_changed = Signal()
     eyedropper_toggled = Signal(bool)
+    wb_patch_size_changed = Signal(int)
+    compare_toggled = Signal(bool)
     export_changed = Signal()
     export_resolution_requested = Signal(str, int, int)  # aspect, width, height
+    reapply_recommendation_requested = Signal()
+    custom_resolution_changed = Signal(int, int)
+    custom_ratio_apply_requested = Signal(float, float)
+    custom_match_source_requested = Signal()
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
@@ -192,10 +329,18 @@ class InspectorPanel(QFrame):
         self._wm_position: str = "bottom-right"
         self._wm_custom_x: float = 0.5
         self._wm_custom_y: float = 0.9
+        self._color_slices: dict[str, ColorSliceAdjustment] = default_color_slices()
+        self._active_slice_key: str = "red"
+        self._slice_buttons: dict[str, QPushButton] = {}
+        self._lut_path: str | None = None
+        self._lut_size: int | None = None
         self._export_video_meta: VideoMetadata | None = None
         self._export_out_w: int = 1080
         self._export_out_h: int = 1920
         self._encoder_caps: dict[str, bool] | None = None
+        self._smart_rec: ExportRecommendation | None = None
+        self._export_user_customized: bool = False
+        self._applying_recommendation: bool = False
         self._wm_corner_buttons: dict[str, QPushButton] = {}
         self._quick_preset_buttons: dict[str, QPushButton] = {}
 
@@ -226,24 +371,110 @@ class InspectorPanel(QFrame):
         lay.setContentsMargins(10, 10, 10, 10)
         lay.setSpacing(8)
 
+        # Collapsible Custom Aspect Ratio / Resolution Card (shown in Custom mode)
+        self.gb_custom_res = QGroupBox()
+        c_lay = QVBoxLayout(self.gb_custom_res)
+        c_lay.setSpacing(6)
+
+        wh_row = QHBoxLayout()
+        wh_row.setSpacing(4)
+        self.lbl_custom_w = QLabel()
+        self.spin_custom_w = QSpinBox()
+        self.spin_custom_w.setRange(320, 4320)
+        self.spin_custom_w.setSingleStep(2)
+        self.spin_custom_w.setValue(1080)
+        self.spin_custom_w.valueChanged.connect(self._on_custom_dim_changed)
+
+        self.lbl_custom_x = QLabel("×")
+        self.lbl_custom_h = QLabel()
+        self.spin_custom_h = QSpinBox()
+        self.spin_custom_h.setRange(320, 4320)
+        self.spin_custom_h.setSingleStep(2)
+        self.spin_custom_h.setValue(1920)
+        self.spin_custom_h.valueChanged.connect(self._on_custom_dim_changed)
+
+        wh_row.addWidget(self.lbl_custom_w)
+        wh_row.addWidget(self.spin_custom_w, 1)
+        wh_row.addWidget(self.lbl_custom_x)
+        wh_row.addWidget(self.lbl_custom_h)
+        wh_row.addWidget(self.spin_custom_h, 1)
+        c_lay.addLayout(wh_row)
+
+        self.lbl_custom_ratio = QLabel()
+        self.lbl_custom_ratio.setStyleSheet("color: #60A5FA; font-size: 11px; font-weight: 600;")
+        c_lay.addWidget(self.lbl_custom_ratio)
+
+        ratio_row = QHBoxLayout()
+        ratio_row.setSpacing(4)
+        self.lbl_ratio_calc = QLabel()
+        self.spin_ratio_w = QDoubleSpinBox()
+        self.spin_ratio_w.setRange(1.0, 50.0)
+        self.spin_ratio_w.setSingleStep(0.5)
+        self.spin_ratio_w.setDecimals(1)
+        self.spin_ratio_w.setValue(4.0)
+        self.spin_ratio_w.setFixedWidth(58)
+        self.spin_ratio_h = QDoubleSpinBox()
+        self.spin_ratio_h.setRange(1.0, 50.0)
+        self.spin_ratio_h.setSingleStep(0.5)
+        self.spin_ratio_h.setDecimals(1)
+        self.spin_ratio_h.setValue(3.0)
+        self.spin_ratio_h.setFixedWidth(58)
+        self.btn_apply_ratio = QPushButton()
+        self.btn_apply_ratio.clicked.connect(
+            lambda: self.custom_ratio_apply_requested.emit(
+                float(self.spin_ratio_w.value()), float(self.spin_ratio_h.value())
+            )
+        )
+        ratio_row.addWidget(self.lbl_ratio_calc)
+        ratio_row.addWidget(self.spin_ratio_w)
+        ratio_row.addWidget(QLabel(":"))
+        ratio_row.addWidget(self.spin_ratio_h)
+        ratio_row.addWidget(self.btn_apply_ratio, 1)
+        c_lay.addLayout(ratio_row)
+
+        act_row = QHBoxLayout()
+        act_row.setSpacing(6)
+        self.btn_swap_wh = QPushButton()
+        self.btn_swap_wh.clicked.connect(self._on_swap_wh)
+        self.btn_match_source = QPushButton()
+        self.btn_match_source.clicked.connect(self.custom_match_source_requested)
+        act_row.addWidget(self.btn_swap_wh, 1)
+        act_row.addWidget(self.btn_match_source, 1)
+        c_lay.addLayout(act_row)
+
+        self.gb_custom_res.hide()
+        lay.addWidget(self.gb_custom_res)
+
         self.gb_cam = QGroupBox()
         cl = QVBoxLayout(self.gb_cam)
         self.sl_zoom = PrecisionSliderRow("", 1.00, 3.00, 1.00, step=0.01, decimals=2, suffix="x")
         self.sl_rotate = PrecisionSliderRow("", -15.0, 15.0, 0.0, step=0.1, decimals=1, suffix="°")
-        self.sl_headroom_y = PrecisionSliderRow("", -0.40, 0.40, 0.08, step=0.01, decimals=2)
+        # Intuitive UI sign: + raises subject head (less headroom), - lowers subject (more headroom)
+        self.sl_headroom_y = PrecisionSliderRow("", -40.0, 40.0, 0.0, step=0.5, decimals=1, suffix="%")
         self.sl_headroom_x = PrecisionSliderRow("", -0.40, 0.40, 0.00, step=0.01, decimals=2)
-        for s in (self.sl_zoom, self.sl_rotate, self.sl_headroom_y, self.sl_headroom_x):
+        for s in (self.sl_zoom, self.sl_rotate, self.sl_headroom_y):
             s.value_changed.connect(lambda _v: self.framing_changed.emit())
             cl.addWidget(s)
+        self.lbl_vertical_dir_hint = QLabel()
+        self.lbl_vertical_dir_hint.setObjectName("MutedLabel")
+        self.lbl_vertical_dir_hint.setStyleSheet("font-size: 11px;")
+        cl.addWidget(self.lbl_vertical_dir_hint)
+        self.lbl_vertical_clamp_hint = QLabel()
+        self.lbl_vertical_clamp_hint.setWordWrap(True)
+        self.lbl_vertical_clamp_hint.setStyleSheet("color: #F59E0B; font-size: 11px;")
+        self.lbl_vertical_clamp_hint.hide()
+        cl.addWidget(self.lbl_vertical_clamp_hint)
+        self.sl_headroom_x.value_changed.connect(lambda _v: self.framing_changed.emit())
+        cl.addWidget(self.sl_headroom_x)
         lay.addWidget(self.gb_cam)
 
         self.gb_sm = QGroupBox()
         sl = QVBoxLayout(self.gb_sm)
         self.sl_smooth_cutoff = PrecisionSliderRow(
-            "", 0.10, 3.00, 0.45, step=0.05, decimals=2, suffix=" Hz"
+            "", 0.10, 3.00, 0.30, step=0.05, decimals=2, suffix=" Hz"
         )
         self.sl_deadzone = PrecisionSliderRow(
-            "", 0.0, 8.0, 1.8, step=0.1, decimals=1, suffix="%"
+            "", 0.0, 8.0, 2.5, step=0.1, decimals=1, suffix="%"
         )
         self.sl_smooth_cutoff.value_changed.connect(lambda _v: self.smoothing_changed.emit())
         self.sl_deadzone.value_changed.connect(lambda _v: self.smoothing_changed.emit())
@@ -254,12 +485,12 @@ class InspectorPanel(QFrame):
         self.gb_lock = QGroupBox()
         ll = QVBoxLayout(self.gb_lock)
         self.chk_stationary_lock = QCheckBox()
-        self.chk_stationary_lock.setChecked(False)
+        self.chk_stationary_lock.setChecked(True)
         self.chk_stationary_lock.toggled.connect(self._on_stabilization_toggled)
         ll.addWidget(self.chk_stationary_lock)
 
         self.sl_lock_deadzone = PrecisionSliderRow(
-            "", 4.0, 20.0, 10.0, step=0.5, decimals=1, suffix="%"
+            "", 4.0, 20.0, 8.0, step=0.5, decimals=1, suffix="%"
         )
         self.sl_lock_deadzone.value_changed.connect(self._on_lock_deadzone_changed)
         ll.addWidget(self.sl_lock_deadzone)
@@ -281,7 +512,7 @@ class InspectorPanel(QFrame):
         ll.addLayout(anchor_row)
 
         self.chk_vertical_lock = QCheckBox()
-        self.chk_vertical_lock.setChecked(False)
+        self.chk_vertical_lock.setChecked(True)
         self.chk_vertical_lock.toggled.connect(self._on_stabilization_toggled)
         ll.addWidget(self.chk_vertical_lock)
 
@@ -290,7 +521,7 @@ class InspectorPanel(QFrame):
         self.lbl_vlock_hint.setWordWrap(True)
         ll.addWidget(self.lbl_vlock_hint)
 
-        self._update_lock_deadzone_tag(10.0)
+        self._update_lock_deadzone_tag(8.0)
         self._sync_stabilization_enabled()
         lay.addWidget(self.gb_lock)
 
@@ -306,10 +537,68 @@ class InspectorPanel(QFrame):
         lay.setContentsMargins(10, 10, 10, 10)
         lay.setSpacing(8)
 
+        # Pinned top area: Mini RGB/Luma Histogram + compact toolbar + 3 sub-tab selector
+        self.histogram = MiniHistogramWidget()
+        lay.addWidget(self.histogram)
+
+        bar = QHBoxLayout()
+        bar.setContentsMargins(0, 0, 0, 0)
+        bar.setSpacing(4)
+
         self.btn_wb_eyedropper = QPushButton()
         self.btn_wb_eyedropper.setCheckable(True)
         self.btn_wb_eyedropper.toggled.connect(self.eyedropper_toggled)
-        lay.addWidget(self.btn_wb_eyedropper)
+        bar.addWidget(self.btn_wb_eyedropper, 1)
+
+        self.combo_wb_patch = QComboBox()
+        self.combo_wb_patch.setFixedWidth(56)
+        self.combo_wb_patch.addItem("3×3", 3)
+        self.combo_wb_patch.addItem("5×5", 5)
+        self.combo_wb_patch.currentIndexChanged.connect(self._on_inspector_wb_patch_changed)
+        bar.addWidget(self.combo_wb_patch)
+
+        self.btn_color_compare = QPushButton()
+        self.btn_color_compare.setCheckable(True)
+        self.btn_color_compare.toggled.connect(self.compare_toggled)
+        bar.addWidget(self.btn_color_compare, 1)
+
+        self.btn_reset_color = QPushButton()
+        self.btn_reset_color.clicked.connect(self.reset_color)
+        bar.addWidget(self.btn_reset_color)
+        lay.addLayout(bar)
+
+        seg_row = QHBoxLayout()
+        seg_row.setContentsMargins(0, 2, 0, 2)
+        seg_row.setSpacing(4)
+        self._color_sub_group = QButtonGroup(self)
+        self._color_sub_group.setExclusive(True)
+        seg_style = (
+            "QPushButton { padding: 5px 6px; border: 1px solid #34343C; border-radius: 5px; "
+            "background: #1C1C22; color: #A1A1AA; font-weight: 600; font-size: 12px; } "
+            "QPushButton:checked { background: #2563EB; border-color: #3B82F6; color: #FFFFFF; }"
+        )
+        self.btn_color_sub_basic = QPushButton()
+        self.btn_color_sub_slice = QPushButton()
+        self.btn_color_sub_lut = QPushButton()
+        for idx, btn in enumerate(
+            (self.btn_color_sub_basic, self.btn_color_sub_slice, self.btn_color_sub_lut)
+        ):
+            btn.setCheckable(True)
+            btn.setStyleSheet(seg_style)
+            self._color_sub_group.addButton(btn, idx)
+            seg_row.addWidget(btn, 1)
+        self.btn_color_sub_basic.setChecked(True)
+        self._color_sub_group.idClicked.connect(lambda i: self.color_sub_stack.setCurrentIndex(i))
+        lay.addLayout(seg_row)
+
+        self.color_sub_stack = QStackedWidget()
+        lay.addWidget(self.color_sub_stack)
+
+        # --- Sub-tab 0: Basic (WB + 6-Axis Tone + Vibrance & Saturation) ---
+        page_basic = QWidget()
+        bl = QVBoxLayout(page_basic)
+        bl.setContentsMargins(0, 2, 0, 0)
+        bl.setSpacing(8)
 
         self.gb_wb = QGroupBox()
         wbl = QVBoxLayout(self.gb_wb)
@@ -318,7 +607,7 @@ class InspectorPanel(QFrame):
         for s in (self.sl_temp, self.sl_tint):
             s.value_changed.connect(lambda _v: self.color_changed.emit())
             wbl.addWidget(s)
-        lay.addWidget(self.gb_wb)
+        bl.addWidget(self.gb_wb)
 
         self.gb_tone = QGroupBox()
         tl = QVBoxLayout(self.gb_tone)
@@ -326,23 +615,118 @@ class InspectorPanel(QFrame):
         self.sl_contrast = PrecisionSliderRow("", -100.0, 100.0, 0.0, step=1.0, decimals=0)
         self.sl_highlights = PrecisionSliderRow("", -100.0, 100.0, 0.0, step=1.0, decimals=0)
         self.sl_shadows = PrecisionSliderRow("", -100.0, 100.0, 0.0, step=1.0, decimals=0)
-        self.sl_saturation = PrecisionSliderRow("", -100.0, 100.0, 0.0, step=1.0, decimals=0)
+        self.sl_whites = PrecisionSliderRow("", -100.0, 100.0, 0.0, step=1.0, decimals=0)
+        self.sl_blacks = PrecisionSliderRow("", -100.0, 100.0, 0.0, step=1.0, decimals=0)
         self.sl_vibrance = PrecisionSliderRow("", -100.0, 100.0, 0.0, step=1.0, decimals=0)
+        self.sl_saturation = PrecisionSliderRow("", -100.0, 100.0, 0.0, step=1.0, decimals=0)
         for s in (
             self.sl_exposure,
             self.sl_contrast,
             self.sl_highlights,
             self.sl_shadows,
-            self.sl_saturation,
+            self.sl_whites,
+            self.sl_blacks,
             self.sl_vibrance,
+            self.sl_saturation,
         ):
             s.value_changed.connect(lambda _v: self.color_changed.emit())
             tl.addWidget(s)
-        lay.addWidget(self.gb_tone)
+        bl.addWidget(self.gb_tone)
+        bl.addStretch(1)
+        self.color_sub_stack.addWidget(page_basic)
 
-        self.btn_reset_color = QPushButton()
-        self.btn_reset_color.clicked.connect(self.reset_color)
-        lay.addWidget(self.btn_reset_color)
+        # --- Sub-tab 1: Color Slice (7 vectors: 6 primaries + Skin Tone) ---
+        page_slice = QWidget()
+        sl_lay = QVBoxLayout(page_slice)
+        sl_lay.setContentsMargins(0, 2, 0, 0)
+        sl_lay.setSpacing(8)
+
+        self.gb_slices = QGroupBox()
+        scl = QVBoxLayout(self.gb_slices)
+        scl.setSpacing(6)
+
+        slice_grid = QGridLayout()
+        slice_grid.setSpacing(4)
+        self._slice_btn_group = QButtonGroup(self)
+        self._slice_btn_group.setExclusive(True)
+        for i, key in enumerate(COLOR_SLICE_ORDER):
+            btn = QPushButton()
+            btn.setCheckable(True)
+            btn.clicked.connect(lambda _chk=False, k=key: self._select_color_slice(k))
+            self._slice_btn_group.addButton(btn)
+            self._slice_buttons[key] = btn
+            row, col = (0, i) if i < 4 else (1, i - 4)
+            col_span = 2 if key == "skin" else 1
+            slice_grid.addWidget(btn, row, col, 1, col_span)
+        self._slice_buttons[self._active_slice_key].setChecked(True)
+        scl.addLayout(slice_grid)
+
+        self.lbl_active_slice = QLabel()
+        self.lbl_active_slice.setStyleSheet("font-weight: 600; padding-top: 2px;")
+        scl.addWidget(self.lbl_active_slice)
+
+        self.sl_slice_hue = PrecisionSliderRow("", -30.0, 30.0, 0.0, step=0.5, decimals=1, suffix="°")
+        self.sl_slice_sat = PrecisionSliderRow("", -100.0, 100.0, 0.0, step=1.0, decimals=0)
+        self.sl_slice_lum = PrecisionSliderRow("", -100.0, 100.0, 0.0, step=1.0, decimals=0)
+        for s in (self.sl_slice_hue, self.sl_slice_sat, self.sl_slice_lum):
+            s.value_changed.connect(self._on_slice_slider_changed)
+            scl.addWidget(s)
+
+        slice_btn_row = QHBoxLayout()
+        slice_btn_row.setSpacing(6)
+        self.btn_reset_slice = QPushButton()
+        self.btn_reset_slice.clicked.connect(self._reset_active_slice)
+        self.btn_reset_all_slices = QPushButton()
+        self.btn_reset_all_slices.clicked.connect(self._reset_all_slices)
+        slice_btn_row.addWidget(self.btn_reset_slice, 1)
+        slice_btn_row.addWidget(self.btn_reset_all_slices, 1)
+        scl.addLayout(slice_btn_row)
+
+        sl_lay.addWidget(self.gb_slices)
+        sl_lay.addStretch(1)
+        self.color_sub_stack.addWidget(page_slice)
+
+        # --- Sub-tab 2: 3D LUT (.cube + Intensity) ---
+        page_lut = QWidget()
+        ll = QVBoxLayout(page_lut)
+        ll.setContentsMargins(0, 2, 0, 0)
+        ll.setSpacing(8)
+
+        self.gb_lut = QGroupBox()
+        lul = QVBoxLayout(self.gb_lut)
+        lul.setSpacing(6)
+
+        lut_btns = QHBoxLayout()
+        self.btn_load_lut = QPushButton()
+        self.btn_load_lut.clicked.connect(self._on_load_lut)
+        self.btn_clear_lut = QPushButton()
+        self.btn_clear_lut.clicked.connect(self._on_clear_lut)
+        lut_btns.addWidget(self.btn_load_lut, 1)
+        lut_btns.addWidget(self.btn_clear_lut)
+        lul.addLayout(lut_btns)
+
+        self.lbl_lut_info = QLabel()
+        self.lbl_lut_info.setObjectName("MutedLabel")
+        self.lbl_lut_info.setWordWrap(True)
+        lul.addWidget(self.lbl_lut_info)
+
+        self.sl_lut_intensity = PrecisionSliderRow("", 0.0, 100.0, 100.0, step=1.0, decimals=0, suffix="%")
+        self.sl_lut_intensity.value_changed.connect(lambda _v: self.color_changed.emit())
+        lul.addWidget(self.sl_lut_intensity)
+
+        self.lbl_lut_hint = QLabel()
+        self.lbl_lut_hint.setObjectName("MutedLabel")
+        self.lbl_lut_hint.setWordWrap(True)
+        self.lbl_lut_hint.setStyleSheet("font-size: 11px;")
+        lul.addWidget(self.lbl_lut_hint)
+
+        ll.addWidget(self.gb_lut)
+        ll.addStretch(1)
+        self.color_sub_stack.addWidget(page_lut)
+
+        self._refresh_slice_buttons()
+        self._load_active_slice_sliders()
+        self._refresh_lut_info()
         lay.addStretch(1)
         return w
 
@@ -470,6 +854,35 @@ class InspectorPanel(QFrame):
         lay = QVBoxLayout(w)
         lay.setContentsMargins(10, 10, 10, 10)
         lay.setSpacing(8)
+
+        # 0) Smart Auto Export Recommendation Card
+        self.gb_smart_rec = QGroupBox()
+        srl = QVBoxLayout(self.gb_smart_rec)
+        srl.setSpacing(5)
+
+        self.lbl_rec_source = QLabel()
+        self.lbl_rec_source.setObjectName("MutedLabel")
+        self.lbl_rec_source.setWordWrap(True)
+        srl.addWidget(self.lbl_rec_source)
+
+        self.lbl_rec_summary = QLabel()
+        self.lbl_rec_summary.setWordWrap(True)
+        self.lbl_rec_summary.setStyleSheet("font-size: 12px;")
+        srl.addWidget(self.lbl_rec_summary)
+
+        self.lbl_rec_status = QLabel()
+        self.lbl_rec_status.setWordWrap(True)
+        srl.addWidget(self.lbl_rec_status)
+
+        self.chk_auto_apply_rec = QCheckBox()
+        self.chk_auto_apply_rec.setChecked(True)
+        srl.addWidget(self.chk_auto_apply_rec)
+
+        self.btn_reapply_rec = QPushButton()
+        self.btn_reapply_rec.setEnabled(False)
+        self.btn_reapply_rec.clicked.connect(self.reapply_recommendation_requested)
+        srl.addWidget(self.btn_reapply_rec)
+        lay.addWidget(self.gb_smart_rec)
 
         # 1) One-Click Export Presets
         self.gb_quick = QGroupBox()
@@ -687,6 +1100,127 @@ class InspectorPanel(QFrame):
             self.btn_wb_eyedropper.setChecked(active)
             self.btn_wb_eyedropper.blockSignals(False)
 
+    def _on_inspector_wb_patch_changed(self) -> None:
+        sz = 5 if int(self.combo_wb_patch.currentData() or 3) >= 5 else 3
+        self.wb_patch_size_changed.emit(sz)
+
+    def set_wb_patch_size(self, patch_size: int) -> None:
+        sz = 5 if int(patch_size) >= 5 else 3
+        idx = self.combo_wb_patch.findData(sz)
+        if idx >= 0 and self.combo_wb_patch.currentIndex() != idx:
+            self.combo_wb_patch.blockSignals(True)
+            self.combo_wb_patch.setCurrentIndex(idx)
+            self.combo_wb_patch.blockSignals(False)
+
+    def set_compare_checked(self, active: bool) -> None:
+        active_b = bool(active)
+        if self.btn_color_compare.isChecked() != active_b:
+            self.btn_color_compare.blockSignals(True)
+            self.btn_color_compare.setChecked(active_b)
+            self.btn_color_compare.blockSignals(False)
+
+    def update_histogram(self, frame_bgr) -> None:
+        self.histogram.update_from_bgr(frame_bgr)
+
+    def _refresh_slice_buttons(self) -> None:
+        for key, btn in self._slice_buttons.items():
+            adj = self._color_slices.get(key, ColorSliceAdjustment())
+            modified = not adj.is_identity()
+            swatch = _SLICE_SWATCH_HEX.get(key, "#A1A1AA")
+            label = tr(f"color.slice_{key}")
+            dot = "● " if modified else "○ "
+            btn.setText(f"{dot}{label}")
+            border = "#3B82F6" if key == self._active_slice_key else (swatch if modified else "#34343C")
+            bg = "#272732" if key == self._active_slice_key else "#18181D"
+            btn.setStyleSheet(
+                f"QPushButton {{ padding: 4px 4px; border: 1.5px solid {border}; border-radius: 5px; "
+                f"background: {bg}; color: {'#FFFFFF' if (key == self._active_slice_key or modified) else '#D4D4D8'}; "
+                f"font-size: 11px; font-weight: {'700' if modified else '500'}; text-align: left; }}"
+                f"QPushButton:checked {{ border-color: {swatch}; background: #262634; color: #FFFFFF; }}"
+            )
+            btn.setToolTip(tip("color.slice_skin" if key == "skin" else "color.slice_panel"))
+        active_label = tr(f"color.slice_{self._active_slice_key}")
+        active_swatch = _SLICE_SWATCH_HEX.get(self._active_slice_key, "#FFFFFF")
+        self.lbl_active_slice.setText(
+            f"<span style='color:{active_swatch};'>●</span> {tr('color.slice_editing', name=active_label)}"
+        )
+
+    def _load_active_slice_sliders(self) -> None:
+        adj = self._color_slices.get(self._active_slice_key, ColorSliceAdjustment())
+        self.sl_slice_hue.set_value(adj.hue, emit=False)
+        self.sl_slice_sat.set_value(adj.saturation, emit=False)
+        self.sl_slice_lum.set_value(adj.luminance, emit=False)
+
+    def _select_color_slice(self, key: str) -> None:
+        if key not in COLOR_SLICE_ORDER:
+            return
+        self._active_slice_key = key
+        self._refresh_slice_buttons()
+        self._load_active_slice_sliders()
+
+    def _on_slice_slider_changed(self, _v: float) -> None:
+        self._color_slices[self._active_slice_key] = ColorSliceAdjustment(
+            hue=self.sl_slice_hue.value(),
+            saturation=self.sl_slice_sat.value(),
+            luminance=self.sl_slice_lum.value(),
+        )
+        self._refresh_slice_buttons()
+        self.color_changed.emit()
+
+    def _reset_active_slice(self) -> None:
+        self._color_slices[self._active_slice_key] = ColorSliceAdjustment()
+        self._load_active_slice_sliders()
+        self._refresh_slice_buttons()
+        self.color_changed.emit()
+
+    def _reset_all_slices(self) -> None:
+        self._color_slices = default_color_slices()
+        self._load_active_slice_sliders()
+        self._refresh_slice_buttons()
+        self.color_changed.emit()
+
+    def _refresh_lut_info(self) -> None:
+        if self._lut_path:
+            name = Path(self._lut_path).name
+            if self._lut_size:
+                self.lbl_lut_info.setText(
+                    tr("color.lut_loaded", name=name, size=self._lut_size)
+                )
+            else:
+                self.lbl_lut_info.setText(tr("color.lut_missing", name=name))
+            self.btn_clear_lut.setEnabled(True)
+            self.sl_lut_intensity.setEnabled(True)
+        else:
+            self.lbl_lut_info.setText(tr("color.lut_none"))
+            self.btn_clear_lut.setEnabled(False)
+            self.sl_lut_intensity.setEnabled(False)
+
+    def _on_load_lut(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self, tr("color.dialog_lut_title"), "", tr("color.dialog_lut_filter")
+        )
+        if not path:
+            return
+        try:
+            cube = load_cube_lut(path)
+        except Exception as exc:
+            QMessageBox.critical(
+                self,
+                tr("color.lut_error_title"),
+                tr("color.lut_error_body", err=exc),
+            )
+            return
+        self._lut_path = cube.path or str(Path(path).resolve())
+        self._lut_size = int(cube.size)
+        self._refresh_lut_info()
+        self.color_changed.emit()
+
+    def _on_clear_lut(self) -> None:
+        self._lut_path = None
+        self._lut_size = None
+        self._refresh_lut_info()
+        self.color_changed.emit()
+
     def _update_lock_deadzone_tag(self, pct: float) -> None:
         if pct <= 8.0:
             zone = tr("framing.zone_tight")
@@ -753,14 +1287,80 @@ class InspectorPanel(QFrame):
         if emit:
             self.smoothing_changed.emit()
 
+    def get_headroom_y(self) -> float:
+        """Convert intuitive UI Vertical Offset (+ raises head) to TransformParams.headroom_y."""
+        return -self.sl_headroom_y.value() / 100.0
+
+    def set_headroom_y(self, headroom_y: float, emit: bool = False) -> None:
+        """Set UI Vertical Offset slider from internal headroom_y."""
+        self.sl_headroom_y.set_value(-float(headroom_y) * 100.0, emit=emit)
+
+    def set_custom_resolution_visible(self, visible: bool) -> None:
+        self.gb_custom_res.setVisible(bool(visible))
+
+    def _update_custom_ratio_label(self, width: int, height: int) -> None:
+        ratio = format_aspect_ratio_label(width, height)
+        self.lbl_custom_ratio.setText(tr("framing.custom_ratio_label", ratio=ratio))
+
+    def set_custom_resolution(self, width: int, height: int, emit: bool = False) -> None:
+        ew = snap_even_dimension(width, minimum=320, maximum=4320)
+        eh = snap_even_dimension(height, minimum=320, maximum=4320)
+        self.spin_custom_w.blockSignals(True)
+        self.spin_custom_h.blockSignals(True)
+        self.spin_custom_w.setValue(ew)
+        self.spin_custom_h.setValue(eh)
+        self.spin_custom_w.blockSignals(False)
+        self.spin_custom_h.blockSignals(False)
+        self._update_custom_ratio_label(ew, eh)
+        if emit:
+            self.custom_resolution_changed.emit(ew, eh)
+
+    def _on_custom_dim_changed(self) -> None:
+        ew = snap_even_dimension(self.spin_custom_w.value(), minimum=320, maximum=4320)
+        eh = snap_even_dimension(self.spin_custom_h.value(), minimum=320, maximum=4320)
+        if self.spin_custom_w.value() != ew or self.spin_custom_h.value() != eh:
+            self.spin_custom_w.blockSignals(True)
+            self.spin_custom_h.blockSignals(True)
+            self.spin_custom_w.setValue(ew)
+            self.spin_custom_h.setValue(eh)
+            self.spin_custom_w.blockSignals(False)
+            self.spin_custom_h.blockSignals(False)
+        self._update_custom_ratio_label(ew, eh)
+        self.custom_resolution_changed.emit(ew, eh)
+
+    def _on_swap_wh(self) -> None:
+        self.set_custom_resolution(self.spin_custom_h.value(), self.spin_custom_w.value(), emit=True)
+
+    def set_vertical_clamp_hint(
+        self,
+        hit_bottom: bool,
+        hit_top: bool,
+        vertical_slack: float,
+        zoom: float,
+    ) -> None:
+        """Display non-intrusive guidance when vertical offset hits source frame boundaries."""
+        ui_val = self.sl_headroom_y.value()
+        if vertical_slack <= 1.0 and abs(ui_val) >= 0.5 and zoom <= 1.02:
+            self.lbl_vertical_clamp_hint.setText(tr("framing.vertical_clamp_zoom1"))
+            self.lbl_vertical_clamp_hint.show()
+        elif hit_bottom:
+            self.lbl_vertical_clamp_hint.setText(tr("framing.vertical_clamp_bottom"))
+            self.lbl_vertical_clamp_hint.show()
+        elif hit_top:
+            self.lbl_vertical_clamp_hint.setText(tr("framing.vertical_clamp_top"))
+            self.lbl_vertical_clamp_hint.show()
+        else:
+            self.lbl_vertical_clamp_hint.hide()
+
     def reset_framing(self) -> None:
         self.sl_zoom.set_value(1.00, emit=False)
         self.sl_rotate.set_value(0.0, emit=False)
-        self.sl_headroom_y.set_value(0.08, emit=False)
+        self.set_headroom_y(0.0, emit=False)
         self.sl_headroom_x.set_value(0.00, emit=False)
-        self.sl_smooth_cutoff.set_value(0.45, emit=False)
-        self.sl_deadzone.set_value(1.8, emit=False)
-        self.set_stabilization_config(TrajectoryStabilizationConfig(), emit=False)
+        self.sl_smooth_cutoff.set_value(0.30, emit=False)
+        self.sl_deadzone.set_value(2.5, emit=False)
+        self.lbl_vertical_clamp_hint.hide()
+        self.set_stabilization_config(default_handheld_stabilization_config(), emit=False)
         self.framing_changed.emit()
         self.smoothing_changed.emit()
 
@@ -772,10 +1372,19 @@ class InspectorPanel(QFrame):
             self.sl_contrast,
             self.sl_highlights,
             self.sl_shadows,
-            self.sl_saturation,
+            self.sl_whites,
+            self.sl_blacks,
             self.sl_vibrance,
+            self.sl_saturation,
         ):
             sl.set_value(0.0, emit=False)
+        self._color_slices = default_color_slices()
+        self._load_active_slice_sliders()
+        self._refresh_slice_buttons()
+        self._lut_path = None
+        self._lut_size = None
+        self.sl_lut_intensity.set_value(100.0, emit=False)
+        self._refresh_lut_info()
         self.color_changed.emit()
 
     def set_white_balance(self, temperature: float, tint: float) -> None:
@@ -791,8 +1400,20 @@ class InspectorPanel(QFrame):
             contrast=self.sl_contrast.value(),
             highlights=self.sl_highlights.value(),
             shadows=self.sl_shadows.value(),
+            whites=self.sl_whites.value(),
+            blacks=self.sl_blacks.value(),
             saturation=self.sl_saturation.value(),
             vibrance=self.sl_vibrance.value(),
+            slices={
+                k: ColorSliceAdjustment(
+                    hue=adj.hue,
+                    saturation=adj.saturation,
+                    luminance=adj.luminance,
+                )
+                for k, adj in self._color_slices.items()
+            },
+            lut_path=self._lut_path,
+            lut_intensity=self.sl_lut_intensity.value() / 100.0,
         )
 
     def set_color_params(self, p: ColorGradeParams) -> None:
@@ -802,8 +1423,30 @@ class InspectorPanel(QFrame):
         self.sl_contrast.set_value(p.contrast, emit=False)
         self.sl_highlights.set_value(p.highlights, emit=False)
         self.sl_shadows.set_value(p.shadows, emit=False)
+        self.sl_whites.set_value(p.whites, emit=False)
+        self.sl_blacks.set_value(p.blacks, emit=False)
         self.sl_saturation.set_value(p.saturation, emit=False)
         self.sl_vibrance.set_value(p.vibrance, emit=False)
+
+        self._color_slices = default_color_slices()
+        for k in COLOR_SLICE_ORDER:
+            if k in p.slices:
+                adj = p.slices[k]
+                self._color_slices[k] = ColorSliceAdjustment(
+                    hue=adj.hue, saturation=adj.saturation, luminance=adj.luminance
+                )
+        self._load_active_slice_sliders()
+        self._refresh_slice_buttons()
+
+        self._lut_path = p.lut_path
+        self._lut_size = None
+        if self._lut_path:
+            try:
+                self._lut_size = int(load_cube_lut(self._lut_path).size)
+            except Exception:
+                self._lut_size = None
+        self.sl_lut_intensity.set_value(float(p.lut_intensity) * 100.0, emit=False)
+        self._refresh_lut_info()
         self.color_changed.emit()
 
     def get_watermark_config(self) -> WatermarkConfig:
@@ -870,8 +1513,119 @@ class InspectorPanel(QFrame):
         self._on_export_control_changed()
 
     def _on_export_control_changed(self) -> None:
+        if not self._applying_recommendation:
+            self._export_user_customized = True
         self._refresh_export_ui()
         self.export_changed.emit()
+
+    def mark_export_customized(self, customized: bool = True) -> None:
+        """Flag export profile as user-customized so auto recommendations won't overwrite it."""
+        if self._applying_recommendation:
+            return
+        self._export_user_customized = bool(customized)
+        self._refresh_smart_rec_card()
+
+    def set_smart_recommendation(
+        self, rec: ExportRecommendation | None, apply_now: bool = False
+    ) -> None:
+        """Store Smart Auto Export recommendation and optionally apply it immediately."""
+        self._smart_rec = rec
+        self.btn_reapply_rec.setEnabled(rec is not None)
+        if apply_now and rec is not None:
+            self.apply_smart_recommendation()
+        else:
+            self._refresh_smart_rec_card()
+
+    def apply_smart_recommendation(self) -> None:
+        """Apply the active Smart Auto Export recommendation cleanly without marking customized."""
+        rec = self._smart_rec
+        if rec is None:
+            return
+        self._applying_recommendation = True
+        try:
+            self.set_export_settings(
+                codec=rec.codec,
+                rate_control=rec.rate_control,
+                auto_match_strategy=rec.auto_match_strategy,
+                target_bitrate_mbps=max(10.0, min(300.0, rec.target_bitrate_mbps)),
+                cq_tier=rec.cq_tier,
+                cq_value=rec.cq_value,
+                preserve_color_metadata=rec.preserve_color_metadata,
+                copy_audio=rec.copy_audio,
+                emit=False,
+            )
+            self.export_resolution_requested.emit(
+                rec.aspect_ratio, rec.output_width, rec.output_height
+            )
+            self._export_user_customized = False
+            self._refresh_export_ui()
+            self.export_changed.emit()
+        finally:
+            self._applying_recommendation = False
+
+    def _refresh_smart_rec_card(self) -> None:
+        meta = self._export_video_meta
+        rec = self._smart_rec
+        if meta is None or rec is None:
+            self.lbl_rec_source.setText(tr("export.rec_no_video"))
+            self.lbl_rec_summary.setText("")
+            self.lbl_rec_summary.hide()
+            self.lbl_rec_status.hide()
+            self.btn_reapply_rec.setEnabled(False)
+            return
+
+        bits = "10-bit" if rec.is_10bit_source else "8-bit"
+        vcodec = meta.video_codec or "video"
+        br_txt = (
+            f"{rec.source_bitrate_mbps:.1f} Mbps"
+            if rec.source_bitrate_mbps is not None
+            else "N/A"
+        )
+        self.lbl_rec_source.setText(
+            tr(
+                "export.rec_source_line",
+                w=meta.width,
+                h=meta.height,
+                fps=meta.fps,
+                bits=bits,
+                codec=vcodec,
+                br=br_txt,
+                crop_w=rec.effective_crop_width,
+                crop_h=rec.effective_crop_height,
+            )
+        )
+        res_reason = tr(f"export.rec_reason_{rec.res_reason_key}")
+        rc_label = (
+            f"Auto-Match {rec.target_bitrate_mbps:.1f} Mbps"
+            if rec.rate_control == RateControlMode.AUTO_MATCH_SOURCE
+            else f"CQ {rec.cq_value}"
+        )
+        rc_reason = tr(f"export.rec_reason_{rec.rc_reason_key}")
+        codec_lbl = self._codec_display_label(rec.codec)
+        self.lbl_rec_summary.setText(
+            tr(
+                "export.rec_summary_line",
+                out_w=rec.output_width,
+                out_h=rec.output_height,
+                codec=codec_lbl,
+                rc=rc_label,
+                res_reason=res_reason,
+                rc_reason=rc_reason,
+            )
+        )
+        self.lbl_rec_summary.show()
+        self.lbl_rec_status.show()
+        if self._export_user_customized:
+            self.lbl_rec_status.setText(tr("export.rec_status_custom"))
+            self.lbl_rec_status.setStyleSheet(
+                "color: #F59E0B; font-size: 11px; font-weight: 600;"
+            )
+        else:
+            self.lbl_rec_status.setText(tr("export.rec_status_active"))
+            self.lbl_rec_status.setStyleSheet(
+                "color: #22C55E; font-size: 11px; font-weight: 600;"
+            )
+        self.btn_reapply_rec.setEnabled(True)
 
     def set_encoder_capabilities(self, caps: dict[str, bool]) -> None:
         """Update codec labels with runtime hardware probe results."""
@@ -914,6 +1668,8 @@ class InspectorPanel(QFrame):
         spec = QUICK_EXPORT_PRESETS.get(key)
         if spec is None:
             return
+        if not self._applying_recommendation:
+            self._export_user_customized = True
         self.set_export_settings(
             codec=spec.codec,
             rate_control=spec.rate_control,
@@ -1163,6 +1919,21 @@ class InspectorPanel(QFrame):
         self.tabs.setTabText(3, tr("tab.export"))
 
         # --- Framing Tab ---
+        self.gb_custom_res.setTitle(tr("framing.group_custom_res"))
+        self.gb_custom_res.setToolTip(tip("framing.custom_res"))
+        self.lbl_custom_w.setText(tr("framing.custom_width"))
+        self.lbl_custom_h.setText(tr("framing.custom_height"))
+        self.spin_custom_w.setToolTip(tip("framing.custom_res"))
+        self.spin_custom_h.setToolTip(tip("framing.custom_res"))
+        self._update_custom_ratio_label(self.spin_custom_w.value(), self.spin_custom_h.value())
+        self.lbl_ratio_calc.setText(tr("framing.custom_ratio_calc"))
+        self.btn_apply_ratio.setText(tr("framing.custom_apply_ratio"))
+        self.btn_apply_ratio.setToolTip(tip("framing.custom_apply_ratio"))
+        self.btn_swap_wh.setText(tr("framing.custom_swap_wh"))
+        self.btn_swap_wh.setToolTip(tip("framing.custom_swap_wh"))
+        self.btn_match_source.setText(tr("framing.custom_match_source"))
+        self.btn_match_source.setToolTip(tip("framing.custom_match_source"))
+
         self.gb_cam.setTitle(tr("framing.group_reframe"))
         self.sl_zoom.set_title(tr("framing.zoom"))
         self.sl_zoom.set_tooltip_key("framing.zoom")
@@ -1170,6 +1941,7 @@ class InspectorPanel(QFrame):
         self.sl_rotate.set_tooltip_key("framing.rotation")
         self.sl_headroom_y.set_title(tr("framing.headroom_y"))
         self.sl_headroom_y.set_tooltip_key("framing.headroom_y")
+        self.lbl_vertical_dir_hint.setText(tr("framing.vertical_dir_hint"))
         self.sl_headroom_x.set_title(tr("framing.headroom_x"))
         self.sl_headroom_x.set_tooltip_key("framing.headroom_x")
 
@@ -1212,8 +1984,27 @@ class InspectorPanel(QFrame):
         self.btn_reset_framing.setText(tr("framing.reset"))
 
         # --- Color Tab ---
-        self.btn_wb_eyedropper.setText(tr("color.wb_eyedropper"))
+        self.histogram.set_empty_text(tr("color.histogram_empty"))
+        self.histogram.setToolTip(tip("color.histogram"))
+        self.btn_wb_eyedropper.setText(tr("color.wb_short"))
         self.btn_wb_eyedropper.setToolTip(tip("color.wb_eyedropper"))
+        self.combo_wb_patch.setToolTip(tip("preview.wb_patch"))
+        self.combo_wb_patch.blockSignals(True)
+        for i in range(self.combo_wb_patch.count()):
+            sz = int(self.combo_wb_patch.itemData(i) or 3)
+            self.combo_wb_patch.setItemText(
+                i, tr("preview.wb_patch_5" if sz >= 5 else "preview.wb_patch_3")
+            )
+        self.combo_wb_patch.blockSignals(False)
+        self.btn_color_compare.setText(tr("color.compare_short"))
+        self.btn_color_compare.setToolTip(tip("color.compare"))
+        self.btn_reset_color.setText(tr("color.reset_short"))
+        self.btn_reset_color.setToolTip(tip("color.reset"))
+
+        self.btn_color_sub_basic.setText(tr("color.sub_basic"))
+        self.btn_color_sub_slice.setText(tr("color.sub_slice"))
+        self.btn_color_sub_lut.setText(tr("color.sub_lut"))
+
         self.gb_wb.setTitle(tr("color.group_wb"))
         self.sl_temp.set_title(tr("color.temp"))
         self.sl_temp.set_tooltip_key("color.temp")
@@ -1229,11 +2020,36 @@ class InspectorPanel(QFrame):
         self.sl_highlights.set_tooltip_key("color.highlights")
         self.sl_shadows.set_title(tr("color.shadows"))
         self.sl_shadows.set_tooltip_key("color.shadows")
-        self.sl_saturation.set_title(tr("color.saturation"))
-        self.sl_saturation.set_tooltip_key("color.saturation")
+        self.sl_whites.set_title(tr("color.whites"))
+        self.sl_whites.set_tooltip_key("color.whites")
+        self.sl_blacks.set_title(tr("color.blacks"))
+        self.sl_blacks.set_tooltip_key("color.blacks")
         self.sl_vibrance.set_title(tr("color.vibrance"))
         self.sl_vibrance.set_tooltip_key("color.vibrance")
-        self.btn_reset_color.setText(tr("color.reset"))
+        self.sl_saturation.set_title(tr("color.saturation"))
+        self.sl_saturation.set_tooltip_key("color.saturation")
+
+        self.gb_slices.setTitle(tr("color.group_slices"))
+        self.gb_slices.setToolTip(tip("color.slice_panel"))
+        self._refresh_slice_buttons()
+        self.sl_slice_hue.set_title(tr("color.slice_hue"))
+        self.sl_slice_hue.set_tooltip_key("color.slice_hue")
+        self.sl_slice_sat.set_title(tr("color.slice_sat"))
+        self.sl_slice_sat.set_tooltip_key("color.slice_sat")
+        self.sl_slice_lum.set_title(tr("color.slice_lum"))
+        self.sl_slice_lum.set_tooltip_key("color.slice_lum")
+        self.btn_reset_slice.setText(tr("color.reset_slice"))
+        self.btn_reset_all_slices.setText(tr("color.reset_all_slices"))
+
+        self.gb_lut.setTitle(tr("color.group_lut"))
+        self.gb_lut.setToolTip(tip("color.lut_panel"))
+        self.btn_load_lut.setText(tr("color.lut_load"))
+        self.btn_load_lut.setToolTip(tip("color.lut_panel"))
+        self.btn_clear_lut.setText(tr("color.lut_clear"))
+        self.sl_lut_intensity.set_title(tr("color.lut_intensity"))
+        self.sl_lut_intensity.set_tooltip_key("color.lut_intensity")
+        self.lbl_lut_hint.setText(tr("color.lut_hint"))
+        self._refresh_lut_info()
 
         # --- Watermark Tab ---
         self.chk_wm_enabled.setText(tr("wm.enable"))
@@ -1269,6 +2085,13 @@ class InspectorPanel(QFrame):
         self._update_wm_pos_label()
 
         # --- Export Tab ---
+        self.gb_smart_rec.setTitle(tr("export.group_smart_rec"))
+        self.gb_smart_rec.setToolTip(tip("export.smart_rec"))
+        self.chk_auto_apply_rec.setText(tr("export.rec_auto_apply"))
+        self.chk_auto_apply_rec.setToolTip(tip("export.rec_auto_apply"))
+        self.btn_reapply_rec.setText(tr("export.rec_reapply"))
+        self.btn_reapply_rec.setToolTip(tip("export.rec_reapply"))
+
         self.gb_quick.setTitle(tr("export.group_quick"))
         for key, btn in self._quick_preset_buttons.items():
             btn.setText(tr(f"export.preset_{key}"))
@@ -1365,4 +2188,5 @@ class InspectorPanel(QFrame):
         self.lbl_audio_meta.setToolTip(tip("export.copy_audio"))
 
         self.gb_est.setTitle(tr("export.group_est"))
+        self._refresh_smart_rec_card()
         self._refresh_export_ui()

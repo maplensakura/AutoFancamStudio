@@ -18,7 +18,12 @@ from core.exporter import (
     codec_to_legacy_preset,
     preset_to_codec,
 )
-from core.transform import ANCHOR_BBOX_CENTER, ANCHOR_SMART_CORE
+from core.transform import (
+    ANCHOR_BBOX_CENTER,
+    ANCHOR_SMART_CORE,
+    RESOLUTION_PRESETS,
+    snap_even_dimension,
+)
 from core.watermark import WatermarkConfig
 
 
@@ -157,10 +162,15 @@ class StudioPreset:
         target_mbps = max(10.0, min(300.0, float(data.get("target_bitrate_mbps", 50.0))))
         cq_val = max(1, min(51, int(data.get("cq_value", 15))))
 
+        raw_ar = str(data.get("aspect_ratio", "9:16"))
+        aspect_ratio = raw_ar if (raw_ar == "Custom" or raw_ar in RESOLUTION_PRESETS) else "Custom"
+        out_w = snap_even_dimension(data.get("output_width", 1080), minimum=64, maximum=4320)
+        out_h = snap_even_dimension(data.get("output_height", 1920), minimum=64, maximum=4320)
+
         return cls(
-            aspect_ratio=str(data.get("aspect_ratio", "9:16")),
-            output_width=int(data.get("output_width", 1080)),
-            output_height=int(data.get("output_height", 1920)),
+            aspect_ratio=aspect_ratio,
+            output_width=out_w,
+            output_height=out_h,
             zoom=float(data.get("zoom", 1.0)),
             rotation_deg=float(data.get("rotation_deg", 0.0)),
             headroom_x=float(data.get("headroom_x", 0.0)),

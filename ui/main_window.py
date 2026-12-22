@@ -38,6 +38,7 @@ from core.exporter import (
     RateControlMode,
     codec_to_legacy_preset,
     preset_to_codec,
+    recommend_export_profile,
 )
 from core.paths import (
     APP_NAME,
@@ -55,10 +56,15 @@ from core.tracker import (
     relock_at_frame,
 )
 from core.transform import (
+    ASPECT_PRESETS,
     RESOLUTION_PRESETS,
     TrajectoryStabilizationConfig,
     TransformParams,
     apply_stabilization_to_track,
+    compute_clamped_affine,
+    compute_native_resolution_for_ratio,
+    format_aspect_ratio_label,
+    snap_even_dimension,
 )
 from core.video_io import VideoFrameData, VideoMetadata, VideoReader
 from ui.i18n import (
@@ -102,6 +108,7 @@ class MainWindow(QMainWindow):
         self._proxy_reader: VideoReader | None = None
         self._play_iter: Iterator[VideoFrameData] | None = None
         self._frame_cache: OrderedDict[int, tuple[float, np.ndarray]] = OrderedDict()
+        self._hires_cache: tuple[int, float, np.ndarray] | None = None
         self._cache_limit = 96
         self._current_frame_idx = 0
         self._is_playing = False
@@ -109,6 +116,9 @@ class MainWindow(QMainWindow):
         self._extract_worker: KeyframeExtractWorker | None = None
         self._export_worker: ExportWorker | None = None
         self._probe_worker: EncoderProbeWorker | None = None
+        self._encoder_caps: dict[str, bool] | None = None
+        self._hist_tick_counter: int = 0
+        self._applying_rec_res: bool = False
 
         self._play_timer = QTimer(self)
         self._play_timer.timeout.connect(self._on_play_tick)
@@ -117,6 +127,10 @@ class MainWindow(QMainWindow):
         self._scrub_timer.setSingleShot(True)
         self._scrub_timer.timeout.connect(self._flush_scrub_seek)
         self._pending_scrub_idx: int | None = None
+
+        self._traj_timer = QTimer(self)
+        self._traj_timer.setSingleShot(True)
+        self._traj_timer.timeout.connect(self._flush_recompute_trajectory)
 
         self._build_ui()
         self._connect_signals()
@@ -155,7 +169,7 @@ class MainWindow(QMainWindow):
         self.lbl_aspect = QLabel()
         tl.addWidget(self.lbl_aspect)
         self.combo_aspect = QComboBox()
-        for ar in ("9:16", "4:5", "1:1", "16:9", "3:4", "Custom"):
+        for ar in ("9:16", "2:3", "3:2", "4:5", "3:4", "1:1", "16:9", "Custom"):
             self.combo_aspect.addItem(ar, ar)
         tl.addWidget(self.combo_aspect)
 
@@ -166,22 +180,27 @@ class MainWindow(QMainWindow):
         tl.addWidget(self.combo_res)
 
         self.spin_custom_w = QSpinBox()
-        self.spin_custom_w.setRange(256, 4320)
+        self.spin_custom_w.setRange(320, 4320)
         self.spin_custom_w.setSingleStep(2)
         self.spin_custom_w.setValue(1080)
         self.spin_custom_w.hide()
         tl.addWidget(self.spin_custom_w)
 
-        self.lbl_x = QLabel("x")
+        self.lbl_x = QLabel("×")
         self.lbl_x.hide()
         tl.addWidget(self.lbl_x)
 
         self.spin_custom_h = QSpinBox()
-        self.spin_custom_h.setRange(256, 4320)
+        self.spin_custom_h.setRange(320, 4320)
         self.spin_custom_h.setSingleStep(2)
         self.spin_custom_h.setValue(1920)
         self.spin_custom_h.hide()
         tl.addWidget(self.spin_custom_h)
+
+        self.lbl_top_custom_ratio = QLabel("")
+        self.lbl_top_custom_ratio.setStyleSheet("color: #60A5FA; font-size: 11px; font-weight: 600;")
+        self.lbl_top_custom_ratio.hide()
+        tl.addWidget(self.lbl_top_custom_ratio)
 
         self.btn_save_preset = QPushButton()
         self.btn_load_preset = QPushButton()
@@ -270,8 +289,8 @@ class MainWindow(QMainWindow):
         self.btn_pick_target.clicked.connect(self._open_target_picker)
         self.combo_aspect.currentIndexChanged.connect(self._on_aspect_changed)
         self.combo_res.currentIndexChanged.connect(self._on_res_changed)
-        self.spin_custom_w.valueChanged.connect(lambda _v: self._on_framing_changed())
-        self.spin_custom_h.valueChanged.connect(lambda _v: self._on_framing_changed())
+        self.spin_custom_w.valueChanged.connect(self._on_manual_res_changed)
+        self.spin_custom_h.valueChanged.connect(self._on_manual_res_changed)
         self.btn_save_preset.clicked.connect(self._on_save_preset)
         self.btn_load_preset.clicked.connect(self._on_load_preset)
         self.btn_about.clicked.connect(self._on_about_clicked)
@@ -282,11 +301,15 @@ class MainWindow(QMainWindow):
         # Preview <-> Inspector bindings
         self.preview.eyedropper_mode_changed.connect(self.inspector.set_eyedropper_checked)
         self.inspector.eyedropper_toggled.connect(self.preview.set_eyedropper_mode)
+        self.preview.wb_patch_size_changed.connect(self.inspector.set_wb_patch_size)
+        self.inspector.wb_patch_size_changed.connect(self.preview.set_wb_patch_size)
+        self.inspector.compare_toggled.connect(self.preview.set_compare_toggle)
         self.preview.white_balance_picked.connect(
             lambda res: self.inspector.set_white_balance(res.temperature, res.tint)
         )
         self.preview.watermark_dragged.connect(self.inspector.set_custom_watermark_pos)
-        self.preview.compare_changed.connect(lambda _b: self._render_current_frame())
+        self.preview.compare_changed.connect(self._on_preview_compare_changed)
+        self.preview.high_res_needed_changed.connect(lambda _hi: self._render_current_frame())
 
         self.inspector.framing_changed.connect(self._on_framing_changed)
         self.inspector.smoothing_changed.connect(self._on_smoothing_changed)
@@ -294,6 +317,10 @@ class MainWindow(QMainWindow):
         self.inspector.watermark_changed.connect(self._render_current_frame)
         self.inspector.export_changed.connect(self._on_inspector_export_changed)
         self.inspector.export_resolution_requested.connect(self._on_export_resolution_requested)
+        self.inspector.reapply_recommendation_requested.connect(self._on_reapply_recommendation)
+        self.inspector.custom_resolution_changed.connect(self._on_inspector_custom_res_changed)
+        self.inspector.custom_ratio_apply_requested.connect(self._on_custom_ratio_apply)
+        self.inspector.custom_match_source_requested.connect(self._on_custom_match_source)
         self.combo_export_preset.currentIndexChanged.connect(self._on_top_export_combo_changed)
 
         # Timeline bindings
@@ -397,6 +424,7 @@ class MainWindow(QMainWindow):
         if self._export_worker is None:
             self.statusBar().showMessage(tr("status.ready"))
 
+        self.preview.retranslate_ui()
         self.inspector.retranslate_ui()
         self.timeline.retranslate_ui()
 
@@ -443,6 +471,7 @@ class MainWindow(QMainWindow):
         self._stop_playback()
         self._close_proxy_reader()
         self._frame_cache.clear()
+        self._hires_cache = None
         self.track_result = None
         self.stabilization_states = []
         self.keyframes = []
@@ -465,6 +494,7 @@ class MainWindow(QMainWindow):
         self.btn_pick_target.setEnabled(True)
         self.btn_export.setEnabled(False)
         self.timeline.set_track_result(None, meta.frame_count_estimate, meta.fps)
+        self._refresh_smart_recommendation(apply_now=self.inspector.chk_auto_apply_rec.isChecked())
         self._sync_export_context()
         self._render_current_frame()
 
@@ -485,11 +515,15 @@ class MainWindow(QMainWindow):
         self.combo_res.blockSignals(True)
         self.combo_res.clear()
         is_custom_ar = aspect == "Custom"
+        default_idx = 0
+        default_wh = ASPECT_PRESETS.get(aspect)
         if not is_custom_ar and aspect in RESOLUTION_PRESETS:
-            for label, w, h in RESOLUTION_PRESETS[aspect]:
+            for idx, (label, w, h) in enumerate(RESOLUTION_PRESETS[aspect]):
                 self.combo_res.addItem(label, (w, h))
+                if default_wh is not None and (w, h) == default_wh:
+                    default_idx = idx
         self.combo_res.addItem(tr("top.custom"), None)
-        self.combo_res.setCurrentIndex(0)
+        self.combo_res.setCurrentIndex(default_idx)
         self.combo_res.blockSignals(False)
         self._sync_custom_res_visibility()
 
@@ -499,10 +533,20 @@ class MainWindow(QMainWindow):
         self.spin_custom_w.setVisible(show_custom)
         self.lbl_x.setVisible(show_custom)
         self.spin_custom_h.setVisible(show_custom)
+        self.lbl_top_custom_ratio.setVisible(show_custom)
+        self.inspector.set_custom_resolution_visible(show_custom)
+        if show_custom:
+            ew = snap_even_dimension(self.spin_custom_w.value(), minimum=320, maximum=4320)
+            eh = snap_even_dimension(self.spin_custom_h.value(), minimum=320, maximum=4320)
+            self.lbl_top_custom_ratio.setText(format_aspect_ratio_label(ew, eh))
+            self.inspector.set_custom_resolution(ew, eh, emit=False)
 
     def _on_aspect_changed(self) -> None:
         ar = str(self.combo_aspect.currentData())
         self._populate_resolutions(ar)
+        if not self._applying_rec_res and self.video_meta is not None:
+            self._refresh_smart_recommendation(apply_now=False)
+            self.inspector.mark_export_customized(True)
         self._on_framing_changed()
 
     def _on_res_changed(self) -> None:
@@ -515,14 +559,50 @@ class MainWindow(QMainWindow):
             self.spin_custom_w.blockSignals(False)
             self.spin_custom_h.blockSignals(False)
         self._sync_custom_res_visibility()
+        if not self._applying_rec_res and self.video_meta is not None:
+            self._refresh_smart_recommendation(apply_now=False)
+            self.inspector.mark_export_customized(True)
         self._on_framing_changed()
+
+    def _apply_custom_wh_both(self, width: int, height: int, mark_custom: bool = True) -> None:
+        ew = snap_even_dimension(width, minimum=320, maximum=4320)
+        eh = snap_even_dimension(height, minimum=320, maximum=4320)
+        self.spin_custom_w.blockSignals(True)
+        self.spin_custom_h.blockSignals(True)
+        self.spin_custom_w.setValue(ew)
+        self.spin_custom_h.setValue(eh)
+        self.spin_custom_w.blockSignals(False)
+        self.spin_custom_h.blockSignals(False)
+        self.inspector.set_custom_resolution(ew, eh, emit=False)
+        self.lbl_top_custom_ratio.setText(format_aspect_ratio_label(ew, eh))
+        if mark_custom and not self._applying_rec_res and self.video_meta is not None:
+            self._refresh_smart_recommendation(apply_now=False)
+            self.inspector.mark_export_customized(True)
+        self._on_framing_changed()
+
+    def _on_manual_res_changed(self) -> None:
+        self._apply_custom_wh_both(self.spin_custom_w.value(), self.spin_custom_h.value())
+
+    def _on_inspector_custom_res_changed(self, width: int, height: int) -> None:
+        self._apply_custom_wh_both(width, height)
+
+    def _on_custom_ratio_apply(self, ratio_w: float, ratio_h: float) -> None:
+        sw = self.video_meta.width if self.video_meta is not None else 1920
+        sh = self.video_meta.height if self.video_meta is not None else 1080
+        ew, eh = compute_native_resolution_for_ratio(sw, sh, ratio_w, ratio_h)
+        self._apply_custom_wh_both(ew, eh)
+
+    def _on_custom_match_source(self) -> None:
+        if self.video_meta is None:
+            return
+        self._apply_custom_wh_both(self.video_meta.width, self.video_meta.height)
 
     def get_output_resolution(self) -> tuple[int, int]:
         data = self.combo_res.currentData()
         if isinstance(data, tuple) and len(data) == 2 and self.combo_aspect.currentData() != "Custom":
             return int(data[0]), int(data[1])
-        w = max(2, (self.spin_custom_w.value() // 2) * 2)
-        h = max(2, (self.spin_custom_h.value() // 2) * 2)
+        w = snap_even_dimension(self.spin_custom_w.value(), minimum=320, maximum=4320)
+        h = snap_even_dimension(self.spin_custom_h.value(), minimum=320, maximum=4320)
         return w, h
 
     def get_transform_params(self) -> TransformParams:
@@ -533,7 +613,7 @@ class MainWindow(QMainWindow):
             zoom=self.inspector.sl_zoom.value(),
             rotation_deg=self.inspector.sl_rotate.value(),
             headroom_x=self.inspector.sl_headroom_x.value(),
-            headroom_y=self.inspector.sl_headroom_y.value(),
+            headroom_y=self.inspector.get_headroom_y(),
         )
 
     # ------------------------------------------------------------------
@@ -550,6 +630,8 @@ class MainWindow(QMainWindow):
             keyframes=self.keyframes,
             detector=self.detector,
             default_proxy_dim=1280,
+            one_euro_min_cutoff=self.inspector.sl_smooth_cutoff.value(),
+            deadzone_ratio=self.inspector.sl_deadzone.value() / 100.0,
             parent=self,
         )
         if dlg.exec() == TargetPickerDialog.DialogCode.Accepted and dlg.track_result is not None:
@@ -608,11 +690,18 @@ class MainWindow(QMainWindow):
             setattr(self.track_result, "stabilization_states", [])
             self.stabilization_states = []
 
-    def _on_framing_changed(self) -> None:
-        self._sync_export_context()
+    def _flush_recompute_trajectory(self) -> None:
+        if self._traj_timer.isActive():
+            self._traj_timer.stop()
         if self.track_result is not None and self.inspector.get_stabilization_config().is_active():
             self._recompute_trajectory()
+            self._render_current_frame()
+
+    def _on_framing_changed(self) -> None:
+        self._sync_export_context()
         self._render_current_frame()
+        if self.track_result is not None and self.inspector.get_stabilization_config().is_active():
+            self._traj_timer.start(40)
 
     def _populate_top_export_combo(self) -> None:
         self.combo_export_preset.blockSignals(True)
@@ -643,9 +732,43 @@ class MainWindow(QMainWindow):
         self._probe_worker.finished_ok.connect(self._on_encoder_probe_done)
         self._probe_worker.start()
 
+    def _on_preview_compare_changed(self, bypass: bool) -> None:
+        self.inspector.set_compare_checked(self.preview.btn_compare.isChecked())
+        self._render_current_frame()
+
     def _on_encoder_probe_done(self, caps: dict[str, bool]) -> None:
-        self._probe_worker = None
+        if self._probe_worker is not None and (
+            self.sender() is self._probe_worker or self._probe_worker.isFinished()
+        ):
+            self._probe_worker = None
+        self._encoder_caps = dict(caps)
         self.inspector.set_encoder_capabilities(caps)
+        # Update recommendation backend metadata without overwriting user-customized settings
+        if self.video_meta is not None:
+            self._refresh_smart_recommendation(apply_now=False)
+
+    def _refresh_smart_recommendation(self, apply_now: bool = False) -> None:
+        if self.video_meta is None:
+            self.inspector.set_smart_recommendation(None, apply_now=False)
+            return
+        aspect = str(self.combo_aspect.currentData() or "9:16")
+        custom_size = self.get_output_resolution() if aspect == "Custom" else None
+        rec = recommend_export_profile(
+            self.video_meta,
+            aspect_ratio=aspect,
+            encoder_caps=self._encoder_caps,
+            custom_size=custom_size,
+        )
+        self._applying_rec_res = apply_now
+        try:
+            self.inspector.set_smart_recommendation(rec, apply_now=apply_now)
+        finally:
+            self._applying_rec_res = False
+
+    def _on_reapply_recommendation(self) -> None:
+        if self.video_meta is None:
+            return
+        self._refresh_smart_recommendation(apply_now=True)
 
     def _sync_export_context(self) -> None:
         w, h = self.get_output_resolution()
@@ -658,6 +781,8 @@ class MainWindow(QMainWindow):
         except Exception:
             codec = preset_to_codec(raw)
         self.inspector.set_export_codec(codec, emit=False)
+        if self.video_meta is not None:
+            self.inspector.mark_export_customized(True)
 
     def _on_inspector_export_changed(self) -> None:
         codec_val = self.inspector.get_export_codec().value
@@ -738,25 +863,55 @@ class MainWindow(QMainWindow):
         self._cache_put(idx, fdata.pts, fdata.bgr)
         return (fdata.pts, fdata.bgr)
 
+    def _get_frame_for_preview(
+        self, idx: int, high_res: bool
+    ) -> tuple[float, np.ndarray] | None:
+        if high_res and not self._is_playing:
+            if self._hires_cache is not None and self._hires_cache[0] == idx:
+                return (self._hires_cache[1], self._hires_cache[2])
+            if self._proxy_reader is not None:
+                pts = self._pts_for_frame(idx)
+                fdata = self._proxy_reader.read_frame_at_time(pts, proxy_max_dim=1920)
+                if fdata is not None and fdata.bgr is not None:
+                    self._hires_cache = (idx, fdata.pts, fdata.bgr)
+                    return (fdata.pts, fdata.bgr)
+        return self._get_proxy_frame(idx)
+
     def _render_current_frame(self) -> None:
         if self.video_meta is None:
             return
         idx = self._current_frame_idx
-        item = self._get_proxy_frame(idx)
+        want_hires = (not self._is_playing) and self.preview.needs_high_res_preview()
+        item = self._get_frame_for_preview(idx, high_res=want_hires)
         if item is None:
             return
         pts, bgr = item
         center, state = self._center_and_state_for_frame(idx)
+        tp = self.get_transform_params()
+        try:
+            _, info = compute_clamped_affine(
+                self.video_meta.width, self.video_meta.height, center, tp
+            )
+            self.inspector.set_vertical_clamp_hint(
+                hit_bottom=bool(info.get("hit_bottom_clamp", 0.0) > 0.5),
+                hit_top=bool(info.get("hit_top_clamp", 0.0) > 0.5),
+                vertical_slack=float(info.get("vertical_slack", 0.0)),
+                zoom=tp.zoom,
+            )
+        except Exception:
+            pass
         self.preview.render_frame(
             source_bgr=bgr,
             src_full_w=self.video_meta.width,
             src_full_h=self.video_meta.height,
             center_full_xy=center,
-            transform_params=self.get_transform_params(),
+            transform_params=tp,
             grade_params=self.inspector.get_color_params(),
             watermark_cfg=self.inspector.get_watermark_config(),
             frame_state=state,
+            proxy_max_dim_override=1080 if want_hires else 720,
         )
+        self.inspector.update_histogram(self.preview.last_graded_bgr)
         self.timeline.set_current_frame(idx, pts=pts)
 
     def seek_to_frame(self, idx: int) -> None:
@@ -807,10 +962,13 @@ class MainWindow(QMainWindow):
         self._play_timer.start(max(15, int(round(1000.0 / fps))))
 
     def _stop_playback(self) -> None:
+        was_playing = self._is_playing
         self._is_playing = False
         self._play_timer.stop()
         self._play_iter = None
         self.timeline.set_playing(False)
+        if was_playing and self.preview.needs_high_res_preview():
+            self._render_current_frame()
 
     def _on_play_tick(self) -> None:
         if not self._is_playing or self._play_iter is None or self.video_meta is None:
@@ -847,6 +1005,9 @@ class MainWindow(QMainWindow):
             watermark_cfg=self.inspector.get_watermark_config(),
             frame_state=state,
         )
+        self._hist_tick_counter += 1
+        if self._hist_tick_counter % 2 == 0:
+            self.inspector.update_histogram(self.preview.last_graded_bgr)
         self.timeline.set_current_frame(idx, pts=fdata.pts)
 
     # ------------------------------------------------------------------
@@ -907,7 +1068,7 @@ class MainWindow(QMainWindow):
             zoom=self.inspector.sl_zoom.value(),
             rotation_deg=self.inspector.sl_rotate.value(),
             headroom_x=self.inspector.sl_headroom_x.value(),
-            headroom_y=self.inspector.sl_headroom_y.value(),
+            headroom_y=self.inspector.get_headroom_y(),
             one_euro_min_cutoff=self.inspector.sl_smooth_cutoff.value(),
             deadzone_ratio=self.inspector.sl_deadzone.value() / 100.0,
             stationary_lock_enabled=stab.stationary_lock,
@@ -944,13 +1105,14 @@ class MainWindow(QMainWindow):
             custom_idx = self.combo_res.findData(None)
             if custom_idx >= 0:
                 self.combo_res.setCurrentIndex(custom_idx)
-            self.spin_custom_w.setValue(preset.output_width)
-            self.spin_custom_h.setValue(preset.output_height)
+            ew = snap_even_dimension(preset.output_width, minimum=320, maximum=4320)
+            eh = snap_even_dimension(preset.output_height, minimum=320, maximum=4320)
+            self._apply_custom_wh_both(ew, eh, mark_custom=False)
 
         self.inspector.sl_zoom.set_value(preset.zoom, emit=False)
         self.inspector.sl_rotate.set_value(preset.rotation_deg, emit=False)
         self.inspector.sl_headroom_x.set_value(preset.headroom_x, emit=False)
-        self.inspector.sl_headroom_y.set_value(preset.headroom_y, emit=False)
+        self.inspector.set_headroom_y(preset.headroom_y, emit=False)
         self.inspector.sl_smooth_cutoff.set_value(preset.one_euro_min_cutoff, emit=False)
         self.inspector.sl_deadzone.set_value(preset.deadzone_ratio * 100.0, emit=False)
         self.inspector.set_stabilization_config(
@@ -996,6 +1158,8 @@ class MainWindow(QMainWindow):
         self._on_inspector_export_changed()
         self._sync_export_context()
 
+        if self._traj_timer.isActive():
+            self._traj_timer.stop()
         self._on_smoothing_changed()
         self._render_current_frame()
 
@@ -1028,9 +1192,15 @@ class MainWindow(QMainWindow):
         not_found = tr("dialog.not_found")
         ff_path = find_ffmpeg() or not_found
         fp_path = find_ffprobe() or not_found
-        QMessageBox.about(
-            self,
-            tr("dialog.about_title", app_name=APP_NAME),
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Information)
+        box.setWindowTitle(tr("dialog.about_title", app_name=APP_NAME))
+        box.setTextFormat(Qt.TextFormat.RichText)
+        box.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextBrowserInteraction
+            | Qt.TextInteractionFlag.LinksAccessibleByMouse
+        )
+        box.setText(
             tr(
                 "dialog.about_body",
                 app_name=APP_NAME,
@@ -1040,8 +1210,11 @@ class MainWindow(QMainWindow):
                 ffprobe=fp_path,
                 presets=get_presets_dir(),
                 log=get_log_file(),
-            ),
+            )
         )
+        for lbl in box.findChildren(QLabel):
+            lbl.setOpenExternalLinks(True)
+        box.exec()
 
     # ------------------------------------------------------------------
     # Full-Resolution FFmpeg Export
@@ -1052,6 +1225,9 @@ class MainWindow(QMainWindow):
             return
 
         self._stop_playback()
+        if self._traj_timer.isActive():
+            self._traj_timer.stop()
+            self._recompute_trajectory()
         export_cfg = self.inspector.get_export_config()
         src = Path(self.video_path)
         ext = export_cfg.container_extension()

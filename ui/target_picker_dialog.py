@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 from typing import Sequence
 
 import cv2
@@ -28,7 +29,13 @@ from core.sampler import SampledKeyframe, YOLOPersonDetector
 from core.tracker import IdentityBank, TrackResult, TrackerConfig
 from core.video_io import VideoMetadata
 from ui.i18n import tip, tr
-from ui.workers import KeyframeExtractWorker, TrackingWorker
+from ui.workers import (
+    KeyframeExtractWorker,
+    SingleKeyframeResampleWorker,
+    TrackingWorker,
+)
+
+_TILE_REFRESH_OFFSETS: tuple[float, ...] = (1.5, -1.5, 3.0, -3.0, 0.0)
 
 
 def _bgr_to_qpixmap(bgr: np.ndarray, target_w: int = 340) -> tuple[QPixmap, float]:
@@ -43,24 +50,84 @@ def _bgr_to_qpixmap(bgr: np.ndarray, target_w: int = 340) -> tuple[QPixmap, floa
 
 
 class _KeyframeTile(QWidget):
-    """Clickable keyframe thumbnail with numbered person boxes and green active selection."""
+    """Clickable keyframe thumbnail with numbered person boxes, active selection, and refresh button."""
 
     detection_toggled = Signal(int, int)  # sample_index, det_id
+    refresh_requested = Signal(int)  # sample_index
 
     def __init__(self, keyframe: SampledKeyframe, tile_width: int = 320, parent=None) -> None:
         super().__init__(parent)
         self.keyframe = keyframe
+        self.orig_timestamp: float = float(keyframe.timestamp)
+        self.refresh_step: int = 0
+        self._delta_sec: float = 0.0
+        self._busy: bool = False
+        self._tile_width: int = int(tile_width)
         self.selected_det_id: int | None = None
         self._base_pixmap, self._scale = _bgr_to_qpixmap(keyframe.frame_bgr, target_w=tile_width)
         self.setFixedSize(self._base_pixmap.size())
         self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+        self.btn_refresh = QPushButton("↻", self)
+        self.btn_refresh.setFixedSize(26, 24)
+        self.btn_refresh.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_refresh.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.btn_refresh.setStyleSheet(
+            "QPushButton {"
+            "  background-color: rgba(24, 24, 27, 215);"
+            "  color: #F4F4F5;"
+            "  border: 1px solid rgba(255, 255, 255, 65);"
+            "  border-radius: 4px;"
+            "  font-size: 13px;"
+            "  font-weight: 700;"
+            "  padding: 0px;"
+            "}"
+            "QPushButton:hover {"
+            "  background-color: rgba(59, 130, 246, 225);"
+            "  border-color: #93C5FD;"
+            "}"
+            "QPushButton:disabled {"
+            "  background-color: rgba(24, 24, 27, 150);"
+            "  color: #71717A;"
+            "}"
+        )
+        self.btn_refresh.setToolTip(tip("picker.tile_refresh"))
+        self.btn_refresh.move(max(4, self.width() - self.btn_refresh.width() - 6), 6)
+        self.btn_refresh.clicked.connect(self._on_refresh_clicked)
+
+    def _on_refresh_clicked(self) -> None:
+        if not self._busy:
+            self.refresh_requested.emit(self.keyframe.sample_index)
+
+    def set_busy(self, busy: bool) -> None:
+        self._busy = bool(busy)
+        self.btn_refresh.setEnabled(not self._busy)
+        self.btn_refresh.setText("…" if self._busy else "↻")
+        self.update()
+
+    def set_refresh_tooltip(self, tooltip_html: str) -> None:
+        self.btn_refresh.setToolTip(tooltip_html)
+
+    def update_keyframe(
+        self, keyframe: SampledKeyframe, step: int, delta_sec: float
+    ) -> None:
+        self.keyframe = keyframe
+        self.refresh_step = int(step)
+        self._delta_sec = float(delta_sec)
+        self.selected_det_id = None
+        self._base_pixmap, self._scale = _bgr_to_qpixmap(
+            keyframe.frame_bgr, target_w=self._tile_width
+        )
+        self.setFixedSize(self._base_pixmap.size())
+        self.btn_refresh.move(max(4, self.width() - self.btn_refresh.width() - 6), 6)
+        self.update()
 
     def set_selected_det(self, det_id: int | None) -> None:
         self.selected_det_id = det_id
         self.update()
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
-        if event.button() != Qt.MouseButton.LeftButton:
+        if self._busy or event.button() != Qt.MouseButton.LeftButton:
             return
         px = event.position().x() / max(1e-6, self._scale)
         py = event.position().y() / max(1e-6, self._scale)
@@ -119,13 +186,19 @@ class _KeyframeTile(QWidget):
             painter.drawText(int(x1 + 5), int(ly + metrics.ascent() + 2), label)
 
         # Header chip
-        hdr = f"#{self.keyframe.sample_index}  {self.keyframe.timestamp:.2f}s"
+        if abs(self._delta_sec) >= 0.05:
+            hdr = f"#{self.keyframe.sample_index}  {self.keyframe.timestamp:.2f}s ({self._delta_sec:+.1f}s)"
+        else:
+            hdr = f"#{self.keyframe.sample_index}  {self.keyframe.timestamp:.2f}s"
         hdr_w = painter.fontMetrics().horizontalAdvance(hdr) + 14
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(QColor(24, 24, 27, 215))
         painter.drawRoundedRect(6, 6, hdr_w, 22, 4, 4)
         painter.setPen(QColor("#F4F4F5"))
         painter.drawText(13, 21, hdr)
+
+        if self._busy:
+            painter.fillRect(self.rect(), QColor(9, 9, 11, 115))
 
         if self.selected_det_id is not None:
             painter.setPen(QPen(QColor("#22C55E"), 2.0))
@@ -145,6 +218,8 @@ class TargetPickerDialog(QDialog):
         keyframes: Sequence[SampledKeyframe] | None = None,
         detector: YOLOPersonDetector | None = None,
         default_proxy_dim: int = 1280,
+        one_euro_min_cutoff: float = 0.30,
+        deadzone_ratio: float = 0.025,
         parent=None,
     ) -> None:
         super().__init__(parent)
@@ -154,11 +229,17 @@ class TargetPickerDialog(QDialog):
         self.keyframes: list[SampledKeyframe] = list(keyframes or [])
         self.detector = detector
         self.default_proxy_dim = default_proxy_dim
+        self._one_euro_min_cutoff = float(one_euro_min_cutoff)
+        self._deadzone_ratio = float(deadzone_ratio)
 
         self._selections: dict[int, int] = {}  # sample_index -> det_id
         self._tiles: dict[int, _KeyframeTile] = {}
         self._extract_worker: KeyframeExtractWorker | None = None
         self._track_worker: TrackingWorker | None = None
+        self._resample_queue: deque[tuple[int, float, int]] = deque()
+        self._pending_resample_indices: set[int] = set()
+        self._active_resample_worker: SingleKeyframeResampleWorker | None = None
+        self._closing: bool = False
         self.track_result: TrackResult | None = None
         self.identity_bank: IdentityBank | None = None
 
@@ -317,7 +398,9 @@ class TargetPickerDialog(QDialog):
         if not self.lbl_status.text():
             self.lbl_status.setText(tr("picker.ready"))
         self._update_selection_label()
+        refresh_tip = tip("picker.tile_refresh")
         for tile in self._tiles.values():
+            tile.set_refresh_tooltip(refresh_tip)
             tile.update()
 
     def _clear_grid(self) -> None:
@@ -331,13 +414,132 @@ class TargetPickerDialog(QDialog):
         self._clear_grid()
         self._selections.clear()
         cols = 4
+        refresh_tip = tip("picker.tile_refresh")
         for idx, kf in enumerate(self.keyframes):
             tile = _KeyframeTile(kf, tile_width=318)
+            tile.set_refresh_tooltip(refresh_tip)
             tile.detection_toggled.connect(self._on_detection_toggled)
+            tile.refresh_requested.connect(self._on_tile_refresh_requested)
             self._tiles[kf.sample_index] = tile
             r, c = divmod(idx, cols)
             self.grid_layout.addWidget(tile, r, c, Qt.AlignmentFlag.AlignTop)
         self._update_selection_label()
+
+    def _compute_next_resample_target(self, tile: _KeyframeTile) -> tuple[float, int]:
+        """Pick the next valid cycle offset timestamp inside video bounds."""
+        duration = float(self.video_meta.duration) if (self.video_meta and self.video_meta.duration > 0.0) else 0.0
+        max_ts = max(0.0, duration - 0.05) if duration > 0.05 else 0.0
+        n_off = len(_TILE_REFRESH_OFFSETS)
+        start_step = tile.refresh_step
+        cur_ts = float(tile.keyframe.timestamp)
+
+        fallback_ts = cur_ts
+        fallback_step = (start_step + 1) % n_off
+        for k in range(n_off):
+            step_idx = (start_step + k) % n_off
+            cand_raw = tile.orig_timestamp + _TILE_REFRESH_OFFSETS[step_idx]
+            cand_ts = max(0.0, min(max_ts, cand_raw)) if max_ts > 0.0 else 0.0
+            if k == 0:
+                fallback_ts = cand_ts
+                fallback_step = (step_idx + 1) % n_off
+            if abs(cand_ts - cur_ts) >= 0.20:
+                return cand_ts, (step_idx + 1) % n_off
+        return fallback_ts, fallback_step
+
+    def _on_tile_refresh_requested(self, sample_index: int) -> None:
+        if (
+            self._closing
+            or self._extract_worker is not None
+            or self._track_worker is not None
+            or sample_index in self._pending_resample_indices
+        ):
+            return
+        tile = self._tiles.get(sample_index)
+        if tile is None:
+            return
+        target_ts, next_step = self._compute_next_resample_target(tile)
+        tile.set_busy(True)
+        self._pending_resample_indices.add(sample_index)
+        self._resample_queue.append((sample_index, target_ts, next_step))
+        self.lbl_status.setText(tr("picker.tile_refreshing", idx=sample_index, ts=target_ts))
+        self._pump_resample_queue()
+
+    def _pump_resample_queue(self) -> None:
+        if self._closing or self._active_resample_worker is not None or not self._resample_queue:
+            return
+        s_idx, target_ts, next_step = self._resample_queue.popleft()
+        dur_hint = self.video_meta.duration if self.video_meta is not None else None
+        worker = SingleKeyframeResampleWorker(
+            video_path=self.video_path,
+            sample_index=s_idx,
+            target_timestamp=target_ts,
+            step_index=next_step,
+            detector=self.detector,
+            proxy_max_dim=self.default_proxy_dim,
+            duration_hint=dur_hint,
+            parent=self,
+        )
+        worker.finished_ok.connect(self._on_single_resample_ok)
+        worker.failed.connect(self._on_single_resample_fail)
+        worker.finished.connect(worker.deleteLater)
+        self._active_resample_worker = worker
+        worker.start()
+
+    def _on_single_resample_ok(
+        self,
+        sample_index: int,
+        new_kf: SampledKeyframe,
+        step_index: int,
+        det: YOLOPersonDetector,
+    ) -> None:
+        self._active_resample_worker = None
+        self._pending_resample_indices.discard(sample_index)
+        if self._closing:
+            return
+
+        self.detector = det
+        for i, old_kf in enumerate(self.keyframes):
+            if old_kf.sample_index == sample_index:
+                self.keyframes[i] = new_kf
+                break
+
+        self._selections.pop(sample_index, None)
+        tile = self._tiles.get(sample_index)
+        if tile is not None:
+            delta_sec = float(new_kf.timestamp) - tile.orig_timestamp
+            tile.update_keyframe(new_kf, step=step_index, delta_sec=delta_sec)
+            tile.set_busy(False)
+            self.lbl_status.setText(
+                tr("picker.tile_refreshed", idx=sample_index, ts=new_kf.timestamp, delta=delta_sec)
+            )
+        self._update_selection_label()
+        self._pump_resample_queue()
+
+    def _on_single_resample_fail(self, sample_index: int, err: str) -> None:
+        self._active_resample_worker = None
+        self._pending_resample_indices.discard(sample_index)
+        if self._closing:
+            return
+        tile = self._tiles.get(sample_index)
+        if tile is not None:
+            tile.set_busy(False)
+        self.lbl_status.setText(tr("picker.tile_refresh_failed", idx=sample_index, err=err))
+        self._pump_resample_queue()
+
+    def _cancel_all_resamples(self) -> None:
+        self._resample_queue.clear()
+        pending = list(self._pending_resample_indices)
+        self._pending_resample_indices.clear()
+        if self._active_resample_worker is not None:
+            worker = self._active_resample_worker
+            self._active_resample_worker = None
+            worker.request_cancel()
+            worker.wait()
+        if not self._closing:
+            for s_idx in pending:
+                tile = self._tiles.get(s_idx)
+                if tile is not None:
+                    tile.set_busy(False)
 
     def _on_detection_toggled(self, sample_index: int, det_id: int) -> None:
         if self._selections.get(sample_index) == det_id:
@@ -378,6 +580,7 @@ class TargetPickerDialog(QDialog):
     def _start_extraction(self) -> None:
         if self._extract_worker is not None or self._track_worker is not None:
             return
+        self._cancel_all_resamples()
         self._set_busy(True)
         self.progress_bar.setRange(0, 0)
         self.lbl_status.setText(tr("picker.extracting"))
@@ -417,6 +620,7 @@ class TargetPickerDialog(QDialog):
     def _start_tracking(self) -> None:
         if not self._selections or self._track_worker is not None:
             return
+        self._cancel_all_resamples()
         self._set_busy(True)
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(0)
@@ -430,6 +634,8 @@ class TargetPickerDialog(QDialog):
             proxy_max_dim=720,
             detect_stride=self.combo_stride.currentData(),
             face_device=face_dev,
+            one_euro_min_cutoff=self._one_euro_min_cutoff,
+            deadzone_ratio=self._deadzone_ratio,
             verbose=True,
         )
         pairs = sorted(self._selections.items())
@@ -487,9 +693,13 @@ class TargetPickerDialog(QDialog):
             self.lbl_status.setText(tr("picker.cancelling"))
             self._track_worker.request_cancel()
             return
+        self._closing = True
+        self._cancel_all_resamples()
         self.reject()
 
     def closeEvent(self, event) -> None:
+        self._closing = True
+        self._cancel_all_resamples()
         if self._track_worker is not None:
             self._track_worker.request_cancel()
             self._track_worker.wait()

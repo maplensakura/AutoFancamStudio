@@ -1049,6 +1049,774 @@ def run_i18n_tests() -> None:
     )
 
 
+def run_phase_ab_tests() -> None:
+    """Verify Phase A (Framing defaults, Headroom/Vertical Offset, About credit) and Phase B (Tile refresh, Preview zoom/pan, WB median)."""
+    print("\n[Phase A+B] Verifying framing defaults, headroom offset, About credit, tile refresh & WB median...", flush=True)
+    import os
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtCore import QPointF
+    from PySide6.QtWidgets import QApplication
+    from core.color_grade import sample_patch_rgb
+    from core.sampler import resample_single_keyframe
+    from core.transform import default_handheld_stabilization_config
+    from ui.i18n import LANG_EN, LANG_JA, LANG_KO, LANG_ZH_TW, STRINGS
+    from ui.main_window import MainWindow
+    from ui.target_picker_dialog import TargetPickerDialog
+
+    # 1) About dialog creator credit in all 4 languages
+    for lang in (LANG_ZH_TW, LANG_EN, LANG_JA, LANG_KO):
+        about_txt = STRINGS[lang]["dialog.about_body"]
+        assert "@maplensakura" in about_txt, f"Missing @maplensakura in {lang} about_body"
+        assert "https://x.com/maplensakura" in about_txt, f"Missing X link in {lang} about_body"
+
+    # 2) Universal handheld framing defaults & intuitive Vertical Offset sign mapping
+    app = QApplication.instance() or QApplication([])
+    win = MainWindow()
+    try:
+        assert abs(win.inspector.sl_smooth_cutoff.value() - 0.30) < 1e-6
+        assert abs(win.inspector.sl_deadzone.value() - 2.5) < 1e-6
+        stab = win.inspector.get_stabilization_config()
+        assert stab.stationary_lock is True
+        assert stab.vertical_lock is True
+        assert abs(stab.deadzone_width_ratio - 0.08) < 1e-6
+        assert stab.anchor_mode == ANCHOR_SMART_CORE
+        assert abs(win.inspector.get_headroom_y()) < 1e-6
+
+        # Intuitive sign: UI +10% raises subject head -> headroom_y = -0.10
+        win.inspector.sl_headroom_y.set_value(10.0, emit=False)
+        assert abs(win.inspector.get_headroom_y() - (-0.10)) < 1e-6
+        win.inspector.set_headroom_y(0.12, emit=False)
+        assert abs(win.inspector.sl_headroom_y.value() - (-12.0)) < 1e-6
+        win.inspector.reset_framing()
+        assert abs(win.inspector.sl_smooth_cutoff.value() - 0.30) < 1e-6
+        assert win.inspector.get_stabilization_config().stationary_lock is True
+        assert win.inspector.get_stabilization_config().vertical_lock is True
+
+        # Legacy v1 preset still loads old OFF flags & headroom_y
+        p_v1 = StudioPreset.from_dict({"aspect_ratio": "9:16", "headroom_y": 0.10})
+        assert p_v1.stationary_lock_enabled is False and p_v1.vertical_lock_enabled is False
+        assert abs(p_v1.headroom_y - 0.10) < 1e-6
+
+        # 3) Preview Zoom/Pan coordinate mapping & synchronized 1080px high-res upgrade
+        src_fake = np.full((2160, 3840, 3), (120, 140, 160), dtype=np.uint8)
+        tp_4k = TransformParams(output_width=1216, output_height=2160, zoom=1.0)
+        win.preview.resize(640, 720)
+        win.preview.display.resize(640, 680)
+        app.processEvents()
+
+        # Normal 720p proxy render
+        win.preview.render_frame(
+            source_bgr=src_fake,
+            src_full_w=3840,
+            src_full_h=2160,
+            center_full_xy=(1920.0, 1080.0),
+            transform_params=tp_4k,
+            grade_params=ColorGradeParams(),
+            watermark_cfg=WatermarkConfig(enabled=False),
+            proxy_max_dim_override=720,
+        )
+        assert win.preview._last_ungraded_bgr is not None
+        assert win.preview._last_ungraded_bgr.shape[:2] == (720, 405)
+        assert win.preview.needs_high_res_preview() is False
+
+        # Zoom to 4.0x around a cursor point and verify anchor invariance & 1080px trigger
+        anchor = QPointF(320.0, 340.0)
+        norm_before = win.preview.display._widget_to_preview_norm(anchor.x(), anchor.y())
+        assert norm_before is not None
+        win.preview.display.set_view_zoom(4.0, anchor_widget_pos=anchor)
+        assert win.preview.needs_high_res_preview() is True
+        norm_after = win.preview.display._widget_to_preview_norm(anchor.x(), anchor.y())
+        assert norm_after is not None
+        assert max(abs(norm_before[0] - norm_after[0]), abs(norm_before[1] - norm_after[1])) < 1e-3
+
+        win.preview.render_frame(
+            source_bgr=src_fake,
+            src_full_w=3840,
+            src_full_h=2160,
+            center_full_xy=(1920.0, 1080.0),
+            transform_params=tp_4k,
+            grade_params=ColorGradeParams(),
+            watermark_cfg=WatermarkConfig(enabled=False),
+            proxy_max_dim_override=1080,
+        )
+        # BOTH ungraded sampling buffer AND displayed pixmap must be 1080px tall (608x1080)
+        assert win.preview._last_ungraded_bgr.shape[:2] == (1080, 608)
+        assert win.preview.display._pixmap is not None
+        assert win.preview.display._pixmap.height() == 1080
+        assert win.preview.display._pixmap.width() == 608
+
+        # One-click reset returns to 100%
+        win.preview.reset_view()
+        assert abs(win.preview.display.view_zoom - 1.0) < 1e-6
+        assert win.preview.needs_high_res_preview() is False
+        assert win.preview.btn_zoom_reset.text() == "100%"
+    finally:
+        if win._probe_worker is not None:
+            win._probe_worker.wait(5000)
+        win.close()
+        app.processEvents()
+
+    # 4) Vertical Lock headroom @ Zoom 1.8x: +8% UI offset (headroom_y=-0.08) reduces head distance < 5%
+    src_w, src_h, fps = 1920, 1080, 30.0
+    n_y = 90
+    pts_y = [i / fps for i in range(n_y)]
+    raw_y = [(960.0, 500.0) for _ in range(n_y)]
+    bb_y = [(900.0, 260.0, 1020.0, 740.0) for _ in range(n_y)]
+
+    tp_z0 = TransformParams.from_aspect("9:16", zoom=1.8, headroom_y=0.0)
+    res_z0 = solve_stabilized_trajectory(
+        raw_y, raw_y, bb_y, pts_y, src_w, src_h, tp_z0,
+        default_handheld_stabilization_config(), fps=fps,
+    )
+    _, info_z0 = compute_clamped_affine(src_w, src_h, res_z0.centers[45], tp_z0)
+    head_ratio_0 = (260.0 - (info_z0["clamped_cy"] - 0.5 * res_z0.crop_height)) / res_z0.crop_height
+    assert 0.08 <= head_ratio_0 <= 0.12, f"Expected ~10% headroom at 0%, got {head_ratio_0:.3f}"
+
+    tp_zup = TransformParams.from_aspect("9:16", zoom=1.8, headroom_y=-0.08)
+    res_zup = solve_stabilized_trajectory(
+        raw_y, raw_y, bb_y, pts_y, src_w, src_h, tp_zup,
+        default_handheld_stabilization_config(), fps=fps,
+    )
+    _, info_zup = compute_clamped_affine(src_w, src_h, res_zup.centers[45], tp_zup)
+    head_ratio_up = (260.0 - (info_zup["clamped_cy"] - 0.5 * res_zup.crop_height)) / res_zup.crop_height
+    assert head_ratio_up < 0.05 and head_ratio_up < head_ratio_0 - 0.05, (
+        f"Expected headroom < 5% when raised +8%, got {head_ratio_up:.3f} (was {head_ratio_0:.3f})"
+    )
+
+    # Boundary clamp diagnostics
+    _, info_1x = compute_clamped_affine(1920, 1080, (960.0, 540.0), TransformParams.from_aspect("9:16", zoom=1.0))
+    assert info_1x["vertical_slack"] < 1.0
+    _, info_bot = compute_clamped_affine(1920, 1080, (960.0, 950.0), TransformParams.from_aspect("9:16", zoom=1.8, headroom_y=-0.30))
+    assert info_bot["hit_bottom_clamp"] == 1.0
+
+    # 5) WB median eyedropper robustness against dark eyelash outlier pixels
+    sclera = np.full((15, 15, 3), (200, 210, 220), dtype=np.uint8)  # BGR -> RGB (220, 210, 200)
+    sclera[6, 6] = (10, 10, 10)  # Outlier dark eyelash pixel inside 3x3
+    sclera[6, 8] = (10, 10, 10)
+    wb_med = pick_white_balance(sclera, 7, 7, patch_size=3, method="median")
+    wb_mean = pick_white_balance(sclera, 7, 7, patch_size=3, method="mean")
+    assert wb_med.sampled_rgb == (220.0, 210.0, 200.0), f"Median failed to reject outliers: {wb_med.sampled_rgb}"
+    assert wb_mean.sampled_rgb[0] < 180.0, f"Expected mean to be skewed by outliers: {wb_mean.sampled_rgb}"
+    assert sample_patch_rgb(sclera, 7, 7, patch_size=5, method="median") == (220.0, 210.0, 200.0)
+
+    # 6) Pick Target single-tile refresh (bounded) + sparse selection IdentityBank safety
+    ffmpeg_path = find_ffmpeg()
+    assert ffmpeg_path is not None
+    work_dir = Path("test_outputs") / "phase_ab_test"
+    work_dir.mkdir(parents=True, exist_ok=True)
+    synth_video = _generate_synthetic_video(work_dir / "synth_ab.mp4", ffmpeg_path)
+    synth_det = _SyntheticSceneDetector()
+    meta, keyframes = extract_keyframes(
+        synth_video, num_samples=12, detector=synth_det, proxy_max_dim=1280  # type: ignore[arg-type]
+    )
+    assert len(keyframes) == 12
+    kf_mid = keyframes[5]
+    kf_plus = resample_single_keyframe(
+        synth_video, kf_mid.sample_index, kf_mid.timestamp + 1.5, detector=synth_det, proxy_max_dim=1280  # type: ignore[arg-type]
+    )
+    kf_lo = resample_single_keyframe(
+        synth_video, 0, -5.0, detector=synth_det, proxy_max_dim=1280  # type: ignore[arg-type]
+    )
+    kf_hi = resample_single_keyframe(
+        synth_video, 11, meta.duration + 10.0, detector=synth_det, proxy_max_dim=1280  # type: ignore[arg-type]
+    )
+    assert kf_plus is not None and kf_plus.timestamp > kf_mid.timestamp + 1.0
+    assert kf_lo is not None and 0.0 <= kf_lo.timestamp <= 0.5
+    assert kf_hi is not None and kf_hi.timestamp <= meta.duration + 0.1
+
+    # Sparse IdentityBank check (1 of 12 and 3 of 12 selections, leaving others blank)
+    reid = AppearanceReIDExtractor(device="auto")
+    bank1 = IdentityBank()
+    bank1.add_keyframe_selection(kf_plus, kf_plus.detections[0].det_id, reid_extractor=reid)
+    assert bank1.num_samples == 1
+    dummy_f = reid.extract(kf_plus.frame_bgr, [kf_plus.detections[0].bbox])[0]
+    assert bank1.match_body(dummy_f) > 0.99
+    assert bank1.match_face(np.ones(512, dtype=np.float32)) == 0.0
+    assert bank1.match_negative_face(np.ones(512, dtype=np.float32)) == 0.0
+    assert bank1.match_negative_body(dummy_f) >= 0.0
+
+    # Offscreen TargetPickerDialog smoke check: refresh button, cycle targets, clean close
+    dlg = TargetPickerDialog(
+        video_path=str(synth_video),
+        video_meta=meta,
+        keyframes=keyframes,
+        detector=synth_det,  # type: ignore[arg-type]
+        one_euro_min_cutoff=0.30,
+        deadzone_ratio=0.025,
+    )
+    try:
+        assert len(dlg._tiles) == 12
+        tile0 = dlg._tiles[0]
+        assert tile0.btn_refresh.isVisible() or tile0.btn_refresh.text() == "↻"
+        t_next, next_step = dlg._compute_next_resample_target(tile0)
+        assert 0.0 <= t_next <= meta.duration and abs(t_next - tile0.keyframe.timestamp) >= 0.20
+        assert next_step >= 1
+        assert abs(dlg._one_euro_min_cutoff - 0.30) < 1e-6
+    finally:
+        dlg.close()
+        app.processEvents()
+
+    print(
+        f"    OK [Phase A+B]: handheld defaults verified, headroom 0%->{head_ratio_0*100:.1f}% vs +8%->{head_ratio_up*100:.1f}%, "
+        f"1080px preview sync & WB 3x3 median verified, single-tile refresh & sparse IdentityBank safe."
+    )
+
+
+def _build_asymmetric_color_chart() -> np.ndarray:
+    """Create a 256x256 BGR uint8 test chart with 6 primaries, skin tone, neutrals, and RGB gradients."""
+    chart = np.zeros((256, 256, 3), dtype=np.uint8)
+    # Top 4x4 grid of flat color patches (each 64x32 -> top 128 rows)
+    rgb_patches = [
+        (220, 40, 35),    # Red
+        (235, 220, 45),   # Yellow
+        (45, 200, 60),    # Green
+        (40, 210, 215),   # Cyan
+        (40, 80, 230),    # Blue
+        (210, 50, 195),   # Magenta
+        (214, 158, 126),  # Skin Tone (~20 deg)
+        (195, 130, 98),   # Deeper Skin Tone
+        (128, 128, 128),  # Pure Neutral Gray
+        (250, 250, 250),  # Pure Near-White
+        (25, 25, 25),     # Dark Neutral
+        (70, 70, 70),     # Mid-Dark Gray
+        (240, 120, 20),   # Asymmetric Orange
+        (20, 180, 90),    # Asymmetric Emerald
+        (90, 30, 210),    # Asymmetric Violet
+        (180, 230, 120),  # Asymmetric Chartreuse
+    ]
+    for idx, (rr, gg, bb) in enumerate(rgb_patches):
+        r0 = (idx // 4) * 32
+        c0 = (idx % 4) * 64
+        chart[r0 : r0 + 32, c0 : c0 + 64] = (bb, gg, rr)
+
+    # Bottom 128 rows: asymmetric R/G/B continuous ramps to catch any axis swap immediately
+    xs = np.linspace(0, 255, 256, dtype=np.float32)
+    ys = np.linspace(0, 255, 128, dtype=np.float32)
+    gx, gy = np.meshgrid(xs, ys)
+    r_ramp = np.clip(gx, 0, 255).astype(np.uint8)
+    g_ramp = np.clip(gy * 2.0, 0, 255).astype(np.uint8)
+    b_ramp = np.clip(255.0 - 0.65 * gx - 0.7 * gy, 0, 255).astype(np.uint8)
+    chart[128:, :, 0] = b_ramp
+    chart[128:, :, 1] = g_ramp
+    chart[128:, :, 2] = r_ramp
+    return np.ascontiguousarray(chart)
+
+
+def _write_synthetic_cube(
+    path: Path,
+    size: int = 17,
+    domain_min: tuple[float, float, float] = (0.0, 0.0, 0.0),
+    domain_max: tuple[float, float, float] = (1.0, 1.0, 1.0),
+) -> Path:
+    """Write an asymmetric synthetic .cube LUT with optional custom domain bounds."""
+    lin = np.linspace(0.0, 1.0, size, dtype=np.float32)
+    bb, gg, rr = np.meshgrid(lin, lin, lin, indexing="ij")
+    # Strongly asymmetric channel transform so R/G/B swaps are unmistakable
+    out_r = np.clip(np.power(rr, 0.85) * 0.90 + 0.08 * gg, 0.0, 1.0)
+    out_g = np.clip(np.power(gg, 1.12) * 0.88 + 0.06 * bb, 0.0, 1.0)
+    out_b = np.clip(np.power(bb, 0.95) * 0.86 + 0.10 * rr, 0.0, 1.0)
+    table = np.stack([out_r, out_g, out_b], axis=-1).reshape(-1, 3)
+    lines = [
+        f'TITLE "Synth_{size}"',
+        f"LUT_3D_SIZE {size}",
+        f"DOMAIN_MIN {domain_min[0]:.6f} {domain_min[1]:.6f} {domain_min[2]:.6f}",
+        f"DOMAIN_MAX {domain_max[0]:.6f} {domain_max[1]:.6f} {domain_max[2]:.6f}",
+    ]
+    lines.extend(f"{r:.6f} {g:.6f} {b:.6f}" for r, g, b in table.tolist())
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return path
+
+
+def run_phase_cd_tests() -> None:
+    """Verify Phase C (3-way LUT parity, 7 Color Slices, .cube, UI) and Phase D (Smart Auto Export)."""
+    print("\n[Phase C+D] Verifying 3-way 33^3 LUT color parity, Color Slices, .cube, Smart Auto Export & UI...", flush=True)
+    import os
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication
+    from core.color_grade import (
+        COLOR_SLICE_ORDER,
+        ColorSliceAdjustment,
+        apply_grade_tensor,
+        bake_lut3d,
+        clear_lut_caches,
+        default_color_slices,
+        load_cube_lut,
+        write_cube_lut,
+    )
+    from core.exporter import format_ffmpeg_lut3d_filter, recommend_export_profile
+    from core.paths import safe_cuda_available
+    from core.transform import RESOLUTION_PRESETS
+    from ui.main_window import MainWindow
+
+    ffmpeg_path = find_ffmpeg()
+    assert ffmpeg_path is not None, "FFmpeg is required for Phase C+D lut3d parity test"
+
+    work_dir = Path("test_outputs") / "phase_cd_test"
+    work_dir.mkdir(parents=True, exist_ok=True)
+    clear_lut_caches()
+
+    # 1) .cube parser coverage (17^3, 33^3, 65^3 + custom DOMAIN_MIN/MAX + invalid file)
+    lut17_path = _write_synthetic_cube(
+        work_dir / "synth_17.cube",
+        size=17,
+        domain_min=(0.05, 0.02, 0.0),
+        domain_max=(0.95, 0.98, 1.0),
+    )
+    lut33_path = _write_synthetic_cube(work_dir / "synth_33.cube", size=33)
+    lut65_path = _write_synthetic_cube(work_dir / "synth_65.cube", size=65)
+    c17 = load_cube_lut(lut17_path)
+    c33 = load_cube_lut(lut33_path)
+    c65 = load_cube_lut(lut65_path)
+    assert c17.size == 17 and c17.table.shape == (17, 17, 17, 3)
+    assert c17.domain_min == (0.05, 0.02, 0.0) and c17.domain_max == (0.95, 0.98, 1.0)
+    assert c33.size == 33 and c33.table.shape == (33, 33, 33, 3)
+    assert c65.size == 65 and c65.table.shape == (65, 65, 65, 3)
+
+    bad_cube = work_dir / "bad.cube"
+    bad_cube.write_text("LUT_3D_SIZE 4\n0.0 0.0 0.0\n", encoding="utf-8")
+    try:
+        load_cube_lut(bad_cube)
+        raise AssertionError("Expected ValueError for truncated .cube LUT")
+    except ValueError:
+        pass
+
+    # 2) Identity bypass check (including lut_intensity == 0.0)
+    chart = _build_asymmetric_color_chart()
+    bypass_params = ColorGradeParams(lut_path=str(lut17_path), lut_intensity=0.0)
+    assert bypass_params.is_identity() is True
+    assert apply_grade(chart, bypass_params, use_gpu=False) is chart
+
+    # 3) Skin Tone neutral-background protection check
+    skin_slices = default_color_slices()
+    skin_slices["skin"] = ColorSliceAdjustment(hue=20.0, saturation=50.0, luminance=-30.0)
+    skin_params = ColorGradeParams(slices=skin_slices)
+    skin_out = apply_grade(chart, skin_params, use_gpu=False)
+    skin_diff = float(np.abs(skin_out[32:64, 128:192].astype(np.float32) - chart[32:64, 128:192].astype(np.float32)).mean())
+    gray_diff = int(np.abs(skin_out[64:96, 0:64].astype(np.int16) - chart[64:96, 0:64].astype(np.int16)).max())
+    white_diff = int(np.abs(skin_out[64:96, 64:128].astype(np.int16) - chart[64:96, 64:128].astype(np.int16)).max())
+    assert skin_diff >= 10.0, f"Expected skin slice to affect skin patch, got mean diff={skin_diff:.2f}"
+    assert gray_diff == 0 and white_diff == 0, f"Skin slice leaked into neutral gray/white: gray={gray_diff}, white={white_diff}"
+
+    # 4) 3-WAY COLOR PARITY TEST: NumPy Preview vs PyTorch (CUDA if avail) vs FFmpeg lut3d
+    full_slices = {
+        "red": ColorSliceAdjustment(hue=12.0, saturation=20.0, luminance=-10.0),
+        "yellow": ColorSliceAdjustment(hue=-10.0, saturation=-15.0, luminance=8.0),
+        "green": ColorSliceAdjustment(hue=15.0, saturation=25.0, luminance=-12.0),
+        "cyan": ColorSliceAdjustment(hue=-14.0, saturation=18.0, luminance=-8.0),
+        "blue": ColorSliceAdjustment(hue=10.0, saturation=30.0, luminance=-15.0),
+        "magenta": ColorSliceAdjustment(hue=-12.0, saturation=20.0, luminance=10.0),
+        "skin": ColorSliceAdjustment(hue=-5.0, saturation=-12.0, luminance=6.0),
+    }
+    full_c_grade = ColorGradeParams(
+        temperature=18.0,
+        tint=-8.0,
+        exposure=0.20,
+        contrast=15.0,
+        highlights=-20.0,
+        shadows=15.0,
+        whites=20.0,
+        blacks=-15.0,
+        saturation=10.0,
+        vibrance=12.0,
+        slices=full_slices,
+        lut_path=str(lut17_path),
+        lut_intensity=0.75,
+    )
+
+    np_out = apply_grade(chart, full_c_grade, use_gpu=False)
+
+    import torch
+    dev = "cuda" if safe_cuda_available()[0] else "cpu"
+    with torch.inference_mode():
+        t_in = torch.from_numpy(chart).to(device=dev, dtype=torch.float32) * (1.0 / 255.0)
+        t_out = apply_grade_tensor(t_in, full_c_grade)
+        torch_out = torch.round(t_out * 255.0).clamp(0.0, 255.0).to(torch.uint8).cpu().numpy()
+
+    baked_cube = write_cube_lut(
+        bake_lut3d(full_c_grade, size=33),
+        work_dir / "baked_33.cube",
+        round_bias_8bit=True,
+    )
+    ff_proc = subprocess.run(
+        [
+            ffmpeg_path, "-y", "-hide_banner", "-loglevel", "error",
+            "-f", "rawvideo", "-pix_fmt", "bgr24", "-s", "256x256", "-i", "pipe:0",
+            "-vf", format_ffmpeg_lut3d_filter(baked_cube),
+            "-f", "rawvideo", "-pix_fmt", "bgr24", "pipe:1",
+        ],
+        input=chart.tobytes(),
+        capture_output=True,
+        check=True,
+    )
+    ff_out = np.frombuffer(ff_proc.stdout, dtype=np.uint8).reshape(256, 256, 3)
+
+    def _assert_parity(name_a: str, a: np.ndarray, name_b: str, b: np.ndarray) -> tuple[int, float]:
+        diff = np.abs(a.astype(np.int16) - b.astype(np.int16))
+        max_d = int(diff.max())
+        mean_d = float(diff.mean())
+        assert max_d <= 1 and mean_d < 0.3, (
+            f"Parity failed [{name_a} vs {name_b}]: max_abs_diff={max_d}, mean_abs_diff={mean_d:.4f}"
+        )
+        return max_d, mean_d
+
+    np_pt_max, np_pt_mean = _assert_parity("NumPy", np_out, f"PyTorch({dev})", torch_out)
+    np_ff_max, np_ff_mean = _assert_parity("NumPy", np_out, "FFmpeg_lut3d", ff_out)
+    pt_ff_max, pt_ff_mean = _assert_parity(f"PyTorch({dev})", torch_out, "FFmpeg_lut3d", ff_out)
+
+    # 5) Watermark isolation (grade MUST run before watermark compositing)
+    logo_path = work_dir / "opaque_logo.png"
+    logo_bgra = np.zeros((48, 48, 4), dtype=np.uint8)
+    logo_bgra[:, :] = (230, 210, 40, 255)  # Opaque cyan-ish logo
+    cv2.imwrite(str(logo_path), logo_bgra)
+    wm_cfg = WatermarkConfig(
+        enabled=True, mode="image", image_path=str(logo_path), image_scale=0.18, opacity=1.0, position="bottom-right"
+    )
+    wm_r = WatermarkRenderer()
+    cpu_wm_only = wm_r.apply(np.zeros_like(chart), wm_cfg)
+    cpu_wm_graded = wm_r.apply(apply_grade(chart, full_c_grade, use_gpu=False), wm_cfg)
+    roi_info = wm_r.get_overlay_roi(chart.shape[1], chart.shape[0], wm_cfg)
+    assert roi_info is not None
+    x0, y0, x1, y1 = roi_info[1]
+    wm_cpu_diff = int(np.abs(cpu_wm_graded[y0:y1, x0:x1].astype(np.int16) - cpu_wm_only[y0:y1, x0:x1].astype(np.int16)).max())
+    assert wm_cpu_diff <= 1, f"CPU grading contaminated watermark ROI: max_diff={wm_cpu_diff}"
+
+    if safe_cuda_available()[0]:
+        gpu_r = GPUFrameRenderer(
+            transform_params=TransformParams(output_width=256, output_height=256, zoom=1.0),
+            grade_params=full_c_grade,
+            watermark_cfg=wm_cfg,
+            apply_grade_on_gpu=True,
+        )
+        gpu_wm_graded, _ = gpu_r.render_bgr(chart, (128.0, 128.0))
+        wm_gpu_diff = int(np.abs(gpu_wm_graded[y0:y1, x0:x1].astype(np.int16) - cpu_wm_only[y0:y1, x0:x1].astype(np.int16)).max())
+        assert wm_gpu_diff <= 1, f"GPU grading contaminated watermark ROI: max_diff={wm_gpu_diff}"
+
+    # Verify FFmpeg CLI filter ordering (lut3d placed BEFORE scale=out_color_matrix=...)
+    exporter = VideoExporter(ffmpeg_path=ffmpeg_path)
+    meta_dummy = VideoMetadata(
+        path="in.mp4", width=1920, height=1080, coded_width=1920, coded_height=1080,
+        rotation=0, fps=30.0, duration=5.0, frame_count_estimate=150, time_base=1.0 / 30.0,
+        has_audio=False, pix_fmt="yuv420p", video_codec="h264", video_bitrate_bps=12_000_000,
+    )
+    cmd_lut, _, _, _ = exporter.build_ffmpeg_command(
+        "in.mp4", work_dir / "cmd_test.mp4", meta_dummy, 256, 256,
+        ExportConfig(codec=ExportCodec.HEVC_8BIT, preserve_color_metadata=True),
+        lut3d_cube_path=baked_cube,
+    )
+    vf_idx = cmd_lut.index("-vf") + 1
+    vf_str = cmd_lut[vf_idx]
+    assert vf_str.startswith("lut3d=file='") and "scale=out_color_matrix=" in vf_str
+    assert vf_str.index("lut3d=") < vf_str.index("scale=out_color_matrix=")
+
+    # 6) Preset backward compatibility & Phase C roundtrip
+    legacy_v1_color = ColorGradeParams.from_dict(
+        {"temperature": 5.0, "tint": -2.0, "exposure": 0.1, "contrast": 4.0, "highlights": -3.0, "shadows": 2.0, "saturation": 1.0, "vibrance": 3.0}
+    )
+    assert legacy_v1_color.whites == 0.0 and legacy_v1_color.blacks == 0.0
+    assert not legacy_v1_color.has_active_slices() and legacy_v1_color.lut_path is None
+    assert abs(legacy_v1_color.lut_intensity - 1.0) < 1e-6
+
+    preset_c = StudioPreset(color=full_c_grade)
+    preset_c_rt = StudioPreset.from_dict(preset_c.to_dict())
+    assert preset_c_rt.color.to_dict() == full_c_grade.to_dict()
+
+    # 7) Phase D: 720x1280 preset, is_10bit_source(), and Smart Auto Export 4 scenarios
+    assert ("720x1280 (HD)", 720, 1280) in RESOLUTION_PRESETS["9:16"]
+
+    def _mk_meta(w: int, h: int, fps: float, pix_fmt: str, bps: int, codec: str = "hevc") -> VideoMetadata:
+        return VideoMetadata(
+            path="s.mp4", width=w, height=h, coded_width=w, coded_height=h,
+            rotation=0, fps=fps, duration=30.0, frame_count_estimate=int(30 * fps),
+            time_base=1.0 / fps, pix_fmt=pix_fmt, video_codec=codec, video_bitrate_bps=bps,
+        )
+
+    assert _mk_meta(1920, 1080, 30.0, "yuv420p10le", 20_000_000).is_10bit_source() is True
+    assert _mk_meta(1920, 1080, 30.0, "p010le", 20_000_000).is_10bit_source() is True
+    assert _mk_meta(1920, 1080, 30.0, "yuv420p", 20_000_000).is_10bit_source() is False
+    assert _mk_meta(1920, 1080, 30.0, "yuv410p", 20_000_000).is_10bit_source() is False
+
+    nvenc_caps = {"hevc_nvenc": True, "hevc_nvenc_10bit": True, "h264_nvenc": True, "av1_nvenc": False}
+    rec_4k60_10 = recommend_export_profile(_mk_meta(3840, 2160, 59.94, "yuv420p10le", 100_000_000), "9:16", nvenc_caps)
+    assert (rec_4k60_10.output_width, rec_4k60_10.output_height) == (1216, 2160)
+    assert rec_4k60_10.codec == ExportCodec.HEVC_10BIT and rec_4k60_10.encoder_backend == "hevc_nvenc"
+
+    rec_1080_low = recommend_export_profile(_mk_meta(1920, 1080, 30.0, "yuv420p", 4_500_000, "h264"), "9:16", nvenc_caps)
+    assert (rec_1080_low.output_width, rec_1080_low.output_height) == (1080, 1920)
+    assert rec_1080_low.codec == ExportCodec.HEVC_8BIT
+    assert rec_1080_low.rate_control == RateControlMode.AUTO_MATCH_SOURCE
+    assert rec_1080_low.target_bitrate_mbps <= 4.5 * 1.25 + 1e-3
+
+    rec_720 = recommend_export_profile(_mk_meta(1280, 720, 30.0, "yuv420p", 3_000_000, "h264"), "9:16", nvenc_caps)
+    assert (rec_720.output_width, rec_720.output_height) == (720, 1280)
+    assert rec_720.codec == ExportCodec.HEVC_8BIT
+    assert rec_720.rate_control == RateControlMode.AUTO_MATCH_SOURCE
+    assert rec_720.target_bitrate_mbps <= 3.0 * 1.25 + 1e-3
+
+    rec_4k_vert = recommend_export_profile(_mk_meta(2160, 3840, 60.0, "yuv420p10le", 120_000_000), "9:16", nvenc_caps)
+    assert (rec_4k_vert.output_width, rec_4k_vert.output_height) == (2160, 3840)
+    assert rec_4k_vert.codec == ExportCodec.HEVC_10BIT
+
+    # 8) Offscreen UI Smoke Test (Color sub-tabs, Histogram, Slices, LUT, Smart Auto Export card)
+    app = QApplication.instance() or QApplication([])
+    win = MainWindow()
+    try:
+        # Startup default MUST remain 1080x1920 even after adding 720x1280
+        assert win.get_output_resolution() == (1080, 1920)
+        assert win.inspector.histogram.height() == 68
+        assert win.inspector.color_sub_stack.count() == 3
+        assert len(win.inspector._slice_buttons) == len(COLOR_SLICE_ORDER) == 7
+        assert win.inspector.chk_auto_apply_rec.isChecked() is True
+
+        # Slice selection & modified dot marker
+        win.inspector._select_color_slice("skin")
+        win.inspector.sl_slice_sat.set_value(25.0, emit=True)
+        assert "●" in win.inspector._slice_buttons["skin"].text()
+        assert win.inspector.get_color_params().slices["skin"].saturation == 25.0
+
+        # Bidirectional WB patch & Before/After sync + histogram update
+        win.inspector.combo_wb_patch.setCurrentIndex(1)  # 5x5
+        assert int(win.preview.combo_wb_patch.currentData()) == 5
+        win.preview.render_frame(
+            chart, 256, 256, (128.0, 128.0),
+            TransformParams(output_width=256, output_height=256, zoom=1.0),
+            full_c_grade, WatermarkConfig(enabled=False),
+        )
+        win.inspector.update_histogram(win.preview.last_graded_bgr)
+        assert win.inspector.histogram._y is not None
+
+        # Smart Auto Export auto-apply + manual override protection + re-apply
+        meta_4k = _mk_meta(3840, 2160, 59.94, "yuv420p10le", 100_000_000)
+        win.video_meta = meta_4k
+        win._encoder_caps = nvenc_caps
+        win.inspector.set_export_context(meta_4k, 1080, 1920)
+        win._refresh_smart_recommendation(apply_now=True)
+        assert win.get_output_resolution() == (1216, 2160)
+        assert win.inspector.get_export_codec() == ExportCodec.HEVC_10BIT
+        assert win.inspector._export_user_customized is False
+
+        # Manual change switches to customized and encoder probe refresh MUST NOT overwrite
+        win.inspector.combo_codec.setCurrentIndex(win.inspector.combo_codec.findData(ExportCodec.H264_8BIT.value))
+        assert win.inspector._export_user_customized is True
+        if win._probe_worker is not None:
+            win._probe_worker.wait(5000)
+        win._on_encoder_probe_done(nvenc_caps)
+        assert win.inspector.get_export_codec() == ExportCodec.H264_8BIT
+
+        # Re-apply restores recommended profile
+        win._on_reapply_recommendation()
+        assert win.inspector.get_export_codec() == ExportCodec.HEVC_10BIT
+        assert win.get_output_resolution() == (1216, 2160)
+        assert win.inspector._export_user_customized is False
+    finally:
+        if win._probe_worker is not None:
+            win._probe_worker.wait(5000)
+        win.close()
+        app.processEvents()
+
+    print(
+        f"    OK [Phase C+D]: 3-way parity NumPy↔PyTorch({dev}) max={np_pt_max}/mean={np_pt_mean:.3f}, "
+        f"NumPy↔FFmpeg max={np_ff_max}/mean={np_ff_mean:.3f}, PyTorch↔FFmpeg max={pt_ff_max}/mean={pt_ff_mean:.3f}; "
+        f"watermark isolated; 4 Smart Auto Export profiles & offscreen UI passed."
+    )
+
+
+def run_phase_e_tests() -> None:
+    """Verify Phase E: 2:3, 3:2, and Custom mod-2 aspect ratios, Smart Export, Preset, real FFmpeg export & UI."""
+    print("\n[Phase E] Verifying 2:3, 3:2, Custom mod-2 ratios, Smart Auto Export, FFmpeg exports & UI...", flush=True)
+    import os
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication
+    from core.exporter import recommend_export_profile
+    from core.transform import (
+        ASPECT_PRESETS,
+        RESOLUTION_PRESETS,
+        compute_native_resolution_for_ratio,
+        format_aspect_ratio_label,
+        snap_even_dimension,
+    )
+    from ui.main_window import MainWindow
+
+    # 1) Standard presets & mod-2 helpers
+    assert "2:3" in ASPECT_PRESETS and "3:2" in ASPECT_PRESETS
+    assert ("720x1080 (HD)", 720, 1080) in RESOLUTION_PRESETS["2:3"]
+    assert ("1080x1620 (Full HD)", 1080, 1620) in RESOLUTION_PRESETS["2:3"]
+    assert ("1440x2160 (Native 4K Crop)", 1440, 2160) in RESOLUTION_PRESETS["2:3"]
+    assert ("1080x720 (HD)", 1080, 720) in RESOLUTION_PRESETS["3:2"]
+    assert ("1620x1080 (Full HD)", 1620, 1080) in RESOLUTION_PRESETS["3:2"]
+    assert ("3240x2160 (Native 4K Crop)", 3240, 2160) in RESOLUTION_PRESETS["3:2"]
+
+    assert snap_even_dimension(1081) == 1082
+    assert snap_even_dimension(319) == 320
+    assert snap_even_dimension(4321) == 4320
+    assert snap_even_dimension(1000) == 1000
+    assert format_aspect_ratio_label(1080, 1620) == "2:3"
+    assert format_aspect_ratio_label(1620, 1080) == "3:2"
+    assert format_aspect_ratio_label(1080, 1350) == "4:5"
+    assert "≈" in format_aspect_ratio_label(1002, 1502)
+
+    nw, nh = compute_native_resolution_for_ratio(3840, 2160, 5.0, 7.0)
+    assert nw % 2 == 0 and nh % 2 == 0 and nh == 2160 and abs((nw / nh) - (5.0 / 7.0)) < 0.01
+
+    # 2) Zero black corners across 2:3, 3:2, and Custom with rotation
+    white = np.full((1080, 1920, 3), 255, dtype=np.uint8)
+    for out_w, out_h in ((1080, 1620), (1620, 1080), (1000, 1502), (1920, 822)):
+        for rot in (-15.0, 0.0, 15.0):
+            tp = TransformParams(output_width=out_w, output_height=out_h, zoom=1.0, rotation_deg=rot)
+            for ctr in ((0.0, 0.0), (1919.0, 1079.0), (960.0, 540.0)):
+                warped = transform_frame(white, ctr, tp, border_mode=cv2.BORDER_CONSTANT)
+                assert int(warped.min()) >= 200, (
+                    f"Black corner detected for {out_w}x{out_h} rot={rot} ctr={ctr}: min={int(warped.min())}"
+                )
+
+    # 3) Smart Auto Export recommendations for 2:3, 3:2, and Custom
+    def _mk_meta(w: int, h: int, fps: float = 30.0, pix_fmt: str = "yuv420p", bps: int = 50_000_000) -> VideoMetadata:
+        return VideoMetadata(
+            path="s.mp4", width=w, height=h, coded_width=w, coded_height=h,
+            rotation=0, fps=fps, duration=10.0, frame_count_estimate=int(10 * fps),
+            time_base=1.0 / fps, pix_fmt=pix_fmt, video_codec="hevc", video_bitrate_bps=bps,
+        )
+
+    caps = {"hevc_nvenc": True, "hevc_nvenc_10bit": True, "h264_nvenc": True, "av1_nvenc": False}
+    r_23_4k = recommend_export_profile(_mk_meta(3840, 2160, 60.0, "yuv420p10le", 100_000_000), "2:3", caps)
+    assert (r_23_4k.output_width, r_23_4k.output_height) == (1440, 2160)
+    assert r_23_4k.codec == ExportCodec.HEVC_10BIT
+    r_23_1080 = recommend_export_profile(_mk_meta(1920, 1080, 30.0), "2:3", caps)
+    assert (r_23_1080.output_width, r_23_1080.output_height) == (720, 1080)
+    r_23_4kv = recommend_export_profile(_mk_meta(2160, 3840, 30.0), "2:3", caps)
+    assert (r_23_4kv.output_width, r_23_4kv.output_height) == (2160, 3240)
+
+    r_32_4k = recommend_export_profile(_mk_meta(3840, 2160, 30.0), "3:2", caps)
+    assert (r_32_4k.output_width, r_32_4k.output_height) == (3240, 2160)
+    r_32_1080 = recommend_export_profile(_mk_meta(1920, 1080, 30.0), "3:2", caps)
+    assert (r_32_1080.output_width, r_32_1080.output_height) == (1620, 1080)
+    r_32_720 = recommend_export_profile(_mk_meta(1280, 720, 30.0), "3:2", caps)
+    assert (r_32_720.output_width, r_32_720.output_height) == (1080, 720)
+
+    r_custom = recommend_export_profile(
+        _mk_meta(3840, 2160, 30.0, "yuv420p10le", 60_000_000),
+        "Custom",
+        caps,
+        custom_size=(1001, 1501),
+    )
+    assert (r_custom.output_width, r_custom.output_height) == (1002, 1502)
+    assert r_custom.res_reason_key == "res_custom"
+    assert r_custom.codec == ExportCodec.HEVC_10BIT
+
+    # 4) StudioPreset JSON roundtrip + mod-2 sanitization
+    for ar, w, h, ew, eh in (
+        ("2:3", 1080, 1620, 1080, 1620),
+        ("3:2", 1620, 1080, 1620, 1080),
+        ("Custom", 1001, 1503, 1002, 1504),
+    ):
+        p = StudioPreset(aspect_ratio=ar, output_width=w, output_height=h)
+        p_rt = StudioPreset.from_dict(p.to_dict())
+        assert p_rt.aspect_ratio == ar
+        assert (p_rt.output_width, p_rt.output_height) == (ew, eh)
+
+    # 5) Real FFmpeg pipe export smoke test for 2:3 (720x1080) & Custom (960x1200)
+    ffmpeg_path = find_ffmpeg()
+    assert ffmpeg_path is not None
+    work_dir = Path("test_outputs") / "phase_e_test"
+    work_dir.mkdir(parents=True, exist_ok=True)
+    tiny_src = work_dir / "tiny_16x9.mp4"
+    subprocess.run(
+        [
+            ffmpeg_path, "-y", "-hide_banner", "-loglevel", "error",
+            "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=30:duration=0.4",
+            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "18",
+            "-pix_fmt", "yuv420p", str(tiny_src),
+        ],
+        check=True,
+    )
+    src_meta = VideoReader.probe(tiny_src)
+    from core.tracker import TrackFrame, TrackResult, TrackerConfig
+    dummy_track = TrackResult(
+        video_meta=src_meta,
+        config=TrackerConfig(),
+        frames=[
+            TrackFrame(
+                frame_index=i,
+                pts=i / 30.0,
+                raw_center=(320.0, 180.0),
+                smoothed_center=(320.0, 180.0),
+                bbox=(220.0, 60.0, 420.0, 320.0),
+                state="locked_body",
+                confidence=0.95,
+                face_similarity=0.0,
+                body_similarity=0.9,
+            )
+            for i in range(12)
+        ],
+        warnings=[],
+    )
+    exporter = VideoExporter(ffmpeg_path=ffmpeg_path)
+    for label, ow, oh in (("2x3", 720, 1080), ("custom", 960, 1200)):
+        out_res = exporter.export(
+            source_video=tiny_src,
+            output_path=work_dir / f"export_{label}.mp4",
+            track_result=dummy_track,
+            transform_params=TransformParams(output_width=ow, output_height=oh, zoom=1.0, rotation_deg=5.0),
+            export_config=ExportConfig(codec=ExportCodec.H264_8BIT, verbose=False),
+        )
+        pmeta = VideoReader.probe(out_res.output_path)
+        assert (pmeta.width, pmeta.height) == (ow, oh), f"{label} wrong size: {pmeta.width}x{pmeta.height}"
+        with VideoReader(out_res.output_path) as vr:
+            fr0 = next(vr.iter_frames())
+            corners = [fr0.bgr[0, 0], fr0.bgr[0, -1], fr0.bgr[-1, 0], fr0.bgr[-1, -1]]
+            assert all(int(c.max()) > 5 for c in corners), f"{label} has black corner: {corners}"
+
+    # 6) Offscreen UI smoke test: 2:3, 3:2, Custom controls, mod-2 snap, Fit to Source, Swap W/H, Match Source
+    app = QApplication.instance() or QApplication([])
+    win = MainWindow()
+    try:
+        assert win.combo_aspect.findData("2:3") >= 0
+        assert win.combo_aspect.findData("3:2") >= 0
+        assert win.combo_aspect.findData("Custom") >= 0
+        assert win.inspector.gb_custom_res.isHidden() is True
+
+        # Switch to 2:3 & 3:2
+        win.combo_aspect.setCurrentIndex(win.combo_aspect.findData("2:3"))
+        assert win.get_output_resolution() == (1080, 1620)
+        assert win.inspector.gb_custom_res.isHidden() is True
+
+        win.combo_aspect.setCurrentIndex(win.combo_aspect.findData("3:2"))
+        assert win.get_output_resolution() == (1620, 1080)
+
+        # Switch to Custom & verify odd -> even mod-2 snap + live sync
+        win.video_meta = _mk_meta(3840, 2160, 30.0)
+        win.combo_aspect.setCurrentIndex(win.combo_aspect.findData("Custom"))
+        assert win.inspector.gb_custom_res.isHidden() is False
+        win.inspector.spin_custom_w.setValue(1001)
+        win.inspector.spin_custom_h.setValue(1503)
+        assert win.get_output_resolution() == (1002, 1504)
+        assert win.spin_custom_w.value() == 1002 and win.spin_custom_h.value() == 1504
+
+        # Fit to Source with 5:7 ratio
+        win.inspector.spin_ratio_w.setValue(5.0)
+        win.inspector.spin_ratio_h.setValue(7.0)
+        win.inspector.btn_apply_ratio.click()
+        fw, fh = win.get_output_resolution()
+        assert fw % 2 == 0 and fh == 2160 and abs((fw / fh) - (5.0 / 7.0)) < 0.01
+
+        # Swap W/H
+        win.inspector.btn_swap_wh.click()
+        assert win.get_output_resolution() == (fh, fw)
+
+        # Match Source
+        win.inspector.btn_match_source.click()
+        assert win.get_output_resolution() == (3840, 2160)
+    finally:
+        if win._probe_worker is not None:
+            win._probe_worker.wait(5000)
+        win.close()
+        app.processEvents()
+
+    print(
+        "    OK [Phase E]: 2:3, 3:2, Custom mod-2 snap, Fit-to-Source, Swap W/H, "
+        "Smart Export, Preset roundtrip & real FFmpeg exports (720x1080, 960x1200) passed."
+    )
+
+
 def run_self_test() -> int:
     print("\n[1/7] Checking environment & core imports...")
     rep = print_environment_report(get_environment_report(probe_hw=True))
@@ -1554,6 +2322,9 @@ def run_self_test() -> int:
     print("\n[7/7] Running FFmpeg pipe export (HEVC near-lossless + ProRes 422) with 8.5 deg rotation...")
     run_phase2_export_tests()
     run_i18n_tests()
+    run_phase_ab_tests()
+    run_phase_cd_tests()
+    run_phase_e_tests()
     exporter = VideoExporter(ffmpeg_path=ffmpeg_path)
     export_transform = TransformParams.from_aspect(
         "9:16", zoom=1.10, rotation_deg=8.5, headroom_y=0.08
@@ -1917,6 +2688,21 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Run 4-language i18n dictionary, tooltips, and UI key invariance tests only",
     )
+    p.add_argument(
+        "--test-phase-ab",
+        action="store_true",
+        help="Run Phase A+B tests (framing defaults, headroom offset, About credit, tile refresh, preview zoom & WB median)",
+    )
+    p.add_argument(
+        "--test-phase-cd",
+        action="store_true",
+        help="Run Phase C+D tests (3-way 33^3 LUT parity, Color Slices, .cube LUT, Smart Auto Export & UI)",
+    )
+    p.add_argument(
+        "--test-phase-e",
+        action="store_true",
+        help="Run Phase E tests (2:3, 3:2, Custom mod-2 aspect ratios, Smart Export, FFmpeg exports & UI)",
+    )
     p.add_argument("--video", type=str, help="Input video path")
     p.add_argument("--output", type=str, help="Output video path")
     p.add_argument("--samples", type=int, default=12, help="Number of keyframes (5-20, default 12)")
@@ -1980,6 +2766,18 @@ def main() -> int:
     if args.test_i18n:
         run_i18n_tests()
         print("\nI18N TESTS PASSED.")
+        return 0
+    if args.test_phase_ab:
+        run_phase_ab_tests()
+        print("\nPHASE A+B TESTS PASSED.")
+        return 0
+    if args.test_phase_cd:
+        run_phase_cd_tests()
+        print("\nPHASE C+D TESTS PASSED.")
+        return 0
+    if args.test_phase_e:
+        run_phase_e_tests()
+        print("\nPHASE E TESTS PASSED.")
         return 0
     if args.self_test:
         return run_self_test()

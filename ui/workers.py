@@ -19,6 +19,7 @@ from core.sampler import (
     SampledKeyframe,
     YOLOPersonDetector,
     extract_keyframes,
+    resample_single_keyframe,
 )
 from core.tracker import (
     DualLockTracker,
@@ -300,3 +301,65 @@ class EncoderProbeWorker(QThread):
             self.finished_ok.emit(caps)
         except Exception:
             self.finished_ok.emit({})
+
+
+class SingleKeyframeResampleWorker(QThread):
+    """Resamples and runs YOLO detection on a single keyframe timestamp off the UI thread."""
+
+    finished_ok = Signal(int, object, int, object)  # sample_index, SampledKeyframe, step_index, YOLOPersonDetector
+    failed = Signal(int, str)  # sample_index, error_message
+
+    def __init__(
+        self,
+        video_path: str,
+        sample_index: int,
+        target_timestamp: float,
+        step_index: int,
+        detector: YOLOPersonDetector | None = None,
+        yolo_conf: float = 0.35,
+        proxy_max_dim: int = 1280,
+        duration_hint: float | None = None,
+        parent=None,
+    ) -> None:
+        super().__init__(parent)
+        self.video_path = video_path
+        self.sample_index = int(sample_index)
+        self.target_timestamp = float(target_timestamp)
+        self.step_index = int(step_index)
+        self.detector = detector
+        self.yolo_conf = float(yolo_conf)
+        self.proxy_max_dim = int(proxy_max_dim)
+        self.duration_hint = duration_hint
+        self._cancel_event = threading.Event()
+
+    def request_cancel(self) -> None:
+        self._cancel_event.set()
+
+    def run(self) -> None:
+        try:
+            if self._cancel_event.is_set():
+                return
+            det = self.detector or YOLOPersonDetector(conf=self.yolo_conf, device="auto")
+            if self._cancel_event.is_set():
+                return
+            kf = resample_single_keyframe(
+                video_path=self.video_path,
+                sample_index=self.sample_index,
+                target_timestamp=self.target_timestamp,
+                detector=det,
+                conf=self.yolo_conf,
+                proxy_max_dim=self.proxy_max_dim,
+                duration_hint=self.duration_hint,
+            )
+            if self._cancel_event.is_set():
+                return
+            if kf is None:
+                self.failed.emit(
+                    self.sample_index,
+                    f"Could not decode frame at {self.target_timestamp:.2f}s.",
+                )
+                return
+            self.finished_ok.emit(self.sample_index, kf, self.step_index, det)
+        except Exception as exc:
+            if not self._cancel_event.is_set():
+                self.failed.emit(self.sample_index, str(exc))

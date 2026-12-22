@@ -1,0 +1,54 @@
+"""Lightweight offline verification entrypoint for AutoFancam Studio."""
+
+from __future__ import annotations
+
+import argparse
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def _run_suite(label: str, flags: list[str]) -> int:
+    print(f"\n=== Running {label} ===", flush=True)
+    cmd = [sys.executable, str(ROOT / "test_pipeline.py"), *flags]
+    proc = subprocess.run(cmd, cwd=str(ROOT), check=False)
+    if proc.returncode != 0:
+        print(f"[FAIL] {label} exited with code {proc.returncode}", flush=True)
+    else:
+        print(f"[PASS] {label}", flush=True)
+    return proc.returncode
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Run AutoFancam Studio offline verification suites.")
+    parser.add_argument(
+        "--full",
+        action="store_true",
+        help="Also run full end-to-end test_pipeline.py --self-test.",
+    )
+    args = parser.parse_args()
+
+    suites = [
+        ("Phase 1 Stabilization", ["--test-phase1"]),
+        ("Phase 2 Export & Codecs", ["--test-phase2"]),
+        ("4-Language i18n", ["--test-i18n"]),
+        ("Phase A+B UX Upgrades", ["--test-phase-ab"]),
+        ("Phase C+D Color & Smart Export", ["--test-phase-cd"]),
+        ("Phase E Aspect Ratios & Custom", ["--test-phase-e"]),
+    ]
+    if args.full:
+        suites.append(("Full End-to-End Self-Test", ["--self-test"]))
+
+    for label, flags in suites:
+        rc = _run_suite(label, flags)
+        if rc != 0:
+            return rc
+
+    print("\nALL VERIFICATION SUITES PASSED.", flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

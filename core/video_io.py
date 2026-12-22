@@ -184,6 +184,25 @@ class ColorMetadata:
         )
 
 
+_HIGH_BIT_DEPTH_TOKENS: tuple[str, ...] = (
+    "p010",
+    "p210",
+    "p410",
+    "10le",
+    "10be",
+    "p10",
+    "12le",
+    "12be",
+    "p12",
+    "p012",
+    "16le",
+    "16be",
+    "p16",
+    "48le",
+    "48be",
+)
+
+
 @dataclass
 class VideoMetadata:
     """Video stream metadata including post-rotation display size and audio info."""
@@ -209,6 +228,14 @@ class VideoMetadata:
     audio_bitrate_bps: int | None = None
     container_bitrate_bps: int | None = None
     file_size_bytes: int | None = None
+    video_codec: str | None = None
+
+    def is_10bit_source(self) -> bool:
+        """Return True if the source stream is 10-bit or higher (avoids 'yuv410p' false positive)."""
+        pf = (self.pix_fmt or "").strip().lower()
+        if pf:
+            return any(tok in pf for tok in _HIGH_BIT_DEPTH_TOKENS)
+        return self.color.trc in ("smpte2084", "arib-std-b67", "bt2020-10", "bt2020-12")
 
 
 def _parse_positive_int(raw: Any) -> int | None:
@@ -539,6 +566,7 @@ class VideoReader:
             audio_bitrate_bps=audio_bitrate_bps,
             container_bitrate_bps=container_bitrate_bps,
             file_size_bytes=file_size_bytes,
+            video_codec=ffp_video.get("codec_name") or getattr(cc, "name", None),
         )
 
     def _frame_pts(self, frame: av.VideoFrame, fallback_index: int) -> float:

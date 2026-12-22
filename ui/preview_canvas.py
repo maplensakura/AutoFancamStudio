@@ -1,11 +1,14 @@
-"""Center Live Preview Canvas with Rule-of-Thirds, Safe Zone, WB Eyedropper, Before/After, and Watermark Drag."""
+"""Center Live Preview Canvas with Zoom/Pan, Rule-of-Thirds, Safe Zone, WB Eyedropper, Before/After, and Watermark Drag."""
 
 from __future__ import annotations
 
+import math
+
 import numpy as np
-from PySide6.QtCore import QRect, QTimer, Qt, Signal
-from PySide6.QtGui import QColor, QImage, QMouseEvent, QPainter, QPen, QPixmap
+from PySide6.QtCore import QPointF, QRectF, QTimer, Qt, Signal
+from PySide6.QtGui import QColor, QImage, QMouseEvent, QPainter, QPen, QPixmap, QWheelEvent
 from PySide6.QtWidgets import (
+    QComboBox,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -19,21 +22,25 @@ from core.color_grade import (
     WhiteBalancePickResult,
     apply_grade,
     pick_white_balance,
+    sample_patch_rgb,
 )
 from core.transform import TransformParams, transform_frame
 from core.watermark import WatermarkConfig, WatermarkRenderer
+from ui.i18n import tip, tr
 
 
 class _CanvasDisplay(QWidget):
-    """Paints the proxy preview pixmap + Rule-of-Thirds + Safe Zone + interactive mouse modes."""
+    """Paints the proxy preview pixmap with cursor-centered zoom, pan, guides, and mouse modes."""
 
     eyedropper_clicked = Signal(int, int)  # pixel coords in ungraded proxy preview
+    eyedropper_hovered = Signal(int, int)  # pixel coords while hovering in eyedropper mode
     watermark_dragged = Signal(float, float)  # normalized (custom_x, custom_y)
+    zoom_changed = Signal(float)
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self._pixmap: QPixmap | None = None
-        self._draw_rect = QRect()
+        self._draw_rect = QRectF()
         self._preview_w = 0
         self._preview_h = 0
         self.show_thirds = False
@@ -41,8 +48,37 @@ class _CanvasDisplay(QWidget):
         self.eyedropper_active = False
         self.watermark_draggable = False
         self._dragging_wm = False
+
+        self._view_zoom: float = 1.0
+        self._view_pan_x: float = 0.0
+        self._view_pan_y: float = 0.0
+        self._panning: bool = False
+        self._pan_start = QPointF()
+        self._pan_origin: tuple[float, float] = (0.0, 0.0)
+        self._ey_press_pos: QPointF | None = None
+        self._ey_dragged: bool = False
+
+        self._hover_img_xy: tuple[int, int] | None = None
+        self._hover_rgb: tuple[float, float, float] | None = None
+        self._wb_patch_size: int = 3
+
         self.setMinimumSize(360, 420)
         self.setMouseTracking(True)
+
+    @property
+    def view_zoom(self) -> float:
+        return self._view_zoom
+
+    def set_wb_patch_size(self, patch_size: int) -> None:
+        self._wb_patch_size = 5 if int(patch_size) >= 5 else 3
+        self.update()
+
+    def set_hover_sample(
+        self, img_xy: tuple[int, int] | None, rgb: tuple[float, float, float] | None
+    ) -> None:
+        self._hover_img_xy = img_xy
+        self._hover_rgb = rgb
+        self.update()
 
     def set_preview_image(self, rgb_img: np.ndarray) -> None:
         h, w = rgb_img.shape[:2]
@@ -50,81 +86,262 @@ class _CanvasDisplay(QWidget):
         self._preview_h = h
         qimg = QImage(rgb_img.data, w, h, w * 3, QImage.Format.Format_RGB888).copy()
         self._pixmap = QPixmap.fromImage(qimg)
+        self._draw_rect = self._compute_draw_rect()
         self.update()
 
     def clear_preview(self) -> None:
         self._pixmap = None
         self._preview_w = 0
         self._preview_h = 0
+        self._hover_img_xy = None
+        self._hover_rgb = None
         self.update()
 
-    def set_eyedropper_active(self, active: bool) -> None:
-        self.eyedropper_active = active
-        if active:
+    def _update_cursor(self) -> None:
+        if self._panning:
+            self.setCursor(Qt.CursorShape.ClosedHandCursor)
+        elif self.eyedropper_active:
             self.setCursor(Qt.CursorShape.CrossCursor)
         elif self.watermark_draggable:
             self.setCursor(Qt.CursorShape.SizeAllCursor)
+        elif self._view_zoom > 1.01:
+            self.setCursor(Qt.CursorShape.OpenHandCursor)
         else:
             self.setCursor(Qt.CursorShape.ArrowCursor)
 
+    def set_eyedropper_active(self, active: bool) -> None:
+        self.eyedropper_active = active
+        if not active:
+            self._hover_img_xy = None
+            self._hover_rgb = None
+            self._ey_press_pos = None
+            self._ey_dragged = False
+        self._update_cursor()
+        self.update()
+
     def set_watermark_draggable(self, draggable: bool) -> None:
         self.watermark_draggable = draggable
-        if not self.eyedropper_active:
-            self.setCursor(
-                Qt.CursorShape.SizeAllCursor if draggable else Qt.CursorShape.ArrowCursor
-            )
+        self._update_cursor()
 
-    def _compute_draw_rect(self) -> QRect:
+    def _compute_base_fit_rect(self) -> QRectF:
         if self._pixmap is None or self._pixmap.isNull():
-            return QRect()
-        pw = self._pixmap.width()
-        ph = self._pixmap.height()
-        aw = max(1, self.width() - 16)
-        ah = max(1, self.height() - 16)
-        scale = min(aw / float(pw), ah / float(ph))
-        dw = max(2, int(round(pw * scale)))
-        dh = max(2, int(round(ph * scale)))
-        dx = (self.width() - dw) // 2
-        dy = (self.height() - dh) // 2
-        return QRect(dx, dy, dw, dh)
+            return QRectF()
+        pw = float(self._pixmap.width())
+        ph = float(self._pixmap.height())
+        aw = max(1.0, float(self.width() - 16))
+        ah = max(1.0, float(self.height() - 16))
+        scale = min(aw / max(1.0, pw), ah / max(1.0, ph))
+        dw = max(2.0, pw * scale)
+        dh = max(2.0, ph * scale)
+        dx = (float(self.width()) - dw) * 0.5
+        dy = (float(self.height()) - dh) * 0.5
+        return QRectF(dx, dy, dw, dh)
+
+    def _clamp_pan(self, pan_x: float, pan_y: float, zoom: float) -> tuple[float, float]:
+        base = self._compute_base_fit_rect()
+        if base.isNull() or zoom <= 1.001:
+            return (0.0, 0.0)
+        zw = base.width() * zoom
+        zh = base.height() * zoom
+        max_px = max(0.0, (zw - float(self.width())) * 0.5 + 8.0)
+        max_py = max(0.0, (zh - float(self.height())) * 0.5 + 8.0)
+        # Allow gentle panning even before the zoomed image completely exceeds widget bounds
+        if max_px <= 8.0:
+            max_px = max(0.0, (zw - base.width()) * 0.5)
+        if max_py <= 8.0:
+            max_py = max(0.0, (zh - base.height()) * 0.5)
+        return (
+            max(-max_px, min(max_px, float(pan_x))),
+            max(-max_py, min(max_py, float(pan_y))),
+        )
+
+    def _compute_draw_rect(self) -> QRectF:
+        base = self._compute_base_fit_rect()
+        if base.isNull():
+            return QRectF()
+        zw = base.width() * self._view_zoom
+        zh = base.height() * self._view_zoom
+        cx = float(self.width()) * 0.5 + self._view_pan_x
+        cy = float(self.height()) * 0.5 + self._view_pan_y
+        return QRectF(cx - zw * 0.5, cy - zh * 0.5, zw, zh)
+
+    def set_view_zoom(self, zoom: float, anchor_widget_pos: QPointF | None = None) -> None:
+        new_z = max(1.0, min(8.0, float(zoom)))
+        if new_z <= 1.01:
+            changed = (abs(self._view_zoom - 1.0) > 1e-4) or (abs(self._view_pan_x) > 1e-3) or (abs(self._view_pan_y) > 1e-3)
+            self._view_zoom = 1.0
+            self._view_pan_x = 0.0
+            self._view_pan_y = 0.0
+            self._draw_rect = self._compute_draw_rect()
+            self._update_cursor()
+            self.update()
+            if changed:
+                self.zoom_changed.emit(1.0)
+            return
+
+        base = self._compute_base_fit_rect()
+        if base.isNull():
+            return
+
+        old_rect = self._compute_draw_rect()
+        if anchor_widget_pos is None:
+            anchor = QPointF(float(self.width()) * 0.5, float(self.height()) * 0.5)
+        else:
+            anchor = anchor_widget_pos
+
+        if old_rect.width() > 1e-3 and old_rect.height() > 1e-3:
+            nx = (anchor.x() - old_rect.left()) / old_rect.width()
+            ny = (anchor.y() - old_rect.top()) / old_rect.height()
+        else:
+            nx, ny = 0.5, 0.5
+
+        new_w = base.width() * new_z
+        new_h = base.height() * new_z
+        new_left = anchor.x() - nx * new_w
+        new_top = anchor.y() - ny * new_h
+        new_cx = new_left + new_w * 0.5
+        new_cy = new_top + new_h * 0.5
+        pan_x = new_cx - float(self.width()) * 0.5
+        pan_y = new_cy - float(self.height()) * 0.5
+        self._view_zoom = new_z
+        self._view_pan_x, self._view_pan_y = self._clamp_pan(pan_x, pan_y, new_z)
+        self._draw_rect = self._compute_draw_rect()
+        self._update_cursor()
+        self.update()
+        self.zoom_changed.emit(self._view_zoom)
+
+    def reset_view(self) -> None:
+        self.set_view_zoom(1.0)
 
     def _widget_to_preview_norm(self, x: float, y: float) -> tuple[float, float] | None:
-        r = self._draw_rect
-        if r.isNull() or r.width() <= 0 or r.height() <= 0:
+        r = self._compute_draw_rect()
+        self._draw_rect = r
+        if r.isNull() or r.width() <= 0.0 or r.height() <= 0.0:
             return None
-        if not r.contains(int(round(x)), int(round(y))):
+        if not r.contains(QPointF(x, y)):
             return None
-        nx = max(0.0, min(1.0, (x - r.left()) / float(r.width())))
-        ny = max(0.0, min(1.0, (y - r.top()) / float(r.height())))
+        nx = max(0.0, min(1.0, (x - r.left()) / r.width()))
+        ny = max(0.0, min(1.0, (y - r.top()) / r.height()))
         return (nx, ny)
 
+    def _norm_to_preview_px(self, norm: tuple[float, float]) -> tuple[int, int]:
+        px = min(max(0, self._preview_w - 1), max(0, int(round(norm[0] * max(0, self._preview_w - 1)))))
+        py = min(max(0, self._preview_h - 1), max(0, int(round(norm[1] * max(0, self._preview_h - 1)))))
+        return (px, py)
+
+    def wheelEvent(self, event: QWheelEvent) -> None:
+        if self._pixmap is None or self._pixmap.isNull():
+            return
+        delta = event.angleDelta().y()
+        if delta == 0:
+            return
+        factor = 1.18 ** (delta / 120.0)
+        self.set_view_zoom(self._view_zoom * factor, anchor_widget_pos=event.position())
+        event.accept()
+
+    def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.MiddleButton:
+            self.reset_view()
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
+
     def mousePressEvent(self, event: QMouseEvent) -> None:
-        if event.button() != Qt.MouseButton.LeftButton:
+        btn = event.button()
+        pos = event.position()
+
+        # Middle/Right drag always pans when zoomed (even inside WB Eyedropper mode)
+        if btn in (Qt.MouseButton.MiddleButton, Qt.MouseButton.RightButton) and self._view_zoom > 1.01:
+            self._panning = True
+            self._pan_start = pos
+            self._pan_origin = (self._view_pan_x, self._view_pan_y)
+            self._update_cursor()
+            event.accept()
             return
-        norm = self._widget_to_preview_norm(event.position().x(), event.position().y())
-        if norm is None:
+
+        if btn != Qt.MouseButton.LeftButton:
             return
+
         if self.eyedropper_active:
-            px = min(self._preview_w - 1, max(0, int(round(norm[0] * (self._preview_w - 1)))))
-            py = min(self._preview_h - 1, max(0, int(round(norm[1] * (self._preview_h - 1)))))
-            self.eyedropper_clicked.emit(px, py)
+            self._ey_press_pos = pos
+            self._ey_dragged = False
+            self._pan_start = pos
+            self._pan_origin = (self._view_pan_x, self._view_pan_y)
             return
-        if self.watermark_draggable:
+
+        norm = self._widget_to_preview_norm(pos.x(), pos.y())
+        if self.watermark_draggable and norm is not None:
             self._dragging_wm = True
             self.watermark_dragged.emit(norm[0], norm[1])
+            return
+
+        if self._view_zoom > 1.01:
+            self._panning = True
+            self._pan_start = pos
+            self._pan_origin = (self._view_pan_x, self._view_pan_y)
+            self._update_cursor()
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
-        if not self._dragging_wm:
+        pos = event.position()
+
+        # Trackpad-friendly pan threshold inside Eyedropper mode
+        if self.eyedropper_active and self._ey_press_pos is not None and (event.buttons() & Qt.MouseButton.LeftButton):
+            dist = math.hypot(pos.x() - self._ey_press_pos.x(), pos.y() - self._ey_press_pos.y())
+            if not self._ey_dragged and dist > 5.0 and self._view_zoom > 1.01:
+                self._ey_dragged = True
+                self._panning = True
+                self._update_cursor()
+
+        if self._panning:
+            dx = pos.x() - self._pan_start.x()
+            dy = pos.y() - self._pan_start.y()
+            self._view_pan_x, self._view_pan_y = self._clamp_pan(
+                self._pan_origin[0] + dx, self._pan_origin[1] + dy, self._view_zoom
+            )
+            self._draw_rect = self._compute_draw_rect()
+            self.update()
             return
-        r = self._draw_rect
-        if r.isNull() or r.width() <= 0 or r.height() <= 0:
+
+        if self._dragging_wm:
+            r = self._compute_draw_rect()
+            self._draw_rect = r
+            if r.isNull() or r.width() <= 0.0 or r.height() <= 0.0:
+                return
+            nx = max(0.02, min(0.98, (pos.x() - r.left()) / r.width()))
+            ny = max(0.02, min(0.98, (pos.y() - r.top()) / r.height()))
+            self.watermark_dragged.emit(nx, ny)
             return
-        nx = max(0.02, min(0.98, (event.position().x() - r.left()) / float(r.width())))
-        ny = max(0.02, min(0.98, (event.position().y() - r.top()) / float(r.height())))
-        self.watermark_dragged.emit(nx, ny)
+
+        if self.eyedropper_active and self._preview_w > 0 and self._preview_h > 0:
+            norm = self._widget_to_preview_norm(pos.x(), pos.y())
+            if norm is not None:
+                px, py = self._norm_to_preview_px(norm)
+                self.eyedropper_hovered.emit(px, py)
+            elif self._hover_img_xy is not None:
+                self.set_hover_sample(None, None)
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        if self._panning:
+            self._panning = False
+            self._update_cursor()
+
+        if self.eyedropper_active and event.button() == Qt.MouseButton.LeftButton:
+            was_drag = self._ey_dragged
+            self._ey_press_pos = None
+            self._ey_dragged = False
+            if not was_drag and self._preview_w > 0 and self._preview_h > 0:
+                norm = self._widget_to_preview_norm(event.position().x(), event.position().y())
+                if norm is not None:
+                    px, py = self._norm_to_preview_px(norm)
+                    self.eyedropper_clicked.emit(px, py)
+            return
+
         self._dragging_wm = False
+
+    def leaveEvent(self, event) -> None:
+        if self.eyedropper_active and self._hover_img_xy is not None:
+            self.set_hover_sample(None, None)
+        super().leaveEvent(event)
 
     def paintEvent(self, event) -> None:
         p = QPainter(self)
@@ -135,14 +352,16 @@ class _CanvasDisplay(QWidget):
             p.drawText(
                 self.rect(),
                 Qt.AlignmentFlag.AlignCenter,
-                "Drop a video here or click 'Open Video' to start",
+                tr("preview.placeholder"),
             )
             return
 
         r = self._compute_draw_rect()
         self._draw_rect = r
-        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
-        p.drawPixmap(r, self._pixmap)
+        # Switch to crisp nearest-neighbor display at >= 3x zoom for fine sclera/WB targeting
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, self._view_zoom < 3.0)
+        p.setClipRect(self.rect())
+        p.drawPixmap(r.toRect(), self._pixmap)
 
         # Frame border
         p.setPen(QPen(QColor("#34343C"), 1))
@@ -151,23 +370,55 @@ class _CanvasDisplay(QWidget):
         if self.show_thirds:
             p.setPen(QPen(QColor(255, 255, 255, 110), 1, Qt.PenStyle.DashLine))
             for k in (1, 2):
-                vx = int(round(r.left() + r.width() * (k / 3.0)))
-                hy = int(round(r.top() + r.height() * (k / 3.0)))
-                p.drawLine(vx, r.top(), vx, r.bottom())
-                p.drawLine(r.left(), hy, r.right(), hy)
+                vx = r.left() + r.width() * (k / 3.0)
+                hy = r.top() + r.height() * (k / 3.0)
+                p.drawLine(QPointF(vx, r.top()), QPointF(vx, r.bottom()))
+                p.drawLine(QPointF(r.left(), hy), QPointF(r.right(), hy))
 
         if self.show_safe_zone:
-            # Outer action-safe (5%) + inner title/social-safe (10% / bottom UI margin)
             p.setPen(QPen(QColor(59, 130, 246, 175), 1.4, Qt.PenStyle.DashDotLine))
-            mx5 = int(round(r.width() * 0.05))
-            my5 = int(round(r.height() * 0.05))
+            mx5 = r.width() * 0.05
+            my5 = r.height() * 0.05
             p.drawRect(r.adjusted(mx5, my5, -mx5, -my5))
 
             p.setPen(QPen(QColor(34, 197, 94, 165), 1.2, Qt.PenStyle.DotLine))
-            mx10 = int(round(r.width() * 0.10))
-            my12 = int(round(r.height() * 0.12))
-            my_bot = int(round(r.height() * 0.18))
+            mx10 = r.width() * 0.10
+            my12 = r.height() * 0.12
+            my_bot = r.height() * 0.18
             p.drawRect(r.adjusted(mx10, my12, -mx10, -my_bot))
+
+        # Eyedropper target patch square & live RGB readout HUD
+        if self.eyedropper_active and self._hover_img_xy is not None and self._hover_rgb is not None:
+            hx, hy = self._hover_img_xy
+            rr, gg, bb = self._hover_rgb
+            if self._preview_w > 0 and self._preview_h > 0:
+                px_w = r.width() / float(self._preview_w)
+                px_h = r.height() / float(self._preview_h)
+                box_w = max(6.0, px_w * self._wb_patch_size)
+                box_h = max(6.0, px_h * self._wb_patch_size)
+                cx_w = r.left() + (float(hx) + 0.5) * px_w
+                cy_w = r.top() + (float(hy) + 0.5) * px_h
+                p.setPen(QPen(QColor("#FACC15"), 1.5))
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.drawRect(QRectF(cx_w - box_w * 0.5, cy_w - box_h * 0.5, box_w, box_h))
+
+            hud_txt = tr(
+                "preview.wb_hover_hud", sz=self._wb_patch_size, r=rr, g=gg, b=bb
+            )
+            fm = p.fontMetrics()
+            tw = fm.horizontalAdvance(hud_txt) + 34
+            th = fm.height() + 10
+            hud_rect = QRectF(10, 10, tw, th)
+            p.setPen(QPen(QColor("#3F3F46"), 1))
+            p.setBrush(QColor(18, 18, 21, 225))
+            p.drawRoundedRect(hud_rect, 5, 5)
+            # Color swatch
+            swatch = QRectF(17, 10 + (th - 14) * 0.5, 14, 14)
+            p.setPen(QPen(QColor("#FFFFFF"), 1))
+            p.setBrush(QColor(int(round(rr)), int(round(gg)), int(round(bb))))
+            p.drawRect(swatch)
+            p.setPen(QColor("#F4F4F5"))
+            p.drawText(QRectF(36, 10, tw - 38, th), Qt.AlignmentFlag.AlignVCenter, hud_txt)
 
 
 class PreviewCanvas(QWidget):
@@ -177,20 +428,25 @@ class PreviewCanvas(QWidget):
     eyedropper_mode_changed = Signal(bool)
     watermark_dragged = Signal(float, float)  # normalized custom_x, custom_y
     compare_changed = Signal(bool)
+    wb_patch_size_changed = Signal(int)
+    high_res_needed_changed = Signal(bool)
 
     def __init__(self, proxy_max_dim: int = 720, parent=None) -> None:
         super().__init__(parent)
         self.proxy_max_dim = proxy_max_dim
         self._wm_renderer = WatermarkRenderer()
         self._last_ungraded_bgr: np.ndarray | None = None
+        self._last_graded_bgr: np.ndarray | None = None
         self._compare_hold = False
         self._compare_toggle = False
+        self._last_high_res_needed = False
 
         self._toast_timer = QTimer(self)
         self._toast_timer.setSingleShot(True)
         self._toast_timer.timeout.connect(self._hide_toast)
 
         self._build_ui()
+        self.retranslate_ui()
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
@@ -201,45 +457,70 @@ class PreviewCanvas(QWidget):
         bar.setObjectName("PanelCard")
         bl = QHBoxLayout(bar)
         bl.setContentsMargins(10, 6, 10, 6)
-        bl.setSpacing(8)
+        bl.setSpacing(6)
 
-        self.btn_thirds = QPushButton("Rule of Thirds")
+        self.btn_thirds = QPushButton()
         self.btn_thirds.setCheckable(True)
         self.btn_thirds.toggled.connect(self._on_thirds_toggled)
         bl.addWidget(self.btn_thirds)
 
-        self.btn_safe = QPushButton("Safe Zone")
+        self.btn_safe = QPushButton()
         self.btn_safe.setCheckable(True)
         self.btn_safe.toggled.connect(self._on_safe_toggled)
         bl.addWidget(self.btn_safe)
 
-        self.btn_eyedropper = QPushButton("WB Eyedropper")
+        self.btn_eyedropper = QPushButton()
         self.btn_eyedropper.setCheckable(True)
         self.btn_eyedropper.toggled.connect(self.set_eyedropper_mode)
         bl.addWidget(self.btn_eyedropper)
 
-        self.btn_compare = QPushButton("Before / After (Hold)")
+        self.combo_wb_patch = QComboBox()
+        self.combo_wb_patch.setFixedWidth(60)
+        self.combo_wb_patch.addItem("3×3", 3)
+        self.combo_wb_patch.addItem("5×5", 5)
+        self.combo_wb_patch.currentIndexChanged.connect(self._on_wb_patch_changed)
+        bl.addWidget(self.combo_wb_patch)
+
+        self.btn_compare = QPushButton()
         self.btn_compare.setCheckable(True)
         self.btn_compare.pressed.connect(self._on_compare_pressed)
         self.btn_compare.released.connect(self._on_compare_released)
         self.btn_compare.toggled.connect(self._on_compare_toggled)
         bl.addWidget(self.btn_compare)
 
+        # Zoom controls: [-] [100%] [+]
+        self.btn_zoom_out = QPushButton("-")
+        self.btn_zoom_out.setFixedWidth(26)
+        self.btn_zoom_out.clicked.connect(lambda: self.display.set_view_zoom(self.display.view_zoom / 1.25))
+        bl.addWidget(self.btn_zoom_out)
+
+        self.btn_zoom_reset = QPushButton("100%")
+        self.btn_zoom_reset.setFixedWidth(54)
+        self.btn_zoom_reset.clicked.connect(self.reset_view)
+        bl.addWidget(self.btn_zoom_reset)
+
+        self.btn_zoom_in = QPushButton("+")
+        self.btn_zoom_in.setFixedWidth(26)
+        self.btn_zoom_in.clicked.connect(lambda: self.display.set_view_zoom(self.display.view_zoom * 1.25))
+        bl.addWidget(self.btn_zoom_in)
+
         bl.addStretch(1)
 
-        self.lbl_badge = QLabel("ORIGINAL")
+        self.lbl_badge = QLabel()
         self.lbl_badge.setObjectName("OriginalBadge")
         self.lbl_badge.hide()
         bl.addWidget(self.lbl_badge)
 
-        self.lbl_info = QLabel("No video loaded")
+        self.lbl_info = QLabel()
         self.lbl_info.setObjectName("MutedLabel")
         bl.addWidget(self.lbl_info)
         root.addWidget(bar)
 
         self.display = _CanvasDisplay()
         self.display.eyedropper_clicked.connect(self._on_canvas_eyedropper_click)
+        self.display.eyedropper_hovered.connect(self._on_canvas_eyedropper_hover)
         self.display.watermark_dragged.connect(self.watermark_dragged)
+        self.display.zoom_changed.connect(self._on_display_zoom_changed)
         root.addWidget(self.display, 1)
 
         self.lbl_toast = QLabel("")
@@ -247,6 +528,74 @@ class PreviewCanvas(QWidget):
         self.lbl_toast.setWordWrap(True)
         self.lbl_toast.hide()
         root.addWidget(self.lbl_toast)
+
+    def retranslate_ui(self) -> None:
+        self.btn_thirds.setText(tr("preview.thirds"))
+        self.btn_safe.setText(tr("preview.safe_zone"))
+        self.btn_eyedropper.setText(tr("preview.eyedropper"))
+        self.btn_eyedropper.setToolTip(tip("color.wb_eyedropper"))
+        self.combo_wb_patch.setToolTip(tip("preview.wb_patch"))
+        self.combo_wb_patch.blockSignals(True)
+        for i in range(self.combo_wb_patch.count()):
+            sz = int(self.combo_wb_patch.itemData(i) or 3)
+            self.combo_wb_patch.setItemText(i, tr("preview.wb_patch_5" if sz >= 5 else "preview.wb_patch_3"))
+        self.combo_wb_patch.blockSignals(False)
+        self.btn_compare.setText(tr("preview.compare"))
+        self.btn_zoom_out.setToolTip(tip("preview.zoom_out"))
+        self.btn_zoom_reset.setToolTip(tip("preview.zoom_reset"))
+        self.btn_zoom_in.setToolTip(tip("preview.zoom_in"))
+        self.lbl_badge.setText(tr("preview.original_badge"))
+        if self._last_ungraded_bgr is None:
+            self.lbl_info.setText(tr("preview.no_video"))
+        self._update_zoom_label(self.display.view_zoom)
+        self.display.update()
+
+    def needs_high_res_preview(self) -> bool:
+        """True when zoom > 1.5x or WB Eyedropper is active."""
+        return bool(self.display.eyedropper_active or self.display.view_zoom > 1.5)
+
+    def _emit_high_res_if_changed(self) -> None:
+        need = self.needs_high_res_preview()
+        if need != self._last_high_res_needed:
+            self._last_high_res_needed = need
+            self.high_res_needed_changed.emit(need)
+
+    def _update_zoom_label(self, zoom: float) -> None:
+        self.btn_zoom_reset.setText(tr("preview.zoom_reset", pct=int(round(zoom * 100.0))))
+
+    def _on_display_zoom_changed(self, zoom: float) -> None:
+        self._update_zoom_label(zoom)
+        self._emit_high_res_if_changed()
+
+    def reset_view(self) -> None:
+        self.display.reset_view()
+
+    def _on_wb_patch_changed(self) -> None:
+        patch_size = int(self.combo_wb_patch.currentData() or 3)
+        self.display.set_wb_patch_size(patch_size)
+        self.wb_patch_size_changed.emit(patch_size)
+
+    def set_wb_patch_size(self, patch_size: int) -> None:
+        sz = 5 if int(patch_size) >= 5 else 3
+        idx = self.combo_wb_patch.findData(sz)
+        if idx >= 0 and self.combo_wb_patch.currentIndex() != idx:
+            self.combo_wb_patch.blockSignals(True)
+            self.combo_wb_patch.setCurrentIndex(idx)
+            self.combo_wb_patch.blockSignals(False)
+        self.display.set_wb_patch_size(sz)
+
+    def set_compare_toggle(self, active: bool) -> None:
+        active_b = bool(active)
+        if self.btn_compare.isChecked() != active_b:
+            self.btn_compare.blockSignals(True)
+            self.btn_compare.setChecked(active_b)
+            self.btn_compare.blockSignals(False)
+        self._compare_toggle = active_b
+        self._update_compare_badge()
+
+    @property
+    def last_graded_bgr(self) -> np.ndarray | None:
+        return self._last_graded_bgr
 
     def _on_thirds_toggled(self, checked: bool) -> None:
         self.display.show_thirds = checked
@@ -263,6 +612,7 @@ class PreviewCanvas(QWidget):
             self.btn_eyedropper.blockSignals(False)
         self.display.set_eyedropper_active(active)
         self.eyedropper_mode_changed.emit(active)
+        self._emit_high_res_if_changed()
 
     def _on_compare_pressed(self) -> None:
         self._compare_hold = True
@@ -293,10 +643,22 @@ class PreviewCanvas(QWidget):
     def _hide_toast(self) -> None:
         self.lbl_toast.hide()
 
+    def _on_canvas_eyedropper_hover(self, px: int, py: int) -> None:
+        if self._last_ungraded_bgr is None:
+            return
+        patch_size = int(self.combo_wb_patch.currentData() or 3)
+        rgb = sample_patch_rgb(
+            self._last_ungraded_bgr, px, py, patch_size=patch_size, method="median"
+        )
+        self.display.set_hover_sample((px, py), rgb)
+
     def _on_canvas_eyedropper_click(self, px: int, py: int) -> None:
         if self._last_ungraded_bgr is None:
             return
-        res: WhiteBalancePickResult = pick_white_balance(self._last_ungraded_bgr, px, py)
+        patch_size = int(self.combo_wb_patch.currentData() or 3)
+        res: WhiteBalancePickResult = pick_white_balance(
+            self._last_ungraded_bgr, px, py, patch_size=patch_size, method="median"
+        )
         if res.clipped_warning and res.warning_message:
             self.show_warning_toast(res.warning_message)
         self.set_eyedropper_mode(False)
@@ -312,6 +674,7 @@ class PreviewCanvas(QWidget):
         grade_params: ColorGradeParams,
         watermark_cfg: WatermarkConfig,
         frame_state: str = "",
+        proxy_max_dim_override: int | None = None,
     ) -> None:
         """Render proxy preview using exact core transform, grade, and watermark pipelines."""
         sh, sw = source_bgr.shape[:2]
@@ -319,12 +682,16 @@ class PreviewCanvas(QWidget):
         sy = sh / float(max(1, src_full_h))
         proxy_center = (center_full_xy[0] * sx, center_full_xy[1] * sy)
 
-        # Scale output dims to fast ~720p preview proxy while keeping exact aspect ratio
+        eff_max_dim = (
+            int(proxy_max_dim_override)
+            if proxy_max_dim_override is not None
+            else self.proxy_max_dim
+        )
         out_w = max(2, int(transform_params.output_width))
         out_h = max(2, int(transform_params.output_height))
         max_dim = max(out_w, out_h)
-        if max_dim > self.proxy_max_dim:
-            p_scale = self.proxy_max_dim / float(max_dim)
+        if max_dim > eff_max_dim:
+            p_scale = eff_max_dim / float(max_dim)
             prev_w = max(2, int(round(out_w * p_scale)))
             prev_h = max(2, int(round(out_h * p_scale)))
         else:
@@ -346,6 +713,8 @@ class PreviewCanvas(QWidget):
             graded = ungraded
         else:
             graded = apply_grade(ungraded, grade_params, use_gpu=False)
+        # Cache pre-watermark frame so the histogram reflects grading without logo spikes
+        self._last_graded_bgr = graded
 
         self.display.set_watermark_draggable(
             bool(watermark_cfg.enabled and watermark_cfg.mode != "none")

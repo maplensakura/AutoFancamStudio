@@ -247,6 +247,40 @@ def extract_keyframes(
     return meta, keyframes
 
 
+def resample_single_keyframe(
+    video_path: str | Path,
+    sample_index: int,
+    target_timestamp: float,
+    detector: YOLOPersonDetector | None = None,
+    conf: float = 0.35,
+    proxy_max_dim: int | None = 1280,
+    duration_hint: float | None = None,
+) -> SampledKeyframe | None:
+    """Decode and detect people on a single frame clamped safely inside video bounds."""
+    det = detector or YOLOPersonDetector(conf=conf)
+    with VideoReader(video_path) as reader:
+        duration = max(0.0, float(reader.metadata.duration or duration_hint or 0.0))
+        if duration > 0.05:
+            clamped_ts = max(0.0, min(duration - 0.05, float(target_timestamp)))
+        else:
+            clamped_ts = 0.0
+
+        frame_data = reader.read_frame_at_time(clamped_ts)
+        if frame_data is None or frame_data.bgr is None:
+            return None
+
+        full_bgr = frame_data.bgr
+        h_full, w_full = full_bgr.shape[:2]
+        proxy_bgr = _resize_for_proxy(full_bgr, proxy_max_dim)
+        detections = det.detect(proxy_bgr, conf=conf, scale_to=(w_full, h_full))
+        return SampledKeyframe(
+            sample_index=int(sample_index),
+            timestamp=float(frame_data.pts),
+            frame_bgr=full_bgr,
+            detections=detections,
+        )
+
+
 def draw_keyframe_detections(keyframe: SampledKeyframe) -> np.ndarray:
     """Render annotated keyframe showing sample index, timestamp, and numbered boxes."""
     vis = keyframe.frame_bgr.copy()

@@ -19,6 +19,8 @@ ANCHOR_BBOX_CENTER = "bbox_center"
 
 ASPECT_PRESETS: dict[str, tuple[int, int]] = {
     "9:16": (1080, 1920),
+    "2:3": (1080, 1620),
+    "3:2": (1620, 1080),
     "4:5": (1080, 1350),
     "1:1": (1080, 1080),
     "16:9": (1920, 1080),
@@ -27,10 +29,24 @@ ASPECT_PRESETS: dict[str, tuple[int, int]] = {
 
 RESOLUTION_PRESETS: dict[str, list[tuple[str, int, int]]] = {
     "9:16": [
+        ("720x1280 (HD)", 720, 1280),
         ("1080x1920 (Full HD)", 1080, 1920),
         ("1216x2160 (Native 4K Crop)", 1216, 2160),
         ("1440x2560 (2K QHD)", 1440, 2560),
         ("2160x3840 (4K UHD)", 2160, 3840),
+    ],
+    "2:3": [
+        ("720x1080 (HD)", 720, 1080),
+        ("1080x1620 (Full HD)", 1080, 1620),
+        ("1440x2160 (Native 4K Crop)", 1440, 2160),
+        ("2160x3240 (4K)", 2160, 3240),
+    ],
+    "3:2": [
+        ("1080x720 (HD)", 1080, 720),
+        ("1620x1080 (Full HD)", 1620, 1080),
+        ("1920x1280 (FHD+)", 1920, 1280),
+        ("2160x1440 (2K QHD)", 2160, 1440),
+        ("3240x2160 (Native 4K Crop)", 3240, 2160),
     ],
     "4:5": [
         ("1080x1350 (Full HD)", 1080, 1350),
@@ -52,6 +68,62 @@ RESOLUTION_PRESETS: dict[str, list[tuple[str, int, int]]] = {
         ("2160x2880 (4K)", 2160, 2880),
     ],
 }
+
+
+def snap_even_dimension(value: int | float, minimum: int = 320, maximum: int = 4320) -> int:
+    """Clamp dimension to even bounds and snap odd values to an even mod-2 integer."""
+    lo = int(minimum)
+    if lo % 2 != 0:
+        lo += 1
+    hi = int(maximum)
+    if hi % 2 != 0:
+        hi -= 1
+    hi = max(lo, hi)
+    v = int(round(float(value)))
+    v = max(lo, min(hi, v))
+    if v % 2 != 0:
+        v = v - 1 if v >= hi else v + 1
+    return v
+
+
+def format_aspect_ratio_label(width: int, height: int) -> str:
+    """Format a human-readable simplified aspect ratio (e.g. '2:3' or '≈ 1:1.50')."""
+    w = max(1, int(width))
+    h = max(1, int(height))
+    g = math.gcd(w, h)
+    rw, rh = w // g, h // g
+    if rw <= 32 and rh <= 32:
+        return f"{rw}:{rh}"
+    if w >= h:
+        return f"≈ {w / float(h):.2f}:1"
+    return f"≈ 1:{h / float(w):.2f}"
+
+
+def compute_native_resolution_for_ratio(
+    src_w: int,
+    src_h: int,
+    ratio_w: float,
+    ratio_h: float,
+    minimum: int = 320,
+    maximum: int = 4320,
+) -> tuple[int, int]:
+    """Compute the largest mod-2 inscribed resolution of ratio_w:ratio_h inside (src_w, src_h)."""
+    sw = float(src_w) if src_w and src_w > 2 else 1920.0
+    sh = float(src_h) if src_h and src_h > 2 else 1080.0
+    rw = max(0.01, float(ratio_w))
+    rh = max(0.01, float(ratio_h))
+    target_r = rw / rh
+    src_r = sw / sh
+    if src_r >= target_r:
+        out_h = sh
+        out_w = sh * target_r
+    else:
+        out_w = sw
+        out_h = sw / target_r
+    return (
+        snap_even_dimension(out_w, minimum=minimum, maximum=maximum),
+        snap_even_dimension(out_h, minimum=minimum, maximum=maximum),
+    )
 
 
 @dataclass
@@ -158,6 +230,9 @@ def compute_clamped_affine(
         "clamped_cy": float(cy_clamped),
         "half_extent_x": float(ex),
         "half_extent_y": float(ey),
+        "hit_top_clamp": 1.0 if (min_cy <= max_cy and cy < min_cy - 1e-3) else 0.0,
+        "hit_bottom_clamp": 1.0 if (min_cy <= max_cy and cy > max_cy + 1e-3) else 0.0,
+        "vertical_slack": float(max(0.0, max_cy - min_cy)),
     }
     return matrix, info
 
@@ -229,10 +304,20 @@ class TrajectoryStabilizationConfig:
     safety_margin_ratio: float = 0.10  # Unlock when core nears 10% of crop edge
     min_lock_sec: float = 0.25  # Suppress tiny lock flickers
     y_damping_window_sec: float = 1.6  # Heavy non-causal Y damping window
-    y_head_top_base_ratio: float = 0.12  # Combined with v1 headroom_y (0.08 -> 20% top)
+    y_head_top_base_ratio: float = 0.10  # Default headroom_y=0.0 -> 10% top margin
 
     def is_active(self) -> bool:
         return bool(self.stationary_lock or self.vertical_lock)
+
+
+def default_handheld_stabilization_config() -> TrajectoryStabilizationConfig:
+    """Recommended general-purpose handheld anti-shake fancam stabilization defaults."""
+    return TrajectoryStabilizationConfig(
+        stationary_lock=True,
+        deadzone_width_ratio=0.08,
+        anchor_mode=ANCHOR_SMART_CORE,
+        vertical_lock=True,
+    )
 
 
 @dataclass
@@ -645,14 +730,20 @@ def solve_stabilized_trajectory(
             if float(np.max(np.abs(y1_smooth - y1_clip_med))) <= 0.03 * crop_h:
                 y1_smooth = np.full(n, y1_clip_med, dtype=np.float64)
 
-            # Offset so that with v1 headroom_y=0.08, head top sits at 20% from crop top
+            # Offset so that with headroom_y=0.0, head top sits at 10% from crop top
             # (crop_top = cam_y - headroom_y*crop_h - 0.5*crop_h => y1 - crop_top = (base + headroom_y)*crop_h)
             base_offset_ratio = 0.5 - float(config.y_head_top_base_ratio)
             cam_y = y1_smooth + base_offset_ratio * crop_h
 
-            # Vertical safety guard: keep actual head top safely inside top margin (>= 4% crop_h)
+            # Vertical safety guard: keep actual head top safely inside top margin,
+            # while relaxing the guard when the user explicitly raises the subject upward (headroom_y < 0).
             headroom_px_y = float(params.headroom_y) * crop_h
-            top_guard = 0.04 * crop_h
+            desired_top_ratio = float(config.y_head_top_base_ratio) + float(params.headroom_y)
+            if float(params.headroom_y) < 0.0:
+                top_guard_ratio = min(0.04, max(-0.08, desired_top_ratio - 0.02))
+            else:
+                top_guard_ratio = 0.04
+            top_guard = top_guard_ratio * crop_h
             bot_guard = 0.55 * crop_h
             adjusted = False
             for i in range(n):

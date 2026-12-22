@@ -122,6 +122,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "dialog.about_body": (
             "<b>{app_name} v{version}</b><br><br>"
             "AI Dual-Lock Fancam Reframing, Color Grading &amp; Export Studio.<br><br>"
+            "<b>Creator:</b> X (Twitter) <a href=\"https://x.com/maplensakura\" style=\"color:#60A5FA;\">@maplensakura</a><br><br>"
             "<b>Hardware Mode:</b> {mode}<br>"
             "<b>FFmpeg:</b> {ffmpeg}<br>"
             "<b>FFprobe:</b> {ffprobe}<br>"
@@ -149,9 +150,21 @@ STRINGS: dict[str, dict[str, str]] = {
         "slider.double_click_reset": "Double-click label to reset to default",
         # Framing tab
         "framing.group_reframe": "Reframe & Composition",
+        "framing.group_custom_res": "Custom Aspect Ratio / Resolution (Mod-2)",
+        "framing.custom_width": "W:",
+        "framing.custom_height": "H:",
+        "framing.custom_ratio_label": "Effective Ratio: {ratio}  (auto-snapped even px)",
+        "framing.custom_ratio_calc": "Ratio:",
+        "framing.custom_apply_ratio": "Fit to Source",
+        "framing.custom_swap_wh": "Swap W / H ⇄",
+        "framing.custom_match_source": "Match Source",
         "framing.zoom": "Zoom",
         "framing.rotation": "Rotation",
-        "framing.headroom_y": "Headroom / Vertical",
+        "framing.headroom_y": "Vertical Offset / Head Pos",
+        "framing.vertical_dir_hint": "▼ More headroom (-%)  |  ▲ Raise head (+%)",
+        "framing.vertical_clamp_zoom1": "At 1.0x zoom there is no vertical room; increase Zoom slightly to raise the head.",
+        "framing.vertical_clamp_bottom": "Bottom source edge reached; increase Zoom slightly to raise the head further.",
+        "framing.vertical_clamp_top": "Top source edge reached; increase Zoom slightly to lower the head further.",
         "framing.headroom_x": "Horizontal Offset",
         "framing.group_smoothing": "Camera Smoothing (One-Euro + Micro-Deadzone)",
         "framing.smooth_cutoff": "Smoothness (Cutoff Hz)",
@@ -167,7 +180,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "framing.anchor_smart_core": "Smart Core (Anti-Arm-Sway)",
         "framing.anchor_bbox_center": "Standard BBox Center",
         "framing.vertical_lock": "Vertical Lock / Heavy Y-Damping",
-        "framing.vlock_hint": "Headroom uses 'Headroom / Vertical' above (0.08 ≈ 20% top).",
+        "framing.vlock_hint": "Vertical height uses 'Vertical Offset / Head Pos' above (0% ≈ 10% top headroom).",
         "framing.reset": "Reset Framing",
         # Color tab
         "color.wb_eyedropper": "White Balance Eyedropper (Click Neutral)",
@@ -182,6 +195,41 @@ STRINGS: dict[str, dict[str, str]] = {
         "color.saturation": "Saturation",
         "color.vibrance": "Vibrance",
         "color.reset": "Reset Color",
+        "color.histogram_empty": "Histogram (RGB / Luma)",
+        "color.wb_short": "WB",
+        "color.compare_short": "B/A",
+        "color.reset_short": "Reset",
+        "color.sub_basic": "Basic",
+        "color.sub_slice": "Color Slice",
+        "color.sub_lut": "3D LUT",
+        "color.whites": "Whites",
+        "color.blacks": "Blacks",
+        "color.group_slices": "7-Vector Color Slice",
+        "color.slice_red": "Red",
+        "color.slice_yellow": "Yellow",
+        "color.slice_green": "Green",
+        "color.slice_cyan": "Cyan",
+        "color.slice_blue": "Blue",
+        "color.slice_magenta": "Magenta",
+        "color.slice_skin": "Skin Tone",
+        "color.slice_editing": "Editing: {name}",
+        "color.slice_hue": "Hue Shift",
+        "color.slice_sat": "Saturation",
+        "color.slice_lum": "Density / Luma",
+        "color.reset_slice": "Reset This Color",
+        "color.reset_all_slices": "Reset All Slices",
+        "color.group_lut": "3D LUT (.cube)",
+        "color.lut_load": "Load .cube LUT...",
+        "color.lut_clear": "Clear",
+        "color.lut_none": "No .cube LUT loaded",
+        "color.lut_loaded": "{name} ({size}×{size}×{size})",
+        "color.lut_missing": "Missing LUT: {name}",
+        "color.lut_intensity": "LUT Intensity",
+        "color.lut_hint": "Supports standard 17³/33³/65³ Adobe .cube LUTs with DOMAIN_MIN/MAX.",
+        "color.dialog_lut_title": "Load 3D .cube LUT",
+        "color.dialog_lut_filter": "Cube 3D LUT (*.cube);;All Files (*.*)",
+        "color.lut_error_title": "LUT Load Error",
+        "color.lut_error_body": "Failed to parse .cube LUT:\n{err}",
         # Watermark tab
         "wm.enable": "Enable Watermark Overlay",
         "wm.group_logo": "PNG Logo (Alpha Supported)",
@@ -206,6 +254,23 @@ STRINGS: dict[str, dict[str, str]] = {
         "wm.dialog_png_filter": "PNG Images (*.png);;All Images (*.png *.webp)",
         "wm.dialog_color_title": "Select Watermark Text Color",
         # Export tab
+        "export.group_smart_rec": "Source Analysis & Smart Recommendation",
+        "export.rec_no_video": "Load a video to analyze resolution, bit depth, and bitrate.",
+        "export.rec_source_line": "Source: {w}×{h} @ {fps:.2f}fps · {bits} · {codec} · {br} (crop {crop_w}×{crop_h})",
+        "export.rec_summary_line": "Recommended: {out_w}×{out_h} · {codec} · {rc}\nReason: {res_reason}; {rc_reason}",
+        "export.rec_status_active": "● Smart Recommendation Active",
+        "export.rec_status_custom": "● Custom Settings Active (auto-apply paused)",
+        "export.rec_auto_apply": "Auto-apply recommendation when loading video",
+        "export.rec_reapply": "Re-apply Recommended Profile",
+        "export.rec_reason_res_4k_vertical": "Native 4K vertical source",
+        "export.rec_reason_res_4k_crop": "Native 4K 9:16 crop avoids unnecessary upscaling",
+        "export.rec_reason_res_1080p": "Best fit for 1080p/1440p effective crop",
+        "export.rec_reason_res_720p": "Matches ≤720p source without inflating file size",
+        "export.rec_reason_res_matched": "Matched to effective aspect crop",
+        "export.rec_reason_res_custom": "Respects custom mod-2 width × height",
+        "export.rec_reason_rc_auto_match_cap": "Capped at ≤1.25× source bitrate to avoid bloat",
+        "export.rec_reason_rc_cq_master": "High source headroom supports near-master CQ",
+        "export.rec_reason_rc_cq_high": "Balanced high-quality CQ for source bitrate",
         "export.group_quick": "One-Click Export Presets",
         "export.preset_youtube_4k60_master": "YouTube 4K60 Master (H.265 10-bit · 80M)",
         "export.preset_social_media": "TikTok / Reels / Shorts (H.264 1080p · 25M)",
@@ -304,6 +369,21 @@ STRINGS: dict[str, dict[str, str]] = {
         "picker.track_failed": "Tracking failed",
         "picker.track_error_title": "Tracking Error",
         "picker.cancelling": "Cancelling tracking...",
+        "picker.tile_refreshing": "Refreshing sample #{idx} near {ts:.2f}s...",
+        "picker.tile_refreshed": "Updated sample #{idx} -> {ts:.2f}s ({delta:+.1f}s)",
+        "picker.tile_refresh_failed": "Failed to refresh sample #{idx}: {err}",
+        # Preview canvas
+        "preview.placeholder": "Drop a video here or click 'Open Video' to start",
+        "preview.thirds": "Rule of Thirds",
+        "preview.safe_zone": "Safe Zone",
+        "preview.eyedropper": "WB Eyedropper",
+        "preview.wb_patch_3": "3×3",
+        "preview.wb_patch_5": "5×5",
+        "preview.compare": "Before / After (Hold)",
+        "preview.original_badge": "ORIGINAL",
+        "preview.no_video": "No video loaded",
+        "preview.zoom_reset": "{pct}%",
+        "preview.wb_hover_hud": "WB {sz}×{sz}  R:{r:.0f} G:{g:.0f} B:{b:.0f}",
         # Re-Lock dialog
         "relock.window_title": "Quick Re-Lock Target — Frame #{frame} ({pts:.2f}s)",
         "relock.info": (
@@ -352,6 +432,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "dialog.about_body": (
             "<b>{app_name} v{version}</b><br><br>"
             "AI 雙鎖定直拍構圖、專業調色與高畫質匯出工作站。<br><br>"
+            "<b>創作人：</b> X（Twitter）<a href=\"https://x.com/maplensakura\" style=\"color:#60A5FA;\">@maplensakura</a><br><br>"
             "<b>硬體加速模式：</b> {mode}<br>"
             "<b>FFmpeg：</b> {ffmpeg}<br>"
             "<b>FFprobe：</b> {ffprobe}<br>"
@@ -379,9 +460,21 @@ STRINGS: dict[str, dict[str, str]] = {
         "slider.double_click_reset": "雙擊參數名稱可重設為預設值",
         # Framing tab
         "framing.group_reframe": "構圖與裁切",
+        "framing.group_custom_res": "自訂輸出比例 / 解析度（自動偶數 Mod-2）",
+        "framing.custom_width": "寬:",
+        "framing.custom_height": "高:",
+        "framing.custom_ratio_label": "目前比例：{ratio}（單數自動進位偶數）",
+        "framing.custom_ratio_calc": "比例:",
+        "framing.custom_apply_ratio": "按比例套用",
+        "framing.custom_swap_wh": "橫直互換 ⇄",
+        "framing.custom_match_source": "對齊原片解析度",
         "framing.zoom": "縮放倍率 (Zoom)",
         "framing.rotation": "畫面旋轉 (Rotation)",
-        "framing.headroom_y": "頭頂留白 / 垂直偏移",
+        "framing.headroom_y": "垂直偏移 / 頭部位置",
+        "framing.vertical_dir_hint": "▼ 更多留白 (-%)  ｜  ▲ 拉高頭部 (+%)",
+        "framing.vertical_clamp_zoom1": "1.0x 時冇垂直移動空間，請略為加大 Zoom 以再拉高頭部。",
+        "framing.vertical_clamp_bottom": "已達原片底部邊界，請略為加大 Zoom 以再拉高頭部。",
+        "framing.vertical_clamp_top": "已達原片頂部邊界，請略為加大 Zoom 以再壓低頭部。",
         "framing.headroom_x": "水平偏移",
         "framing.group_smoothing": "運鏡平滑 (One-Euro + 微死區)",
         "framing.smooth_cutoff": "平滑度 (截止頻率 Hz)",
@@ -397,7 +490,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "framing.anchor_smart_core": "智慧軀幹核心 (Smart Core 抗揮手晃動)",
         "framing.anchor_bbox_center": "標準人物框中心 (Standard BBox)",
         "framing.vertical_lock": "垂直鎖定 / 重度 Y 軸阻尼 (防跳動上下震盪)",
-        "framing.vlock_hint": "垂直高度沿用上方「頭頂留白 / 垂直偏移」（預設 0.08 ≈ 頭頂留白 20%）。",
+        "framing.vlock_hint": "垂直高度沿用上方「垂直偏移 / 頭部位置」（預設 0% ≈ 頭頂留白 10%）。",
         "framing.reset": "重設構圖與穩定",
         # Color tab
         "color.wb_eyedropper": "白平衡滴管（點選畫面中白色／中性灰）",
@@ -412,6 +505,41 @@ STRINGS: dict[str, dict[str, str]] = {
         "color.saturation": "飽和度 (Saturation)",
         "color.vibrance": "自然飽和度 (Vibrance)",
         "color.reset": "重設調色",
+        "color.histogram_empty": "直方圖 (RGB / 亮度)",
+        "color.wb_short": "白平衡",
+        "color.compare_short": "前後對比",
+        "color.reset_short": "重設",
+        "color.sub_basic": "Basic 基礎",
+        "color.sub_slice": "Color Slice",
+        "color.sub_lut": "3D LUT",
+        "color.whites": "白色 (Whites)",
+        "color.blacks": "黑色 (Blacks)",
+        "color.group_slices": "7 向量分色微調 (Color Slice)",
+        "color.slice_red": "紅",
+        "color.slice_yellow": "黃",
+        "color.slice_green": "綠",
+        "color.slice_cyan": "青",
+        "color.slice_blue": "藍",
+        "color.slice_magenta": "洋紅",
+        "color.slice_skin": "膚色 Skin",
+        "color.slice_editing": "正在微調：{name}",
+        "color.slice_hue": "色相偏移 (Hue)",
+        "color.slice_sat": "飽和度 (Sat)",
+        "color.slice_lum": "密度 / 亮度 (Density)",
+        "color.reset_slice": "重設此色",
+        "color.reset_all_slices": "重設全部分色",
+        "color.group_lut": "3D LUT (.cube)",
+        "color.lut_load": "載入 .cube LUT...",
+        "color.lut_clear": "清除",
+        "color.lut_none": "尚未載入 .cube LUT",
+        "color.lut_loaded": "{name}（{size}×{size}×{size}）",
+        "color.lut_missing": "找不到 LUT 檔案：{name}",
+        "color.lut_intensity": "LUT 強度 (Intensity)",
+        "color.lut_hint": "支援標準 17³/33³/65³ Adobe .cube 3D LUT（含 DOMAIN_MIN/MAX）。",
+        "color.dialog_lut_title": "載入 3D .cube LUT",
+        "color.dialog_lut_filter": "Cube 3D LUT (*.cube);;所有檔案 (*.*)",
+        "color.lut_error_title": "LUT 載入失敗",
+        "color.lut_error_body": "無法解析 .cube LUT 檔案：\n{err}",
         # Watermark tab
         "wm.enable": "啟用浮水印疊加",
         "wm.group_logo": "PNG Logo（支援透明底）",
@@ -436,6 +564,23 @@ STRINGS: dict[str, dict[str, str]] = {
         "wm.dialog_png_filter": "PNG 圖片 (*.png);;所有圖片 (*.png *.webp)",
         "wm.dialog_color_title": "選擇浮水印文字顏色",
         # Export tab
+        "export.group_smart_rec": "原片分析與智慧推薦",
+        "export.rec_no_video": "載入影片後將自動分析解析度、位元深度與碼率。",
+        "export.rec_source_line": "原片：{w}×{h} @ {fps:.2f}fps · {bits} · {codec} · {br}（有效裁切 {crop_w}×{crop_h}）",
+        "export.rec_summary_line": "推薦：{out_w}×{out_h} · {codec} · {rc}\n原因：{res_reason}；{rc_reason}",
+        "export.rec_status_active": "● 套用智慧推薦中",
+        "export.rec_status_custom": "● 自訂設定中（唔會自動覆寫）",
+        "export.rec_auto_apply": "載入影片時自動套用推薦方案",
+        "export.rec_reapply": "重新套用推薦方案",
+        "export.rec_reason_res_4k_vertical": "原生 4K 直片輸出最高畫質",
+        "export.rec_reason_res_4k_crop": "4K 橫片原生 9:16 裁切無需過度放大",
+        "export.rec_reason_res_1080p": "最適合 1080p/1440p 有效裁切區域",
+        "export.rec_reason_res_720p": "配合 ≤720p 原片避免無意義放大及爆檔案",
+        "export.rec_reason_res_matched": "按目標長寬比有效裁切匹配",
+        "export.rec_reason_res_custom": "保留自訂偶數寬高（按像素量推薦碼率）",
+        "export.rec_reason_rc_auto_match_cap": "碼率上限為原片 1.25×，避免檔案膨脹",
+        "export.rec_reason_rc_cq_master": "原片碼率充裕，採用近母帶級 CQ",
+        "export.rec_reason_rc_cq_high": "配合原片碼率採用均衡高畫質 CQ",
         "export.group_quick": "一鍵匯出預設 (Export Presets)",
         "export.preset_youtube_4k60_master": "YouTube 4K60 母帶級 (H.265 10-bit · 80M)",
         "export.preset_social_media": "短影音社群 (TikTok/Reels/Shorts · H.264 1080p)",
@@ -534,6 +679,21 @@ STRINGS: dict[str, dict[str, str]] = {
         "picker.track_failed": "追蹤失敗",
         "picker.track_error_title": "AI 追蹤錯誤",
         "picker.cancelling": "正在取消追蹤...",
+        "picker.tile_refreshing": "正在重新抽取第 #{idx} 格（約 {ts:.2f}s）...",
+        "picker.tile_refreshed": "已更新第 #{idx} 格 → {ts:.2f}s（{delta:+.1f}s）",
+        "picker.tile_refresh_failed": "第 #{idx} 格重新抽幀失敗：{err}",
+        # Preview canvas
+        "preview.placeholder": "拖放影片至此，或點擊「開啟影片」開始",
+        "preview.thirds": "三分線",
+        "preview.safe_zone": "安全框",
+        "preview.eyedropper": "白平衡滴管",
+        "preview.wb_patch_3": "3×3",
+        "preview.wb_patch_5": "5×5",
+        "preview.compare": "前後對比（按住）",
+        "preview.original_badge": "原圖",
+        "preview.no_video": "未載入影片",
+        "preview.zoom_reset": "{pct}%",
+        "preview.wb_hover_hud": "WB {sz}×{sz}  R:{r:.0f} G:{g:.0f} B:{b:.0f}",
         # Re-Lock dialog
         "relock.window_title": "快速重鎖目標 — 第 #{frame} 格 ({pts:.2f}s)",
         "relock.info": (
@@ -582,6 +742,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "dialog.about_body": (
             "<b>{app_name} v{version}</b><br><br>"
             "AI デュアルロック・チッケム構図追尾／カラーグレーディング／高画質書き出しスタジオ。<br><br>"
+            "<b>制作者：</b> X（Twitter）<a href=\"https://x.com/maplensakura\" style=\"color:#60A5FA;\">@maplensakura</a><br><br>"
             "<b>ハードウェアモード：</b> {mode}<br>"
             "<b>FFmpeg：</b> {ffmpeg}<br>"
             "<b>FFprobe：</b> {ffprobe}<br>"
@@ -609,9 +770,21 @@ STRINGS: dict[str, dict[str, str]] = {
         "slider.double_click_reset": "ラベルをダブルクリックで初期値にリセット",
         # Framing tab
         "framing.group_reframe": "構図・トリミング",
+        "framing.group_custom_res": "カスタム比率 / 解像度（自動偶数 Mod-2）",
+        "framing.custom_width": "幅:",
+        "framing.custom_height": "高さ:",
+        "framing.custom_ratio_label": "実効比率: {ratio}（奇数は自動で偶数へ補正）",
+        "framing.custom_ratio_calc": "比率:",
+        "framing.custom_apply_ratio": "比率を適用",
+        "framing.custom_swap_wh": "縦横入替 ⇄",
+        "framing.custom_match_source": "元解像度に一致",
         "framing.zoom": "ズーム (Zoom)",
         "framing.rotation": "回転 (Rotation)",
-        "framing.headroom_y": "ヘッドルーム / 縦位置",
+        "framing.headroom_y": "縦オフセット / 頭の位置",
+        "framing.vertical_dir_hint": "▼ 余白を増やす (-%)  ｜  ▲ 頭を上げる (+%)",
+        "framing.vertical_clamp_zoom1": "1.0x では縦方向の余地がありません。少しズームすると頭を上げられます。",
+        "framing.vertical_clamp_bottom": "元映像の下端に到達しました。さらに頭を上げるには少しズームしてください。",
+        "framing.vertical_clamp_top": "元映像の上端に到達しました。さらに頭を下げるには少しズームしてください。",
         "framing.headroom_x": "横オフセット",
         "framing.group_smoothing": "カメラ平滑化 (One-Euro + 微小デッドゾーン)",
         "framing.smooth_cutoff": "滑らかさ (Cutoff Hz)",
@@ -627,7 +800,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "framing.anchor_smart_core": "スマート体幹コア (腕振り揺れ防止)",
         "framing.anchor_bbox_center": "標準バウンディングボックス中心",
         "framing.vertical_lock": "縦ロック / 強Y軸ダンピング (上下揺れ抑制)",
-        "framing.vlock_hint": "頭上の余白は上の「ヘッドルーム / 縦位置」を使用します（初期値 0.08 ≈ 上端20%）。",
+        "framing.vlock_hint": "頭上の余白は上の「縦オフセット / 頭の位置」を使用します（初期値 0% ≈ 上端10%）。",
         "framing.reset": "構図設定をリセット",
         # Color tab
         "color.wb_eyedropper": "ホワイトバランス スポイト（白/グレーをクリック）",
@@ -642,6 +815,41 @@ STRINGS: dict[str, dict[str, str]] = {
         "color.saturation": "彩度 (Saturation)",
         "color.vibrance": "自然な彩度 (Vibrance)",
         "color.reset": "カラーをリセット",
+        "color.histogram_empty": "ヒストグラム (RGB / 輝度)",
+        "color.wb_short": "WB",
+        "color.compare_short": "比較",
+        "color.reset_short": "リセット",
+        "color.sub_basic": "Basic",
+        "color.sub_slice": "Color Slice",
+        "color.sub_lut": "3D LUT",
+        "color.whites": "白レベル (Whites)",
+        "color.blacks": "黒レベル (Blacks)",
+        "color.group_slices": "7ベクター Color Slice",
+        "color.slice_red": "赤",
+        "color.slice_yellow": "黄",
+        "color.slice_green": "緑",
+        "color.slice_cyan": "シアン",
+        "color.slice_blue": "青",
+        "color.slice_magenta": "マゼンタ",
+        "color.slice_skin": "肌色 Skin",
+        "color.slice_editing": "調整中: {name}",
+        "color.slice_hue": "色相シフト (Hue)",
+        "color.slice_sat": "彩度 (Sat)",
+        "color.slice_lum": "濃度 / 輝度 (Density)",
+        "color.reset_slice": "この色をリセット",
+        "color.reset_all_slices": "全スライスをリセット",
+        "color.group_lut": "3D LUT (.cube)",
+        "color.lut_load": ".cube LUT を読み込む...",
+        "color.lut_clear": "クリア",
+        "color.lut_none": ".cube LUT 未読み込み",
+        "color.lut_loaded": "{name} ({size}×{size}×{size})",
+        "color.lut_missing": "LUTが見つかりません: {name}",
+        "color.lut_intensity": "LUT 適用量 (Intensity)",
+        "color.lut_hint": "標準 17³/33³/65³ Adobe .cube LUT（DOMAIN_MIN/MAX対応）。",
+        "color.dialog_lut_title": "3D .cube LUT を開く",
+        "color.dialog_lut_filter": "Cube 3D LUT (*.cube);;すべてのファイル (*.*)",
+        "color.lut_error_title": "LUT 読み込みエラー",
+        "color.lut_error_body": ".cube LUT の解析に失敗しました:\n{err}",
         # Watermark tab
         "wm.enable": "透かし（ウォーターマーク）を有効化",
         "wm.group_logo": "PNG ロゴ（透過対応）",
@@ -666,6 +874,23 @@ STRINGS: dict[str, dict[str, str]] = {
         "wm.dialog_png_filter": "PNG 画像 (*.png);;すべての画像 (*.png *.webp)",
         "wm.dialog_color_title": "透かし文字の色を選択",
         # Export tab
+        "export.group_smart_rec": "元動画の解析とスマート推奨",
+        "export.rec_no_video": "動画を読み込むと解像度・ビット深度・ビットレートを自動解析します。",
+        "export.rec_source_line": "元動画: {w}×{h} @ {fps:.2f}fps · {bits} · {codec} · {br}（有効クロップ {crop_w}×{crop_h}）",
+        "export.rec_summary_line": "推奨: {out_w}×{out_h} · {codec} · {rc}\n理由: {res_reason}・{rc_reason}",
+        "export.rec_status_active": "● スマート推奨を適用中",
+        "export.rec_status_custom": "● カスタム設定中（自動上書き停止）",
+        "export.rec_auto_apply": "読み込み時に推奨設定を自動適用",
+        "export.rec_reapply": "推奨設定を再適用",
+        "export.rec_reason_res_4k_vertical": "ネイティブ4K縦動画を維持",
+        "export.rec_reason_res_4k_crop": "4K横動画のネイティブ9:16クロップ",
+        "export.rec_reason_res_1080p": "1080p/1440p 有効クロップに最適",
+        "export.rec_reason_res_720p": "720p以下に合わせファイル肥大化を防止",
+        "export.rec_reason_res_matched": "アスペクト比の有効クロップに一致",
+        "export.rec_reason_res_custom": "カスタム偶数解像度を維持",
+        "export.rec_reason_rc_auto_match_cap": "元ビットレートの1.25倍以内に制限",
+        "export.rec_reason_rc_cq_master": "十分な元ビットレートのため高画質CQ",
+        "export.rec_reason_rc_cq_high": "元ビットレートに合うバランスCQ",
         "export.group_quick": "ワンクリック書き出しプリセット",
         "export.preset_youtube_4k60_master": "YouTube 4K60 マスター (H.265 10-bit · 80M)",
         "export.preset_social_media": "SNS 縦動画 (TikTok/Reels/Shorts · H.264 1080p)",
@@ -764,6 +989,21 @@ STRINGS: dict[str, dict[str, str]] = {
         "picker.track_failed": "追尾に失敗しました",
         "picker.track_error_title": "追尾エラー",
         "picker.cancelling": "追尾をキャンセル中...",
+        "picker.tile_refreshing": "サンプル #{idx} を再抽出中（{ts:.2f}s 付近）...",
+        "picker.tile_refreshed": "サンプル #{idx} を更新 → {ts:.2f}s（{delta:+.1f}s）",
+        "picker.tile_refresh_failed": "サンプル #{idx} の再抽出に失敗：{err}",
+        # Preview canvas
+        "preview.placeholder": "動画をここにドロップ、または「動画を開く」をクリック",
+        "preview.thirds": "三分割線",
+        "preview.safe_zone": "セーフゾーン",
+        "preview.eyedropper": "WB スポイト",
+        "preview.wb_patch_3": "3×3",
+        "preview.wb_patch_5": "5×5",
+        "preview.compare": "前後比較（長押し）",
+        "preview.original_badge": "元画像",
+        "preview.no_video": "動画未読み込み",
+        "preview.zoom_reset": "{pct}%",
+        "preview.wb_hover_hud": "WB {sz}×{sz}  R:{r:.0f} G:{g:.0f} B:{b:.0f}",
         # Re-Lock dialog
         "relock.window_title": "クイック対象再ロック — フレーム #{frame} ({pts:.2f}s)",
         "relock.info": (
@@ -812,6 +1052,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "dialog.about_body": (
             "<b>{app_name} v{version}</b><br><br>"
             "AI 듀얼 락 직캠 리프레이밍 · 색보정 · 고화질 내보내기 스튜디오.<br><br>"
+            "<b>제작자:</b> X(Twitter) <a href=\"https://x.com/maplensakura\" style=\"color:#60A5FA;\">@maplensakura</a><br><br>"
             "<b>하드웨어 모드:</b> {mode}<br>"
             "<b>FFmpeg:</b> {ffmpeg}<br>"
             "<b>FFprobe:</b> {ffprobe}<br>"
@@ -839,9 +1080,21 @@ STRINGS: dict[str, dict[str, str]] = {
         "slider.double_click_reset": "라벨을 더블클릭하면 기본값으로 초기화됩니다",
         # Framing tab
         "framing.group_reframe": "리프레임 및 구도",
+        "framing.group_custom_res": "사용자 지정 비율 / 해상도 (자동 짝수 Mod-2)",
+        "framing.custom_width": "너비:",
+        "framing.custom_height": "높이:",
+        "framing.custom_ratio_label": "현재 비율: {ratio} (홀수 입력 시 짝수 자동 보정)",
+        "framing.custom_ratio_calc": "비율:",
+        "framing.custom_apply_ratio": "비율 적용",
+        "framing.custom_swap_wh": "가로/세로 전환 ⇄",
+        "framing.custom_match_source": "원본 해상도 맞춤",
         "framing.zoom": "확대 (Zoom)",
         "framing.rotation": "회전 (Rotation)",
-        "framing.headroom_y": "헤드룸 / 수직 오프셋",
+        "framing.headroom_y": "수직 오프셋 / 머리 위치",
+        "framing.vertical_dir_hint": "▼ 여백 늘리기 (-%)  ｜  ▲ 머리 올리기 (+%)",
+        "framing.vertical_clamp_zoom1": "1.0x에서는 세로 여유가 없습니다. 확대를 조금 올리면 머리를 위로 올릴 수 있습니다.",
+        "framing.vertical_clamp_bottom": "원본 하단 경계에 도달했습니다. 더 올리려면 확대를 조금 높이세요.",
+        "framing.vertical_clamp_top": "원본 상단 경계에 도달했습니다. 더 내리려면 확대를 조금 높이세요.",
         "framing.headroom_x": "수평 오프셋",
         "framing.group_smoothing": "카메라 스무딩 (One-Euro + 미세 데드존)",
         "framing.smooth_cutoff": "부드러움 (Cutoff Hz)",
@@ -857,7 +1110,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "framing.anchor_smart_core": "스마트 코어 (팔 흔들림 방지)",
         "framing.anchor_bbox_center": "표준 바운딩 박스 중심",
         "framing.vertical_lock": "수직 잠금 / 강한 Y축 댐핑 (상하 흔들림 억제)",
-        "framing.vlock_hint": "머리 위 여백은 위의 '헤드룸 / 수직 오프셋' 값을 사용합니다 (기본 0.08 ≈ 상단 20%).",
+        "framing.vlock_hint": "머리 위 여백은 위의 '수직 오프셋 / 머리 위치' 값을 사용합니다 (기본 0% ≈ 상단 10%).",
         "framing.reset": "구도 설정 초기화",
         # Color tab
         "color.wb_eyedropper": "화이트밸런스 스포이드 (흰색/회색 영역 클릭)",
@@ -872,6 +1125,41 @@ STRINGS: dict[str, dict[str, str]] = {
         "color.saturation": "채도 (Saturation)",
         "color.vibrance": "생동감 (Vibrance)",
         "color.reset": "색보정 초기화",
+        "color.histogram_empty": "히스토그램 (RGB / 휘도)",
+        "color.wb_short": "WB",
+        "color.compare_short": "비교",
+        "color.reset_short": "초기화",
+        "color.sub_basic": "Basic",
+        "color.sub_slice": "Color Slice",
+        "color.sub_lut": "3D LUT",
+        "color.whites": "흰색 영역 (Whites)",
+        "color.blacks": "검정 영역 (Blacks)",
+        "color.group_slices": "7-벡터 Color Slice",
+        "color.slice_red": "빨강",
+        "color.slice_yellow": "노랑",
+        "color.slice_green": "초록",
+        "color.slice_cyan": "시안",
+        "color.slice_blue": "파랑",
+        "color.slice_magenta": "마젠타",
+        "color.slice_skin": "피부톤 Skin",
+        "color.slice_editing": "편집 중: {name}",
+        "color.slice_hue": "색조 이동 (Hue)",
+        "color.slice_sat": "채도 (Sat)",
+        "color.slice_lum": "밀도 / 밝기 (Density)",
+        "color.reset_slice": "이 색상 초기화",
+        "color.reset_all_slices": "모든 슬라이스 초기화",
+        "color.group_lut": "3D LUT (.cube)",
+        "color.lut_load": ".cube LUT 불러오기...",
+        "color.lut_clear": "지우기",
+        "color.lut_none": "불러온 .cube LUT 없음",
+        "color.lut_loaded": "{name} ({size}×{size}×{size})",
+        "color.lut_missing": "LUT 파일 없음: {name}",
+        "color.lut_intensity": "LUT 강도 (Intensity)",
+        "color.lut_hint": "표준 17³/33³/65³ Adobe .cube LUT(DOMAIN_MIN/MAX 포함) 지원.",
+        "color.dialog_lut_title": "3D .cube LUT 불러오기",
+        "color.dialog_lut_filter": "Cube 3D LUT (*.cube);;모든 파일 (*.*)",
+        "color.lut_error_title": "LUT 불러오기 오류",
+        "color.lut_error_body": ".cube LUT 파일을 분석할 수 없습니다:\n{err}",
         # Watermark tab
         "wm.enable": "워터마크 오버레이 사용",
         "wm.group_logo": "PNG 로고 (투명 배경 지원)",
@@ -896,6 +1184,23 @@ STRINGS: dict[str, dict[str, str]] = {
         "wm.dialog_png_filter": "PNG 이미지 (*.png);;모든 이미지 (*.png *.webp)",
         "wm.dialog_color_title": "워터마크 글자 색상 선택",
         # Export tab
+        "export.group_smart_rec": "원본 분석 및 스마트 추천",
+        "export.rec_no_video": "영상을 불러오면 해상도, 비트 심도, 비트레이트를 자동 분석합니다.",
+        "export.rec_source_line": "원본: {w}×{h} @ {fps:.2f}fps · {bits} · {codec} · {br} (유효 크롭 {crop_w}×{crop_h})",
+        "export.rec_summary_line": "추천: {out_w}×{out_h} · {codec} · {rc}\n이유: {res_reason}; {rc_reason}",
+        "export.rec_status_active": "● 스마트 추천 적용 중",
+        "export.rec_status_custom": "● 사용자 설정 중 (자동 덮어쓰기 중지)",
+        "export.rec_auto_apply": "영상 불러올 때 추천 설정 자동 적용",
+        "export.rec_reapply": "추천 설정 다시 적용",
+        "export.rec_reason_res_4k_vertical": "네이티브 4K 세로 원본 유지",
+        "export.rec_reason_res_4k_crop": "4K 가로 영상의 네이티브 9:16 크롭",
+        "export.rec_reason_res_1080p": "1080p/1440p 유효 크롭에 최적",
+        "export.rec_reason_res_720p": "720p 이하 원본에 맞춰 용량 낭비 방지",
+        "export.rec_reason_res_matched": "화면 비율 유효 크롭에 맞춤",
+        "export.rec_reason_res_custom": "사용자 지정 짝수 해상도 유지",
+        "export.rec_reason_rc_auto_match_cap": "원본 비트레이트의 1.25배 이하로 제한",
+        "export.rec_reason_rc_cq_master": "충분한 원본 비트레이트로 고화질 CQ 사용",
+        "export.rec_reason_rc_cq_high": "원본 비트레이트에 적합한 균형 CQ",
         "export.group_quick": "원클릭 내보내기 프리셋",
         "export.preset_youtube_4k60_master": "YouTube 4K60 마스터 (H.265 10-bit · 80M)",
         "export.preset_social_media": "숏폼 SNS용 (TikTok/Reels/Shorts · H.264 1080p)",
@@ -994,6 +1299,21 @@ STRINGS: dict[str, dict[str, str]] = {
         "picker.track_failed": "추적 실패",
         "picker.track_error_title": "추적 오류",
         "picker.cancelling": "추적 취소 중...",
+        "picker.tile_refreshing": "샘플 #{idx} 다시 추출 중 ({ts:.2f}s 부근)...",
+        "picker.tile_refreshed": "샘플 #{idx} 업데이트 → {ts:.2f}s ({delta:+.1f}s)",
+        "picker.tile_refresh_failed": "샘플 #{idx} 다시 추출 실패: {err}",
+        # Preview canvas
+        "preview.placeholder": "여기에 영상을 드롭하거나 '영상 열기'를 클릭하세요",
+        "preview.thirds": "3분할선",
+        "preview.safe_zone": "세이프 존",
+        "preview.eyedropper": "WB 스포이드",
+        "preview.wb_patch_3": "3×3",
+        "preview.wb_patch_5": "5×5",
+        "preview.compare": "전후 비교 (길게 누르기)",
+        "preview.original_badge": "원본",
+        "preview.no_video": "영상 없음",
+        "preview.zoom_reset": "{pct}%",
+        "preview.wb_hover_hud": "WB {sz}×{sz}  R:{r:.0f} G:{g:.0f} B:{b:.0f}",
         # Re-Lock dialog
         "relock.window_title": "빠른 대상 재잠금 — 프레임 #{frame} ({pts:.2f}s)",
         "relock.info": (
@@ -1028,13 +1348,19 @@ TOOLTIPS: dict[str, dict[str, str]] = {
             "Zooms into the tracked subject (1.0x = full crop height). "
             "Increase for closer upper-body shots; edges are automatically clamped to prevent black borders."
         ),
+        "framing.custom_res": "Set any output width and height (320–4320 px). Odd numbers automatically snap to even (mod-2) for FFmpeg and NVENC compatibility.",
+        "framing.custom_apply_ratio": "Computes the largest native mod-2 resolution inside your source video matching the entered W:H ratio (e.g. 4:3, 5:7, 21:9).",
+        "framing.custom_swap_wh": "Instantly swaps Width and Height to toggle between portrait and landscape.",
+        "framing.custom_match_source": "Sets custom output dimensions directly to the source video's resolution (snapped to even pixels).",
         "framing.rotation": (
             "Levels tilted stage footage (-15° to +15°). "
             "Automatically scales slightly inside the frame so no black corners ever appear."
         ),
         "framing.headroom_y": (
-            "Adjusts vertical framing offset (space above the head). "
-            "When Vertical Lock is enabled, default 0.08 keeps the head nicely around the top 15%–25%."
+            "Adjusts vertical framing offset (head position).\n"
+            "• Positive (+%): Raises the subject's head higher (less headroom).\n"
+            "• Negative (-%): Lowers the subject (more headroom).\n"
+            "Default 0% with Vertical Lock keeps ~10% headroom."
         ),
         "framing.headroom_x": (
             "Shifts the subject slightly left or right inside the output frame for asymmetrical composition."
@@ -1086,6 +1412,18 @@ TOOLTIPS: dict[str, dict[str, str]] = {
         "color.shadows": "Lifts dark stage backgrounds and outfits, or deepens blacks.",
         "color.saturation": "Adjusts intensity of all colors uniformly.",
         "color.vibrance": "Smartly boosts muted colors while protecting already vivid colors and skin tones.",
+        "color.histogram": "Live RGB and Rec.709 luminance distribution of the current preview frame (before watermark overlay).",
+        "color.compare": "Toggle Before/After comparison to inspect the ungraded image.",
+        "color.reset": "Reset all Basic sliders, 7 Color Slices, and loaded 3D LUT back to neutral defaults.",
+        "color.whites": "Fine-tunes the brightest white clipping point without shifting midtones.",
+        "color.blacks": "Fine-tunes the deepest black floor to deepen stage shadows or lift crushed blacks.",
+        "color.slice_panel": "DaVinci Resolve-style 7-vector selective color control with smooth raised-cosine hue windows.",
+        "color.slice_skin": "Targeted Skin Tone slice (~20°) with low-saturation gating so pure gray and white backgrounds stay untouched.",
+        "color.slice_hue": "Shifts the hue angle of the selected color slice (-30° to +30°).",
+        "color.slice_sat": "Boosts or reduces saturation only inside the selected color slice.",
+        "color.slice_lum": "Adjusts density/brightness of the selected color slice (lower for richer color density).",
+        "color.lut_panel": "Loads a standard Adobe .cube 3D LUT and bakes it together with all controls into a single unified 33³ LUT.",
+        "color.lut_intensity": "Blends the loaded .cube 3D LUT from 0% (bypassed) to 100% (full strength).",
         # Watermark
         "wm.enable": "Toggle PNG logo and/or custom text watermark overlay on preview and final export.",
         "wm.logo": "Load a transparent PNG logo (alpha channel supported) to overlay on your fancam.",
@@ -1151,6 +1489,12 @@ TOOLTIPS: dict[str, dict[str, str]] = {
             "• CPU (libsvtav1): Works on all PCs with great compression, but encodes slower.\n"
             "• GPU (av1_nvenc): Much faster, automatically used only when verified on RTX 40-series+ GPUs."
         ),
+        "export.smart_rec": (
+            "Analyzes source resolution, effective 9:16 crop size, bit depth, and bitrate to "
+            "suggest an optimal export profile without unnecessarily enlarging small files."
+        ),
+        "export.rec_auto_apply": "When checked, newly opened videos automatically use the recommended export profile.",
+        "export.rec_reapply": "Restore the recommended resolution, codec, and bitrate settings for the current video.",
         # Export Rate Control
         "export.rate_control": (
             "Controls how bitrate and quality are allocated:\n"
@@ -1213,6 +1557,11 @@ TOOLTIPS: dict[str, dict[str, str]] = {
             "• Auto / CUDA: Fast & accurate identity lock.\n"
             "• Off: Uses body appearance Re-ID only (faster if faces are tiny or always masked)."
         ),
+        "picker.tile_refresh": "Refresh this tile with another frame (+1.5s / -1.5s / +3.0s / -3.0s cycle, clamped to video bounds).",
+        "preview.wb_patch": "White balance median sample patch size (3×3 is ideal for small targets like eye sclera; 5×5 averages out heavier noise).",
+        "preview.zoom_reset": "Click to reset preview zoom and pan back to 100% fit. Scroll wheel zooms toward cursor; drag to pan.",
+        "preview.zoom_in": "Zoom in preview (up to 8x) for precise inspection and WB picking.",
+        "preview.zoom_out": "Zoom out preview.",
         "relock.apply": "Locks the selected person or point at this frame and smoothly bridges neighboring frames.",
     },
     LANG_ZH_TW: {
@@ -1228,13 +1577,19 @@ TOOLTIPS: dict[str, dict[str, str]] = {
             "放大裁切畫面（1.0x 為原始高度滿框）。\n"
             "調大可拉近特寫；程式會自動保護邊界，絕不出現黑邊。"
         ),
+        "framing.custom_res": "自由輸入寬高（320–4320 px）。輸入單數會自動進位成偶數（mod-2），避免 FFmpeg / NVENC 編碼報錯。",
+        "framing.custom_apply_ratio": "依輸入嘅 W:H 比例（例如 4:3、5:7、21:9），自動從原片最大原生範圍計出合適嘅偶數解像度。",
+        "framing.custom_swap_wh": "一鍵對調寬度同高度，快速切換橫向與直向輸出。",
+        "framing.custom_match_source": "直接將自訂寬高對齊目前原片嘅原始解析度（自動偶數化）。",
         "framing.rotation": (
             "修正舞台拍攝歪斜角度（-15° 至 +15°）。\n"
             "系統會自動內縮裁切邊界，確保旋轉後完全沒有黑角。"
         ),
         "framing.headroom_y": (
-            "調整畫面垂直偏移（頭頂留白比例）。\n"
-            "開啟「垂直鎖定」時，預設 0.08 會將頭頂自然維持在畫面上方約 15%～25% 位置。"
+            "調整畫面垂直構圖位置（頭頂留白）。\n"
+            "• 正數 (+%)：將主角頭部拉高（減少頭頂留白）。\n"
+            "• 負數 (-%)：將主角向下壓（增加頭頂留白）。\n"
+            "開啟「垂直鎖定」時，預設 0% 會保留約 10% 頭頂留白。"
         ),
         "framing.headroom_x": "微調人物在輸出畫面中的左右偏置，方便做出非對稱構圖。",
         "framing.smooth_cutoff": (
@@ -1281,6 +1636,18 @@ TOOLTIPS: dict[str, dict[str, str]] = {
         "color.shadows": "提亮暗部服裝與舞台陰影細節，或加深黑色層次。",
         "color.saturation": "均勻增減畫面所有色彩的濃淡。",
         "color.vibrance": "智慧提升較淡色彩的鮮豔度，同時保護膚色與高飽和區域不溢色。",
+        "color.histogram": "即時顯示目前預覽畫面（未疊加浮水印前）嘅 RGB 與亮度分佈。",
+        "color.compare": "切換 Before/After 檢視，快速比對調色前同調色後效果。",
+        "color.reset": "將基礎滑桿、7 向量分色同已載入嘅 3D LUT 全部重設回預設值。",
+        "color.whites": "微調畫面最光嘅白點邊緣，唔會大幅改變中間調亮度。",
+        "color.blacks": "微調畫面最暗嘅黑位，可壓實舞台暗部或救回死黑細節。",
+        "color.slice_panel": "仿 DaVinci Resolve Color Slice 嘅 7 向量分色微調，使用平滑 Raised-Cosine 權重窗自然過渡。",
+        "color.slice_skin": "獨立膚色向量（約 20°），附低飽和平滑門控保護純灰同純白背景唔受影響。",
+        "color.slice_hue": "微調所選色系嘅色相角度（-30° 至 +30°）。",
+        "color.slice_sat": "只增強或減淡所選色系嘅飽和度。",
+        "color.slice_lum": "調整所選色系嘅密度與亮度（數值拉低可令顏色更深沉紮實）。",
+        "color.lut_panel": "載入標準 Adobe .cube 3D LUT，並與所有調色參數一併烘焙成單一 33³ 統一 LUT。",
+        "color.lut_intensity": "控制 .cube 3D LUT 混合強度（0% 完全旁路，100% 全強度）。",
         # Watermark
         "wm.enable": "開啟或關閉預覽與匯出影片上的 PNG Logo／文字浮水印。",
         "wm.logo": "載入去背 PNG Logo（支援半透明 Alpha 通道）疊加於直拍畫面。",
@@ -1330,6 +1697,12 @@ TOOLTIPS: dict[str, dict[str, str]] = {
             "• CPU (libsvtav1)：所有電腦皆可用、同碼率畫質極佳，但編碼耗時較長。\n"
             "• GPU (av1_nvenc)：速度極快，僅在系統確認 RTX 40 系列以上硬體支援時自動啟用。"
         ),
+        "export.smart_rec": (
+            "根據原片解析度、9:16 有效裁切尺寸、是否 10-bit 與原片碼率自動推薦最佳輸出方案，"
+            "避免過度放大低清影片或令低碼率影片檔案暴漲。"
+        ),
+        "export.rec_auto_apply": "勾選後，每次載入新影片都會自動套用推薦方案；手動改動任何參數後會自動切換為自訂設定中。",
+        "export.rec_reapply": "一鍵重新套用目前影片嘅智慧推薦解析度、編碼器同碼率設定。",
         # Export Rate Control
         "export.rate_control": (
             "決定影片碼率與畫質的分配策略：\n"
@@ -1383,6 +1756,11 @@ TOOLTIPS: dict[str, dict[str, str]] = {
             "• 自動 / CUDA：速度快且最能防止多人交錯跳錯人。\n"
             "• 關閉：僅使用人體外觀 Re-ID（當畫面中人物極小或全程戴口罩時可選用）。"
         ),
+        "picker.tile_refresh": "於該格前後循環重新抽幀（+1.5s / -1.5s / +3.0s / -3.0s，自動限制於影片範圍內）。",
+        "preview.wb_patch": "白平衡中位數取樣範圍（3×3 適合眼白等細微區域，抗邊緣雜訊；5×5 適合大面積牆面／衣物）。",
+        "preview.zoom_reset": "點擊還原預覽至 100% 適配大小。滾輪可以游標為中心縮放（1x–8x），拖曳平移畫面。",
+        "preview.zoom_in": "放大預覽（最高 8x），方便檢視細節與精準吸色。",
+        "preview.zoom_out": "縮小預覽。",
         "relock.apply": "將所選人物框或手動標點套用至目前影格，並自動平滑銜接前後軌跡。",
     },
     LANG_JA: {
@@ -1398,13 +1776,19 @@ TOOLTIPS: dict[str, dict[str, str]] = {
             "追尾対象にズームインします（1.0x = 元フレーム縦幅いっぱい）。\n"
             "アップ寄りの構図に調整でき、黒縁が出ないよう自動で境界保護されます。"
         ),
+        "framing.custom_res": "任意の幅と高さ（320〜4320 px）を指定できます。奇数はFFmpeg/NVENC互換のため自動で偶数(mod-2)に補正されます。",
+        "framing.custom_apply_ratio": "入力した W:H 比率（例: 4:3、5:7、21:9）に合わせ、元動画から最大の偶数解像度を自動計算します。",
+        "framing.custom_swap_wh": "幅と高さをワンクリックで入れ替え、縦横を切り替えます。",
+        "framing.custom_match_source": "元動画の解像度（偶数補正済み）にカスタムサイズを合わせます。",
         "framing.rotation": (
             "傾いたステージ映像を水平に補正します（-15°〜+15°）。\n"
             "回転時の四隅の黒角が出ないよう自動で内側へ収めます。"
         ),
         "framing.headroom_y": (
-            "縦方向の構図オフセット（頭上の余白）を調整します。\n"
-            "「縦ロック」がオンの場合、初期値 0.08 で頭の位置を画面上端 15%〜25% 付近に保ちます。"
+            "縦方向の構図位置（頭上の余白）を調整します。\n"
+            "• プラス (+%)：頭を上へ引き上げ（余白を減らす）。\n"
+            "• マイナス (-%)：被写体を下へ下げ（余白を増やす）。\n"
+            "「縦ロック」オン時の初期値 0% で上端約 10% の余白を保ちます。"
         ),
         "framing.headroom_x": "被写体を画面内で左右に少しずらしたいときに使用します。",
         "framing.smooth_cutoff": (
@@ -1451,6 +1835,18 @@ TOOLTIPS: dict[str, dict[str, str]] = {
         "color.shadows": "暗い背景や衣装のディテールを持ち上げたり引き締めたりします。",
         "color.saturation": "映像全体の色鮮やかさを均一に調整します。",
         "color.vibrance": "肌色や既に鮮やかな色を守りつつ、淡い色だけを自然に引き上げます。",
+        "color.histogram": "現在のプレビュー画像（透かし合成前）のRGBおよび輝度分布を表示します。",
+        "color.compare": "Before/After比較を切り替え、グレーディング前後を確認します。",
+        "color.reset": "基本スライダー、7ベクターColor Slice、3D LUTをすべてリセットします。",
+        "color.whites": "中間調を保ったまま最も明るい白レベルを微調整します。",
+        "color.blacks": "最も暗い黒レベルを微調整し、引き締めや黒つぶれの軽減を行います。",
+        "color.slice_panel": "DaVinci Resolve風の7ベクター選択的カラー調整。滑らかなRaised-Cosine窓で自然に移行します。",
+        "color.slice_skin": "肌色専用スライス（約20°）。低彩度ゲートによりグレーや白背景を保護します。",
+        "color.slice_hue": "選択した色の色相角度を微調整します（-30°〜+30°）。",
+        "color.slice_sat": "選択した色域のみの彩度を調整します。",
+        "color.slice_lum": "選択した色域の濃度・輝度を調整します（下げると色が引き締まります）。",
+        "color.lut_panel": "標準Adobe .cube 3D LUTを読み込み、全調整と共に単一の33³ LUTへベイクします。",
+        "color.lut_intensity": "読み込んだ.cube 3D LUTの適用強度（0%〜100%）を調整します。",
         # Watermark
         "wm.enable": "プレビューおよび書き出し映像への透かし（ロゴ／テキスト）表示を切り替えます。",
         "wm.logo": "透過 PNG ロゴ（アルファチャンネル対応）を読み込んで重ねます。",
@@ -1500,6 +1896,12 @@ TOOLTIPS: dict[str, dict[str, str]] = {
             "• CPU (libsvtav1)：全環境で動作し高効率ですがエンコードに時間がかかります。\n"
             "• GPU (av1_nvenc)：超高速ですが RTX 40 シリーズ等の対応 GPU が検出された場合のみ使用されます。"
         ),
+        "export.smart_rec": (
+            "元動画の解像度・有効クロップ・ビット深度・ビットレートから最適な書き出し設定を提案し、"
+            "不要な拡大やファイル肥大化を防ぎます。"
+        ),
+        "export.rec_auto_apply": "オンにすると、新しい動画を読み込んだ際に推奨設定を自動適用します。",
+        "export.rec_reapply": "現在の動画に対する推奨の解像度・コーデック・ビットレートを再適用します。",
         # Export Rate Control
         "export.rate_control": (
             "ビットレート・画質の制御方式：\n"
@@ -1552,6 +1954,11 @@ TOOLTIPS: dict[str, dict[str, str]] = {
             "• 自動 / CUDA：高速かつ高精度に本人を識別。\n"
             "• オフ：体型・衣装 Re-ID のみを使用（顔が極小または常時マスク時に有用）。"
         ),
+        "picker.tile_refresh": "この枠の前後から再抽出（+1.5s / -1.5s / +3.0s / -3.0s の循環、動画範囲内に制限）。",
+        "preview.wb_patch": "WB 中央値サンプリング範囲（3×3 は白目など細部に最適、5×5 は広範囲向け）。",
+        "preview.zoom_reset": "クリックで 100% 表示にリセット。ホイールでカーソル中心ズーム（1x–8x）、ドラッグでパン移動。",
+        "preview.zoom_in": "プレビューを拡大（最大 8x）。細部確認やスポイト取得に便利です。",
+        "preview.zoom_out": "プレビューを縮小。",
         "relock.apply": "選択した人物または手動位置をこのフレームに固定し、前後を滑らかに再補間します。",
     },
     LANG_KO: {
@@ -1567,13 +1974,19 @@ TOOLTIPS: dict[str, dict[str, str]] = {
             "추적 대상을 확대합니다 (1.0x = 원본 높이 전체 크롭).\n"
             "상반신 클로즈업에 유용하며, 검은 테두리가 생기지 않도록 경계가 자동 보호됩니다."
         ),
+        "framing.custom_res": "임의의 너비와 높이(320–4320 px)를 지정합니다. 홀수는 FFmpeg/NVENC 호환을 위해 자동으로 짝수(mod-2)로 보정됩니다.",
+        "framing.custom_apply_ratio": "입력한 W:H 비율(예: 4:3, 5:7, 21:9)에 맞춰 원본에서 가능한 최대 짝수 해상도를 자동 계산합니다.",
+        "framing.custom_swap_wh": "너비와 높이를 즉시 맞바꿔 가로/세로 방향을 전환합니다.",
+        "framing.custom_match_source": "원본 영상의 해상도(짝수 보정 적용)로 사용자 지정 크기를 맞춥니다.",
         "framing.rotation": (
             "기울어진 무대 영상의 수평을 맞춥니다 (-15° ~ +15°).\n"
             "회전 시 검은 모서리가 생기지 않도록 내부 영역이 자동으로 안전 조정됩니다."
         ),
         "framing.headroom_y": (
-            "세로 구도 오프셋(머리 위 여백)을 조절합니다.\n"
-            "'수직 잠금' 사용 시 기본값 0.08로 머리를 화면 상단 15%~25% 위치에 자연스럽게 맞춥니다."
+            "세로 구도 위치(머리 위 여백)를 조절합니다.\n"
+            "• 양수 (+%): 머리를 위로 올림 (여백 감소).\n"
+            "• 음수 (-%): 인물을 아래로 내림 (여백 증가).\n"
+            "'수직 잠금' 사용 시 기본값 0%는 상단 약 10% 여백을 유지합니다."
         ),
         "framing.headroom_x": "출력 프레임 안에서 인물의 좌우 위치를 미세 조정합니다.",
         "framing.smooth_cutoff": (
@@ -1620,6 +2033,18 @@ TOOLTIPS: dict[str, dict[str, str]] = {
         "color.shadows": "어두운 무대 배경과 의상 디테일을 살리거나 블랙을 깊게 만듭니다.",
         "color.saturation": "화면 전체의 색 채도를 균일하게 조절합니다.",
         "color.vibrance": "피부 톤과 이미 선명한 색은 보호하면서 옅은 색만 자연스럽게 살립니다.",
+        "color.histogram": "현재 미리보기(워터마크 합성 전)의 RGB 및 휘도 분포를 실시간 표시합니다.",
+        "color.compare": "Before/After 비교를 전환하여 색보정 전후를 빠르게 확인합니다.",
+        "color.reset": "기본 슬라이더, 7-벡터 슬라이스, 불러온 3D LUT를 모두 초기화합니다.",
+        "color.whites": "중간 톤을 유지하면서 가장 밝은 흰색 클리핑 지점을 미세 조정합니다.",
+        "color.blacks": "가장 어두운 검정 영역을 미세 조정해 암부를 눌러주거나 디테일을 살립니다.",
+        "color.slice_panel": "DaVinci Resolve 스타일의 7-벡터 선택적 색상 보정(부드러운 Raised-Cosine 가중치 적용).",
+        "color.slice_skin": "피부톤 전용 슬라이스(~20°). 저채도 게이트로 순수 회색/흰색 배경을 보호합니다.",
+        "color.slice_hue": "선택한 색상의 색조 각도를 조정합니다(-30° ~ +30°).",
+        "color.slice_sat": "선택한 색상 영역의 채도만 조정합니다.",
+        "color.slice_lum": "선택한 색상 영역의 밀도와 밝기를 조정합니다(낮추면 색이 더 깊어집니다).",
+        "color.lut_panel": "표준 Adobe .cube 3D LUT를 불러와 모든 보정과 함께 단일 33³ LUT로 베이크합니다.",
+        "color.lut_intensity": "불러온 .cube 3D LUT 적용 강도를 0%~100%로 조절합니다.",
         # Watermark
         "wm.enable": "미리보기 및 최종 내보내기 영상의 PNG 로고 / 텍스트 워터마크 표시를 켜거나 끕니다.",
         "wm.logo": "투명 배경(알파 채널)을 지원하는 PNG 로고를 불러와 영상 위에 표시합니다.",
@@ -1669,6 +2094,12 @@ TOOLTIPS: dict[str, dict[str, str]] = {
             "• CPU (libsvtav1): 모든 PC에서 사용 가능하고 압축률이 뛰어나지만 인코딩 속도가 느립니다.\n"
             "• GPU (av1_nvenc): 매우 빠르며, RTX 40 시리즈 등 지원 GPU가 확인된 경우에만 자동 사용됩니다."
         ),
+        "export.smart_rec": (
+            "원본 해상도, 유효 크롭 크기, 10-bit 여부 및 비트레이트를 분석해 "
+            "불필요한 확대나 용량 팽창 없이 최적의 내보내기 프로필을 추천합니다."
+        ),
+        "export.rec_auto_apply": "선택 시 새 영상을 열 때 추천 설정을 자동으로 적용합니다.",
+        "export.rec_reapply": "현재 영상에 대한 추천 해상도, 코덱, 비트레이트 설정을 다시 적용합니다.",
         # Export Rate Control
         "export.rate_control": (
             "비트레이트 및 화질 할당 방식:\n"
@@ -1721,6 +2152,11 @@ TOOLTIPS: dict[str, dict[str, str]] = {
             "• 자동 / CUDA: 빠르고 정확하게 동일 인물 식별.\n"
             "• 끄기: 신체 외형 Re-ID만 사용 (얼굴이 너무 작거나 마스크 착용 시 유용)."
         ),
+        "picker.tile_refresh": "이 타일 앞뒤에서 다른 프레임을 다시 추출합니다 (+1.5s / -1.5s / +3.0s / -3.0s 순환, 영상 범위 내 제한).",
+        "preview.wb_patch": "화이트밸런스 중앙값 샘플링 크기 (3×3은 눈 흰자 등 미세 영역에 적합, 5×5는 넓은 영역에 적합).",
+        "preview.zoom_reset": "클릭하여 100% 맞춤 크기로 초기화. 마우스 휠로 커서 중심 확대/축소 (1x–8x), 드래그로 이동.",
+        "preview.zoom_in": "미리보기 확대 (최대 8x).",
+        "preview.zoom_out": "미리보기 축소.",
         "relock.apply": "선택한 인물 박스 또는 수동 지점을 현재 프레임에 고정하고 앞뒤 프레임을 부드럽게 보간합니다.",
     },
 }

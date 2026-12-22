@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import errno
 import logging
+import math
 import queue
 import re
 import subprocess
+import tempfile
 import threading
 import time
 from dataclasses import dataclass
@@ -18,11 +20,27 @@ import av
 import cv2
 import numpy as np
 
-from .color_grade import ColorGradeParams, apply_grade, apply_grade_tensor
+from .color_grade import (
+    LUT_BAKE_SIZE,
+    ColorGradeParams,
+    apply_grade,
+    apply_lut3d_tensor,
+    bake_lut3d,
+    lut3d_to_torch_tensor,
+    write_cube_lut,
+)
 from .env_check import ffmpeg_supports_encoder, find_ffmpeg, probe_export_capabilities
 from .paths import safe_cuda_available, subprocess_no_window_kwargs
 from .tracker import TrackResult
-from .transform import TransformParams, affine_to_torch_theta, compute_clamped_affine, transform_frame
+from .transform import (
+    ASPECT_PRESETS,
+    RESOLUTION_PRESETS,
+    TransformParams,
+    affine_to_torch_theta,
+    compute_clamped_affine,
+    snap_even_dimension,
+    transform_frame,
+)
 from .video_io import ColorMetadata, VideoMetadata, VideoReader, _apply_rotation
 from .watermark import WatermarkConfig, WatermarkRenderer
 
@@ -67,6 +85,13 @@ def _sanitize_output_path(output_path: str | Path, req_ext: str) -> Path:
     else:
         ext = p_tmp.suffix
     return out_path.with_name(f"{stem}{ext}")
+
+
+def format_ffmpeg_lut3d_filter(cube_path: str | Path) -> str:
+    """Build an FFmpeg lut3d filter expression with Windows-safe path escaping."""
+    resolved = str(Path(cube_path).resolve()).replace("\\", "/")
+    escaped = resolved.replace(":", r"\:").replace("'", r"\'")
+    return f"lut3d=file='{escaped}':interp=trilinear"
 
 
 def _tail_lines(text: str, max_lines: int = 20) -> str:
@@ -324,8 +349,15 @@ def compute_auto_match_bitrate_mbps(
         else 1.0
     )
     scaled = src_mbps * area_ratio * fps_ratio
-    final_mbps = round(max(floor_mbps, min(300.0, scaled)), 1)
-    if scaled < floor_mbps:
+    cap_mbps = min(300.0, max(1.0, math.floor(src_mbps * 1.25 * 10.0) / 10.0))
+    raw_target = max(floor_mbps, min(300.0, scaled))
+    final_mbps = round(min(cap_mbps, raw_target), 1)
+    if raw_target > cap_mbps + 1e-6:
+        note = (
+            f"Source {src_mbps:.1f} Mbps × {area_ratio * 100:.0f}% area = "
+            f"{scaled:.1f} Mbps -> capped at 1.25× source ({final_mbps:.1f} Mbps)"
+        )
+    elif scaled < floor_mbps:
         note = (
             f"Source {src_mbps:.1f} Mbps × {area_ratio * 100:.0f}% area = "
             f"{scaled:.1f} Mbps -> clamped to {floor_mbps:.1f} Mbps floor"
@@ -336,6 +368,197 @@ def compute_auto_match_bitrate_mbps(
             f"{final_mbps:.1f} Mbps"
         )
     return final_mbps, note
+
+
+@dataclass(frozen=True)
+class ExportRecommendation:
+    """Smart Auto Export recommendation derived from source video metadata and encoder caps."""
+
+    aspect_ratio: str
+    output_width: int
+    output_height: int
+    codec: ExportCodec
+    encoder_backend: str
+    rate_control: RateControlMode
+    auto_match_strategy: AutoMatchStrategy
+    cq_tier: CQTier
+    cq_value: int
+    target_bitrate_mbps: float
+    preserve_color_metadata: bool
+    copy_audio: bool
+    is_10bit_source: bool
+    effective_crop_width: int
+    effective_crop_height: int
+    source_bitrate_mbps: float | None
+    res_reason_key: str
+    codec_reason_key: str
+    rc_reason_key: str
+    summary_en: str
+
+
+def _parse_aspect_ratio(aspect_ratio: str, fallback_w: int, fallback_h: int) -> tuple[float, float]:
+    if aspect_ratio in ASPECT_PRESETS:
+        aw, ah = ASPECT_PRESETS[aspect_ratio]
+        return float(aw), float(ah)
+    if ":" in aspect_ratio:
+        try:
+            a, b = aspect_ratio.split(":", 1)
+            fa, fb = float(a.strip()), float(b.strip())
+            if fa > 0.0 and fb > 0.0:
+                return fa, fb
+        except Exception:
+            pass
+    return float(max(1, fallback_w)), float(max(1, fallback_h))
+
+
+def recommend_export_profile(
+    meta: VideoMetadata,
+    aspect_ratio: str = "9:16",
+    encoder_caps: dict[str, bool] | None = None,
+    custom_size: tuple[int, int] | None = None,
+) -> ExportRecommendation:
+    """Recommend resolution, codec, and rate-control profile for the given source video."""
+    src_w = max(2, int(meta.width))
+    src_h = max(2, int(meta.height))
+    is_custom = aspect_ratio.strip().lower() == "custom"
+
+    if is_custom:
+        if custom_size is not None:
+            out_w = snap_even_dimension(custom_size[0], minimum=64, maximum=4320)
+            out_h = snap_even_dimension(custom_size[1], minimum=64, maximum=4320)
+        else:
+            out_w = snap_even_dimension(src_w, minimum=64, maximum=4320)
+            out_h = snap_even_dimension(src_h, minimum=64, maximum=4320)
+        target_ratio = out_w / float(out_h)
+        src_ratio = src_w / float(src_h)
+        if src_ratio > target_ratio:
+            eff_h = src_h
+            eff_w = max(2, int(round(src_h * target_ratio)))
+        else:
+            eff_w = src_w
+            eff_h = max(2, int(round(src_w / target_ratio)))
+        res_reason_key = "res_custom"
+    else:
+        aw, ah = _parse_aspect_ratio(aspect_ratio, src_w, src_h)
+        target_ratio = aw / ah
+        src_ratio = src_w / float(src_h)
+
+        if src_ratio > target_ratio:
+            eff_h = src_h
+            eff_w = max(2, int(round(src_h * target_ratio)))
+        else:
+            eff_w = src_w
+            eff_h = max(2, int(round(src_w / target_ratio)))
+
+        if aspect_ratio == "9:16":
+            if eff_h >= 3200 and eff_w >= 1800:
+                out_w, out_h, res_reason_key = 2160, 3840, "res_4k_vertical"
+            elif eff_h >= 2000 and eff_w >= 1150:
+                out_w, out_h, res_reason_key = 1216, 2160, "res_4k_crop"
+            elif min(src_w, src_h) <= 740:
+                out_w, out_h, res_reason_key = 720, 1280, "res_720p"
+            else:
+                out_w, out_h, res_reason_key = 1080, 1920, "res_1080p"
+        elif aspect_ratio in RESOLUTION_PRESETS and RESOLUTION_PRESETS[aspect_ratio]:
+            presets = sorted(RESOLUTION_PRESETS[aspect_ratio], key=lambda item: item[1] * item[2])
+            chosen = presets[0]
+            for cand in presets:
+                if cand[1] <= eff_w * 1.05 and cand[2] <= eff_h * 1.05:
+                    chosen = cand
+            out_w, out_h = int(chosen[1]), int(chosen[2])
+            res_reason_key = "res_matched"
+        else:
+            out_w = snap_even_dimension(eff_w, minimum=64, maximum=4320)
+            out_h = snap_even_dimension(eff_h, minimum=64, maximum=4320)
+            res_reason_key = "res_matched"
+
+    is_10bit = meta.is_10bit_source()
+    if is_10bit:
+        codec = ExportCodec.HEVC_10BIT
+        nvenc_ok = True if encoder_caps is None else bool(encoder_caps.get("hevc_nvenc_10bit", False))
+        codec_reason_key = "codec_hevc10_nvenc" if nvenc_ok else "codec_hevc10_cpu"
+    else:
+        codec = ExportCodec.HEVC_8BIT
+        nvenc_ok = True if encoder_caps is None else bool(encoder_caps.get("hevc_nvenc", False))
+        codec_reason_key = "codec_hevc8_nvenc" if nvenc_ok else "codec_hevc8_cpu"
+    encoder_backend = "hevc_nvenc" if nvenc_ok else "libx265"
+
+    fps = float(meta.fps) if meta.fps and meta.fps > 1e-3 else 30.0
+    floor_mbps = min_bitrate_floor_mbps(out_w, out_h, fps)
+    src_mbps = (
+        (meta.video_bitrate_bps / 1_000_000.0)
+        if (meta.video_bitrate_bps is not None and meta.video_bitrate_bps > 0)
+        else None
+    )
+
+    if src_mbps is not None and src_mbps >= floor_mbps * 2.0:
+        cand_cq = 16
+        cand_tier = CQTier.CUSTOM
+    else:
+        cand_cq = 18
+        cand_tier = CQTier.HIGH
+
+    est_cq = estimate_export_size(
+        ExportConfig(
+            codec=codec,
+            rate_control=RateControlMode.CONSTANT_QUALITY,
+            cq_value=cand_cq,
+            hevc_cq=cand_cq,
+        ),
+        out_w=out_w,
+        out_h=out_h,
+        target_fps=fps,
+        duration_sec=max(1.0, float(meta.duration or 1.0)),
+        src_meta=meta,
+    )
+
+    if src_mbps is not None and (
+        src_mbps < floor_mbps * 1.15 or est_cq.video_mbps > src_mbps * 1.25
+    ):
+        rc_mode = RateControlMode.AUTO_MATCH_SOURCE
+        target_mbps, _ = compute_auto_match_bitrate_mbps(
+            src_meta=meta,
+            out_w=out_w,
+            out_h=out_h,
+            target_fps=fps,
+            strategy=AutoMatchStrategy.SMART_CROP_SCALED,
+        )
+        rc_reason_key = "rc_auto_match_cap"
+        rc_desc = f"Auto-Match ({target_mbps:.1f} Mbps <= 1.25x source)"
+    else:
+        rc_mode = RateControlMode.CONSTANT_QUALITY
+        target_mbps = est_cq.video_mbps
+        rc_reason_key = "rc_cq_master" if cand_cq <= 16 else "rc_cq_high"
+        rc_desc = f"CQ {cand_cq} (~{target_mbps:.1f} Mbps)"
+
+    summary_en = (
+        f"{out_w}x{out_h} | {codec.value} ({encoder_backend}) | {rc_desc} "
+        f"| crop {eff_w}x{eff_h}"
+    )
+    return ExportRecommendation(
+        aspect_ratio=aspect_ratio,
+        output_width=out_w,
+        output_height=out_h,
+        codec=codec,
+        encoder_backend=encoder_backend,
+        rate_control=rc_mode,
+        auto_match_strategy=AutoMatchStrategy.SMART_CROP_SCALED,
+        cq_tier=cand_tier,
+        cq_value=cand_cq,
+        target_bitrate_mbps=round(max(10.0, min(300.0, target_mbps)), 1)
+        if rc_mode != RateControlMode.AUTO_MATCH_SOURCE
+        else float(target_mbps),
+        preserve_color_metadata=True,
+        copy_audio=True,
+        is_10bit_source=is_10bit,
+        effective_crop_width=eff_w,
+        effective_crop_height=eff_h,
+        source_bitrate_mbps=round(src_mbps, 2) if src_mbps is not None else None,
+        res_reason_key=res_reason_key,
+        codec_reason_key=codec_reason_key,
+        rc_reason_key=rc_reason_key,
+        summary_en=summary_en,
+    )
 
 
 @dataclass(frozen=True)
@@ -610,6 +833,12 @@ class GPUFrameRenderer:
         self._cr_to_g = 2.0 * self._kr * (1.0 - self._kr) / self._kg
         self._cb_to_g = 2.0 * self._kb * (1.0 - self._kb) / self._kg
 
+        # Pre-bake and upload unified 33^3 3D LUT once on GPU (bypass when identity)
+        self._lut_tensor: torch.Tensor | None = None
+        if self.apply_grade_on_gpu and not self.grade_params.is_identity():
+            baked = bake_lut3d(self.grade_params, size=LUT_BAKE_SIZE)
+            self._lut_tensor = lut3d_to_torch_tensor(baked, self.device)
+
         # Pre-upload watermark ROI once on GPU (only used when grading also runs on GPU or is identity)
         self._wm_fg: torch.Tensor | None = None
         self._wm_alpha: torch.Tensor | None = None
@@ -667,8 +896,8 @@ class GPUFrameRenderer:
         import torch
 
         self._ev1.record()
-        if self.apply_grade_on_gpu and not self.grade_params.is_identity():
-            t_bgr_01 = apply_grade_tensor(t_bgr_01, self.grade_params)
+        if self._lut_tensor is not None:
+            t_bgr_01 = apply_lut3d_tensor(t_bgr_01, self._lut_tensor)
 
         self._ev2.record()
         if self._wm_rect is not None and self._wm_fg is not None and self._wm_alpha is not None:
@@ -1213,6 +1442,7 @@ class VideoExporter:
         out_h: int,
         config: ExportConfig,
         capabilities: dict[str, bool] | None = None,
+        lut3d_cube_path: str | Path | None = None,
     ) -> tuple[list[str], str, str, Path]:
         """Build complete FFmpeg CLI command; returns (cmd, encoder_name, audio_mode, final_out_path)."""
         ff = config.ffmpeg_path or self.ffmpeg_path
@@ -1270,9 +1500,15 @@ class VideoExporter:
         if use_audio:
             cmd.extend(audio_args)
 
+        vf_parts: list[str] = []
+        # Apply FFmpeg lut3d BEFORE RGB->YUV scale so grading runs identically in RGB space
+        if lut3d_cube_path is not None:
+            vf_parts.append(format_ffmpeg_lut3d_filter(lut3d_cube_path))
         if config.preserve_color_metadata:
-            cmd.extend(["-vf", meta.color.to_ffmpeg_filter(target_pix_fmt, default_bt709=True)])
+            vf_parts.append(meta.color.to_ffmpeg_filter(target_pix_fmt, default_bt709=True))
             cmd.extend(meta.color.to_ffmpeg_args(default_bt709=True))
+        if vf_parts:
+            cmd.extend(["-vf", ",".join(vf_parts)])
 
         cmd.extend(codec_args)
 
@@ -1355,6 +1591,68 @@ class VideoExporter:
         out_w = int(transform_params.output_width)
         out_h = int(transform_params.output_height)
 
+        q_size = max(2, int(cfg.queue_size))
+        est_total_cfr = max(1, int(round((meta.duration or 1.0) * target_fps)))
+        timing = ExportTiming()
+
+        cuda_ok, _ = safe_cuda_available()
+        effective_hw_decode = bool(cfg.use_hw_decode and cuda_ok)
+        effective_gpu_pipeline = bool(cfg.use_gpu_pipeline and cuda_ok)
+        effective_gpu_grade = bool(cfg.use_gpu_grade and cuda_ok)
+
+        # Initialize GPU renderer & pinned output pool before building FFmpeg cmd
+        # so CPU non-watermark exports can cleanly attach FFmpeg's lut3d filter.
+        gpu_renderer: GPUFrameRenderer | None = None
+        free_out_q: queue.Queue = queue.Queue()
+        if effective_gpu_pipeline:
+            try:
+                import torch
+
+                gpu_renderer = GPUFrameRenderer(
+                    transform_params=transform_params,
+                    grade_params=grade,
+                    watermark_cfg=watermark_cfg,
+                    color_meta=meta.color,
+                    apply_grade_on_gpu=effective_gpu_grade,
+                )
+                timing.render_backend = "torch_cuda"
+                for _ in range(q_size + 3):
+                    free_out_q.put(
+                        torch.empty((out_h, out_w, 3), dtype=torch.uint8, pin_memory=True)
+                    )
+            except Exception:
+                gpu_renderer = None
+
+        if gpu_renderer is None:
+            timing.render_backend = "cpu_cv2_numpy"
+
+        has_watermark = bool(watermark_cfg is not None and watermark_cfg.enabled)
+        use_ffmpeg_lut3d = (
+            (gpu_renderer is None)
+            and (not grade.is_identity())
+            and (not has_watermark)
+        )
+        temp_cube_path: Path | None = None
+        if use_ffmpeg_lut3d:
+            tmp = tempfile.NamedTemporaryFile(
+                prefix="autofancam_lut_", suffix=".cube", delete=False
+            )
+            tmp_path = Path(tmp.name)
+            tmp.close()
+            try:
+                write_cube_lut(
+                    bake_lut3d(grade, size=LUT_BAKE_SIZE),
+                    tmp_path,
+                    round_bias_8bit=True,
+                )
+                temp_cube_path = tmp_path
+            except Exception:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except Exception:
+                    pass
+                use_ffmpeg_lut3d = False
+
         cmd, encoder_name, audio_mode, out_path = self.build_ffmpeg_command(
             source_video=source_video,
             output_path=output_path,
@@ -1362,6 +1660,7 @@ class VideoExporter:
             out_w=out_w,
             out_h=out_h,
             config=cfg,
+            lut3d_cube_path=temp_cube_path,
         )
         out_path.parent.mkdir(parents=True, exist_ok=True)
         use_audio = audio_mode != "none"
@@ -1387,40 +1686,6 @@ class VideoExporter:
 
         stderr_thread = threading.Thread(target=_drain_stderr, daemon=True)
         stderr_thread.start()
-
-        q_size = max(2, int(cfg.queue_size))
-        est_total_cfr = max(1, int(round((meta.duration or 1.0) * target_fps)))
-        timing = ExportTiming()
-
-        cuda_ok, _ = safe_cuda_available()
-        effective_hw_decode = bool(cfg.use_hw_decode and cuda_ok)
-        effective_gpu_pipeline = bool(cfg.use_gpu_pipeline and cuda_ok)
-        effective_gpu_grade = bool(cfg.use_gpu_grade and cuda_ok)
-
-        # Initialize GPU renderer & pinned output pool if enabled and CUDA available
-        gpu_renderer: GPUFrameRenderer | None = None
-        free_out_q: queue.Queue = queue.Queue()
-        if effective_gpu_pipeline:
-            try:
-                import torch
-
-                gpu_renderer = GPUFrameRenderer(
-                    transform_params=transform_params,
-                    grade_params=grade,
-                    watermark_cfg=watermark_cfg,
-                    color_meta=meta.color,
-                    apply_grade_on_gpu=effective_gpu_grade,
-                )
-                timing.render_backend = "torch_cuda"
-                for _ in range(q_size + 3):
-                    free_out_q.put(
-                        torch.empty((out_h, out_w, 3), dtype=torch.uint8, pin_memory=True)
-                    )
-            except Exception:
-                gpu_renderer = None
-
-        if gpu_renderer is None:
-            timing.render_backend = "cpu_cv2_numpy"
 
         q_dec: queue.Queue = queue.Queue(maxsize=q_size)
         q_out: queue.Queue = queue.Queue(maxsize=q_size)
@@ -1649,9 +1914,12 @@ class VideoExporter:
                     t0_x = time.perf_counter()
                     reframed = transform_frame(src_bgr, center, transform_params)
                     t1_g = time.perf_counter()
-                    graded = apply_grade(reframed, grade, use_gpu=effective_gpu_grade)
+                    if use_ffmpeg_lut3d:
+                        graded = reframed
+                    else:
+                        graded = apply_grade(reframed, grade, use_gpu=False)
                     t2_w = time.perf_counter()
-                    if watermark_cfg is not None and watermark_cfg.enabled:
+                    if has_watermark and watermark_cfg is not None:
                         graded = wm_renderer.apply(graded, watermark_cfg)
                     t3_w = time.perf_counter()
                     timing.transform_sec += t1_g - t0_x
@@ -1696,6 +1964,11 @@ class VideoExporter:
                 except Exception:
                     pass
             stderr_thread.join(timeout=2.0)
+            if temp_cube_path is not None:
+                try:
+                    temp_cube_path.unlink(missing_ok=True)
+                except Exception:
+                    pass
             try:
                 if out_path.is_file():
                     out_path.unlink()
@@ -1705,6 +1978,11 @@ class VideoExporter:
 
         returncode = proc.wait()
         stderr_thread.join(timeout=5.0)
+        if temp_cube_path is not None:
+            try:
+                temp_cube_path.unlink(missing_ok=True)
+            except Exception:
+                pass
         stderr_text = b"".join(stderr_chunks).decode("utf-8", errors="replace").strip()
 
         if broken_pipe or returncode != 0:
