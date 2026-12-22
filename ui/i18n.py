@@ -97,6 +97,11 @@ STRINGS: dict[str, dict[str, str]] = {
         "top.custom": "Custom",
         "top.save_preset": "Save Preset",
         "top.load_preset": "Load Preset",
+        "top.undo": "Undo",
+        "top.redo": "Redo",
+        "preview.audio_mute": "Mute",
+        "preview.audio_unmute": "Unmute",
+        "preview.audio_none": "No Audio Track",
         "top.about": "About",
         "top.language": "Lang:",
         "top.cancel": "Cancel",
@@ -407,6 +412,11 @@ STRINGS: dict[str, dict[str, str]] = {
         "top.custom": "自訂",
         "top.save_preset": "儲存預設",
         "top.load_preset": "載入預設",
+        "top.undo": "復原",
+        "top.redo": "重做",
+        "preview.audio_mute": "靜音",
+        "preview.audio_unmute": "解除靜音",
+        "preview.audio_none": "原片無音軌",
         "top.about": "關於",
         "top.language": "語言:",
         "top.cancel": "取消",
@@ -717,6 +727,11 @@ STRINGS: dict[str, dict[str, str]] = {
         "top.custom": "カスタム",
         "top.save_preset": "プリセット保存",
         "top.load_preset": "プリセット読込",
+        "top.undo": "元に戻す",
+        "top.redo": "やり直し",
+        "preview.audio_mute": "ミュート",
+        "preview.audio_unmute": "ミュート解除",
+        "preview.audio_none": "音声なし",
         "top.about": "情報",
         "top.language": "言語:",
         "top.cancel": "キャンセル",
@@ -1027,6 +1042,11 @@ STRINGS: dict[str, dict[str, str]] = {
         "top.custom": "사용자 지정",
         "top.save_preset": "프리셋 저장",
         "top.load_preset": "프리셋 불러오기",
+        "top.undo": "실행 취소",
+        "top.redo": "다시 실행",
+        "preview.audio_mute": "음소거",
+        "preview.audio_unmute": "음소거 해제",
+        "preview.audio_none": "오디오 없음",
         "top.about": "정보",
         "top.language": "언어:",
         "top.cancel": "취소",
@@ -1343,6 +1363,8 @@ TOOLTIPS: dict[str, dict[str, str]] = {
         "top.quick_codec": "Quick codec switcher synced with the Export tab on the right.",
         "top.save_preset": "Save current framing, stabilization, color, watermark, and export settings to a JSON file.",
         "top.load_preset": "Load previously saved Studio settings from a JSON preset file.",
+        "top.undo": "Undo the last framing, color, aspect ratio, reset, or preset change (Ctrl+Z).",
+        "top.redo": "Redo the previously undone change (Ctrl+Y / Ctrl+Shift+Z).",
         # Framing & Stabilization
         "framing.zoom": (
             "Zooms into the tracked subject (1.0x = full crop height). "
@@ -1562,6 +1584,9 @@ TOOLTIPS: dict[str, dict[str, str]] = {
         "preview.zoom_reset": "Click to reset preview zoom and pan back to 100% fit. Scroll wheel zooms toward cursor; drag to pan.",
         "preview.zoom_in": "Zoom in preview (up to 8x) for precise inspection and WB picking.",
         "preview.zoom_out": "Zoom out preview.",
+        "preview.audio_mute": "Mute or unmute preview audio playback.",
+        "preview.audio_volume": "Adjust preview playback volume (does not affect exported audio).",
+        "preview.audio_none": "Source video has no audio stream.",
         "relock.apply": "Locks the selected person or point at this frame and smoothly bridges neighboring frames.",
     },
     LANG_ZH_TW: {
@@ -1572,6 +1597,8 @@ TOOLTIPS: dict[str, dict[str, str]] = {
         "top.quick_codec": "快速切換輸出編碼格式（與右側「匯出設定」分頁即時同步）。",
         "top.save_preset": "將目前的構圖、穩定化、調色、浮水印與匯出設定存成 JSON 預設檔。",
         "top.load_preset": "從 JSON 預設檔快速套用先前儲存的工作站設定。",
+        "top.undo": "復原上一步構圖、調色、比例、重設或套用預設操作（Ctrl+Z）。",
+        "top.redo": "重做已復原的操作（Ctrl+Y / Ctrl+Shift+Z）。",
         # Framing & Stabilization
         "framing.zoom": (
             "放大裁切畫面（1.0x 為原始高度滿框）。\n"
@@ -1761,6 +1788,9 @@ TOOLTIPS: dict[str, dict[str, str]] = {
         "preview.zoom_reset": "點擊還原預覽至 100% 適配大小。滾輪可以游標為中心縮放（1x–8x），拖曳平移畫面。",
         "preview.zoom_in": "放大預覽（最高 8x），方便檢視細節與精準吸色。",
         "preview.zoom_out": "縮小預覽。",
+        "preview.audio_mute": "切換預覽聲音靜音／開啟。",
+        "preview.audio_volume": "調整預覽播放音量（不影響最終匯出影片音量）。",
+        "preview.audio_none": "原始影片沒有音軌。",
         "relock.apply": "將所選人物框或手動標點套用至目前影格，並自動平滑銜接前後軌跡。",
     },
     LANG_JA: {
@@ -1771,6 +1801,8 @@ TOOLTIPS: dict[str, dict[str, str]] = {
         "top.quick_codec": "右側の「書き出し」タブと連動するクイックコーデック選択です。",
         "top.save_preset": "現在の構図・安定化・カラー・透かし・書き出し設定を JSON プリセットとして保存します。",
         "top.load_preset": "保存済みの JSON プリセットから設定を一括復元します。",
+        "top.undo": "直前の構図・カラー・比率・リセット・プリセット変更を元に戻します (Ctrl+Z)。",
+        "top.redo": "元に戻した操作をやり直します (Ctrl+Y / Ctrl+Shift+Z)。",
         # Framing & Stabilization
         "framing.zoom": (
             "追尾対象にズームインします（1.0x = 元フレーム縦幅いっぱい）。\n"
@@ -1959,6 +1991,9 @@ TOOLTIPS: dict[str, dict[str, str]] = {
         "preview.zoom_reset": "クリックで 100% 表示にリセット。ホイールでカーソル中心ズーム（1x–8x）、ドラッグでパン移動。",
         "preview.zoom_in": "プレビューを拡大（最大 8x）。細部確認やスポイト取得に便利です。",
         "preview.zoom_out": "プレビューを縮小。",
+        "preview.audio_mute": "プレビュー音声のミュートを切り替えます。",
+        "preview.audio_volume": "プレビュー再生音量を調整します（書き出し音声には影響しません）。",
+        "preview.audio_none": "元動画に音声トラックがありません。",
         "relock.apply": "選択した人物または手動位置をこのフレームに固定し、前後を滑らかに再補間します。",
     },
     LANG_KO: {
@@ -1969,6 +2004,8 @@ TOOLTIPS: dict[str, dict[str, str]] = {
         "top.quick_codec": "오른쪽 '내보내기' 탭과 실시간 연동되는 빠른 코덱 선택기입니다.",
         "top.save_preset": "현재 구도·안정화·색보정·워터마크·내보내기 설정을 JSON 프리셋으로 저장합니다.",
         "top.load_preset": "저장된 JSON 프리셋 파일에서 설정을 한 번에 불러옵니다.",
+        "top.undo": "이전 구도, 색보정, 비율, 초기화 또는 프리셋 변경을 되돌립니다 (Ctrl+Z).",
+        "top.redo": "실행 취소한 작업을 다시 실행합니다 (Ctrl+Y / Ctrl+Shift+Z).",
         # Framing & Stabilization
         "framing.zoom": (
             "추적 대상을 확대합니다 (1.0x = 원본 높이 전체 크롭).\n"
@@ -2157,6 +2194,9 @@ TOOLTIPS: dict[str, dict[str, str]] = {
         "preview.zoom_reset": "클릭하여 100% 맞춤 크기로 초기화. 마우스 휠로 커서 중심 확대/축소 (1x–8x), 드래그로 이동.",
         "preview.zoom_in": "미리보기 확대 (최대 8x).",
         "preview.zoom_out": "미리보기 축소.",
+        "preview.audio_mute": "미리보기 오디오 음소거를 전환합니다.",
+        "preview.audio_volume": "미리보기 재생 볼륨을 조절합니다 (내보내기 오디오에는 영향 없음).",
+        "preview.audio_none": "원본 영상에 오디오 트랙이 없습니다.",
         "relock.apply": "선택한 인물 박스 또는 수동 지점을 현재 프레임에 고정하고 앞뒤 프레임을 부드럽게 보간합니다.",
     },
 }

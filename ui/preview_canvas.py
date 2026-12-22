@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 
+import cv2
 import numpy as np
 from PySide6.QtCore import QPointF, QRectF, QTimer, Qt, Signal
 from PySide6.QtGui import QColor, QImage, QMouseEvent, QPainter, QPen, QPixmap, QWheelEvent
@@ -13,6 +14,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QPushButton,
+    QSlider,
     QVBoxLayout,
     QWidget,
 )
@@ -24,9 +26,11 @@ from core.color_grade import (
     pick_white_balance,
     sample_patch_rgb,
 )
-from core.transform import TransformParams, transform_frame
+from core.transform import TransformParams, compute_clamped_affine
 from core.watermark import WatermarkConfig, WatermarkRenderer
 from ui.i18n import tip, tr
+
+_HAS_BGR888 = hasattr(QImage.Format, "Format_BGR888")
 
 
 class _CanvasDisplay(QWidget):
@@ -85,6 +89,21 @@ class _CanvasDisplay(QWidget):
         self._preview_w = w
         self._preview_h = h
         qimg = QImage(rgb_img.data, w, h, w * 3, QImage.Format.Format_RGB888).copy()
+        self._pixmap = QPixmap.fromImage(qimg)
+        self._draw_rect = self._compute_draw_rect()
+        self.update()
+
+    def set_preview_bgr(self, bgr_img: np.ndarray) -> None:
+        """Display BGR uint8 frame directly via Format_BGR888 to avoid channel-swap copies."""
+        bgr_c = bgr_img if bgr_img.flags["C_CONTIGUOUS"] else np.ascontiguousarray(bgr_img)
+        h, w = bgr_c.shape[:2]
+        self._preview_w = w
+        self._preview_h = h
+        if _HAS_BGR888:
+            qimg = QImage(bgr_c.data, w, h, w * 3, QImage.Format.Format_BGR888).copy()
+        else:
+            rgb = np.ascontiguousarray(bgr_c[:, :, ::-1])
+            qimg = QImage(rgb.data, w, h, w * 3, QImage.Format.Format_RGB888).copy()
         self._pixmap = QPixmap.fromImage(qimg)
         self._draw_rect = self._compute_draw_rect()
         self.update()
@@ -430,6 +449,8 @@ class PreviewCanvas(QWidget):
     compare_changed = Signal(bool)
     wb_patch_size_changed = Signal(int)
     high_res_needed_changed = Signal(bool)
+    mute_toggled = Signal(bool)
+    volume_changed = Signal(float)  # normalized 0.0 .. 1.0
 
     def __init__(self, proxy_max_dim: int = 720, parent=None) -> None:
         super().__init__(parent)
@@ -440,6 +461,9 @@ class PreviewCanvas(QWidget):
         self._compare_hold = False
         self._compare_toggle = False
         self._last_high_res_needed = False
+        self._audio_available = True
+        self._last_wm_draggable: bool | None = None
+        self._last_info_text: str = ""
 
         self._toast_timer = QTimer(self)
         self._toast_timer.setSingleShot(True)
@@ -504,6 +528,20 @@ class PreviewCanvas(QWidget):
         self.btn_zoom_in.clicked.connect(lambda: self.display.set_view_zoom(self.display.view_zoom * 1.25))
         bl.addWidget(self.btn_zoom_in)
 
+        # Compact preview audio controls: mute toggle + volume slider
+        self.btn_mute = QPushButton("🔊")
+        self.btn_mute.setCheckable(True)
+        self.btn_mute.setFixedWidth(32)
+        self.btn_mute.toggled.connect(self._on_mute_toggled)
+        bl.addWidget(self.btn_mute)
+
+        self.sl_volume = QSlider(Qt.Orientation.Horizontal)
+        self.sl_volume.setRange(0, 100)
+        self.sl_volume.setValue(100)
+        self.sl_volume.setFixedWidth(64)
+        self.sl_volume.valueChanged.connect(self._on_volume_slider_changed)
+        bl.addWidget(self.sl_volume)
+
         bl.addStretch(1)
 
         self.lbl_badge = QLabel()
@@ -544,11 +582,52 @@ class PreviewCanvas(QWidget):
         self.btn_zoom_out.setToolTip(tip("preview.zoom_out"))
         self.btn_zoom_reset.setToolTip(tip("preview.zoom_reset"))
         self.btn_zoom_in.setToolTip(tip("preview.zoom_in"))
+        self._refresh_audio_controls_ui()
         self.lbl_badge.setText(tr("preview.original_badge"))
         if self._last_ungraded_bgr is None:
-            self.lbl_info.setText(tr("preview.no_video"))
+            self._last_info_text = tr("preview.no_video")
+            self.lbl_info.setText(self._last_info_text)
         self._update_zoom_label(self.display.view_zoom)
         self.display.update()
+
+    def _on_mute_toggled(self, checked: bool) -> None:
+        self._refresh_audio_controls_ui()
+        self.mute_toggled.emit(bool(checked))
+
+    def _on_volume_slider_changed(self, value: int) -> None:
+        self.volume_changed.emit(max(0.0, min(1.0, float(value) / 100.0)))
+
+    def _refresh_audio_controls_ui(self) -> None:
+        if not self._audio_available:
+            self.btn_mute.setText("🔇")
+            self.btn_mute.setToolTip(tip("preview.audio_none"))
+            self.sl_volume.setToolTip(tip("preview.audio_none"))
+            return
+        muted = self.btn_mute.isChecked()
+        self.btn_mute.setText("🔇" if muted else "🔊")
+        self.btn_mute.setToolTip(tip("preview.audio_mute"))
+        self.sl_volume.setToolTip(tip("preview.audio_volume"))
+
+    def set_audio_available(self, has_audio: bool) -> None:
+        self._audio_available = bool(has_audio)
+        self.btn_mute.setEnabled(self._audio_available)
+        self.sl_volume.setEnabled(self._audio_available)
+        self._refresh_audio_controls_ui()
+
+    def set_muted(self, muted: bool) -> None:
+        m = bool(muted)
+        if self.btn_mute.isChecked() != m:
+            self.btn_mute.blockSignals(True)
+            self.btn_mute.setChecked(m)
+            self.btn_mute.blockSignals(False)
+        self._refresh_audio_controls_ui()
+
+    def set_volume(self, volume: float) -> None:
+        v = int(round(max(0.0, min(1.0, float(volume))) * 100.0))
+        if self.sl_volume.value() != v:
+            self.sl_volume.blockSignals(True)
+            self.sl_volume.setValue(v)
+            self.sl_volume.blockSignals(False)
 
     def needs_high_res_preview(self) -> bool:
         """True when zoom > 1.5x or WB Eyedropper is active."""
@@ -675,13 +754,10 @@ class PreviewCanvas(QWidget):
         watermark_cfg: WatermarkConfig,
         frame_state: str = "",
         proxy_max_dim_override: int | None = None,
+        is_playing: bool = False,
     ) -> None:
-        """Render proxy preview using exact core transform, grade, and watermark pipelines."""
+        """Render proxy preview using exact full-space affine geometry for zero-jump proxy switching."""
         sh, sw = source_bgr.shape[:2]
-        sx = sw / float(max(1, src_full_w))
-        sy = sh / float(max(1, src_full_h))
-        proxy_center = (center_full_xy[0] * sx, center_full_xy[1] * sy)
-
         eff_max_dim = (
             int(proxy_max_dim_override)
             if proxy_max_dim_override is not None
@@ -706,7 +782,26 @@ class PreviewCanvas(QWidget):
             headroom_y=transform_params.headroom_y,
             interpolation=transform_params.interpolation,
         )
-        ungraded = transform_frame(source_bgr, proxy_center, proxy_tp)
+        # Compute affine in full-source pixel space and map exact pixel centers into proxy space
+        # so 960px playback / 1280px pause / 1920px hi-res proxies align with zero jump or flicker.
+        m_full, _ = compute_clamped_affine(
+            int(max(3, src_full_w)), int(max(3, src_full_h)), center_full_xy, proxy_tp
+        )
+        rx = float(src_full_w) / float(max(1, sw))
+        ry = float(src_full_h) / float(max(1, sh))
+        m_proxy = m_full.copy()
+        m_proxy[:, 0] *= rx
+        m_proxy[:, 1] *= ry
+        m_proxy[:, 2] += m_full[:, 0] * (0.5 * (rx - 1.0)) + m_full[:, 1] * (0.5 * (ry - 1.0))
+
+        interp = cv2.INTER_LINEAR if is_playing else proxy_tp.interpolation
+        ungraded = cv2.warpAffine(
+            source_bgr,
+            m_proxy,
+            (prev_w, prev_h),
+            flags=interp,
+            borderMode=cv2.BORDER_REFLECT_101,
+        )
         self._last_ungraded_bgr = ungraded
 
         if self.bypass_grade:
@@ -716,15 +811,16 @@ class PreviewCanvas(QWidget):
         # Cache pre-watermark frame so the histogram reflects grading without logo spikes
         self._last_graded_bgr = graded
 
-        self.display.set_watermark_draggable(
-            bool(watermark_cfg.enabled and watermark_cfg.mode != "none")
-        )
+        wm_drag = bool(watermark_cfg.enabled and watermark_cfg.mode != "none")
+        if self._last_wm_draggable is not wm_drag:
+            self._last_wm_draggable = wm_drag
+            self.display.set_watermark_draggable(wm_drag)
         if watermark_cfg.enabled:
             graded = self._wm_renderer.apply(graded, watermark_cfg)
 
-        rgb = np.ascontiguousarray(graded[:, :, ::-1])
-        self.display.set_preview_image(rgb)
+        self.display.set_preview_bgr(graded)
         state_txt = f" | {frame_state}" if frame_state else ""
-        self.lbl_info.setText(
-            f"Export: {out_w}x{out_h}  |  Preview: {prev_w}x{prev_h}{state_txt}"
-        )
+        info_txt = f"Export: {out_w}x{out_h}  |  Preview: {prev_w}x{prev_h}{state_txt}"
+        if info_txt != self._last_info_text:
+            self._last_info_text = info_txt
+            self.lbl_info.setText(info_txt)

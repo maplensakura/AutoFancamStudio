@@ -27,10 +27,12 @@ hiddenimports = [
     "core.color_grade",
     "core.watermark",
     "core.exporter",
+    "core.preview_player",
     "ui",
     "ui.i18n",
     "ui.theme",
     "ui.preset_io",
+    "ui.undo_manager",
     "ui.preview_canvas",
     "ui.inspector_panel",
     "ui.timeline_bar",
@@ -38,6 +40,7 @@ hiddenimports = [
     "ui.relock_dialog",
     "ui.workers",
     "ui.main_window",
+    "PySide6.QtMultimedia",
 ]
 
 for pkg in ("av", "cv2", "PIL"):
@@ -80,7 +83,6 @@ excludes = [
     "PySide6.Qt3DInput",
     "PySide6.Qt3DLogic",
     "PySide6.Qt3DExtras",
-    "PySide6.QtMultimedia",
     "PySide6.QtMultimediaWidgets",
     "PySide6.QtCharts",
     "PySide6.QtDataVisualization",

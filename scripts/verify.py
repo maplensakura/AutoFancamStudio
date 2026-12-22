@@ -37,6 +37,7 @@ def main() -> int:
         ("Phase A+B UX Upgrades", ["--test-phase-ab"]),
         ("Phase C+D Color & Smart Export", ["--test-phase-cd"]),
         ("Phase E Aspect Ratios & Custom", ["--test-phase-e"]),
+        ("v3.1 Real-Time Preview & Undo/Redo", ["--test-v31"]),
     ]
     if args.full:
         suites.append(("Full End-to-End Self-Test", ["--self-test"]))

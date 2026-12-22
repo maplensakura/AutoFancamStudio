@@ -208,6 +208,7 @@ class PrecisionSliderRow(QWidget):
     """Synchronized label + horizontal QSlider + QDoubleSpinBox with double-click reset."""
 
     value_changed = Signal(float)
+    editing_finished = Signal()
 
     def __init__(
         self,
@@ -226,6 +227,7 @@ class PrecisionSliderRow(QWidget):
         self.default = float(default)
         self.step = float(step)
         self._scale = int(round(1.0 / max(1e-6, self.step)))
+        self._is_dragging = False
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 2, 0, 2)
@@ -235,7 +237,7 @@ class PrecisionSliderRow(QWidget):
         top.setContentsMargins(0, 0, 0, 0)
         self.lbl = QLabel(title)
         self.lbl.setToolTip(format_rich_tooltip(tr("slider.double_click_reset")))
-        self.lbl.mouseDoubleClickEvent = lambda _e: self.set_value(self.default, emit=True)  # type: ignore[method-assign]
+        self.lbl.mouseDoubleClickEvent = lambda _e: self._on_label_double_click()  # type: ignore[method-assign]
         top.addWidget(self.lbl, 1)
 
         self.spin = QDoubleSpinBox()
@@ -258,7 +260,24 @@ class PrecisionSliderRow(QWidget):
         layout.addWidget(self.slider)
 
         self.slider.valueChanged.connect(self._on_slider_changed)
+        self.slider.sliderPressed.connect(self._on_slider_pressed)
+        self.slider.sliderReleased.connect(self._on_slider_released)
         self.spin.valueChanged.connect(self._on_spin_changed)
+        self.spin.editingFinished.connect(self.editing_finished)
+
+    def _on_label_double_click(self) -> None:
+        self.set_value(self.default, emit=True)
+        self.editing_finished.emit()
+
+    def _on_slider_pressed(self) -> None:
+        self._is_dragging = True
+
+    def _on_slider_released(self) -> None:
+        self._is_dragging = False
+        self.editing_finished.emit()
+
+    def is_dragging(self) -> bool:
+        return self._is_dragging
 
     def _on_slider_changed(self, iv: int) -> None:
         val = iv / float(self._scale)
@@ -318,6 +337,8 @@ class InspectorPanel(QFrame):
     custom_resolution_changed = Signal(int, int)
     custom_ratio_apply_requested = Signal(float, float)
     custom_match_source_requested = Signal()
+    edit_committed = Signal(str)
+    edit_debounced = Signal(str)
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
@@ -343,9 +364,24 @@ class InspectorPanel(QFrame):
         self._applying_recommendation: bool = False
         self._wm_corner_buttons: dict[str, QPushButton] = {}
         self._quick_preset_buttons: dict[str, QPushButton] = {}
+        self._all_sliders: list[PrecisionSliderRow] = []
 
         self._build_ui()
+        self._wire_undo_signals()
         self.retranslate_ui()
+
+    def _wire_undo_signals(self) -> None:
+        self._all_sliders = list(self.findChildren(PrecisionSliderRow))
+        for sl in self._all_sliders:
+            sl.editing_finished.connect(lambda: self.edit_committed.emit("slider"))
+            sl.value_changed.connect(self._on_any_slider_value_changed)
+
+    def _on_any_slider_value_changed(self, _v: float) -> None:
+        if not self.has_active_slider_drag():
+            self.edit_debounced.emit("slider")
+
+    def has_active_slider_drag(self) -> bool:
+        return any(s.is_dragging() for s in self._all_sliders)
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
@@ -508,6 +544,9 @@ class InspectorPanel(QFrame):
         self.combo_anchor_mode.addItem("", ANCHOR_BBOX_CENTER)
         self.combo_anchor_mode.currentIndexChanged.connect(lambda _i: self.smoothing_changed.emit())
         anchor_row.addWidget(self.lbl_anchor_mode)
+        self.combo_anchor_mode.currentIndexChanged.connect(
+            lambda _i: self.edit_committed.emit("anchor_mode")
+        )
         anchor_row.addWidget(self.combo_anchor_mode, 1)
         ll.addLayout(anchor_row)
 
@@ -738,6 +777,7 @@ class InspectorPanel(QFrame):
 
         self.chk_wm_enabled = QCheckBox()
         self.chk_wm_enabled.toggled.connect(lambda _c: self.watermark_changed.emit())
+        self.chk_wm_enabled.toggled.connect(lambda _c: self.edit_committed.emit("wm_enabled"))
         lay.addWidget(self.chk_wm_enabled)
 
         self.gb_logo = QGroupBox()
@@ -771,6 +811,7 @@ class InspectorPanel(QFrame):
         self.chk_wm_shadow = QCheckBox()
         self.chk_wm_shadow.setChecked(True)
         self.chk_wm_shadow.toggled.connect(lambda _c: self.watermark_changed.emit())
+        self.chk_wm_shadow.toggled.connect(lambda _c: self.edit_committed.emit("wm_shadow"))
         color_row.addWidget(self.btn_wm_color)
         color_row.addWidget(self.chk_wm_shadow)
         txl.addLayout(color_row)
@@ -1048,6 +1089,7 @@ class InspectorPanel(QFrame):
             self.chk_wm_enabled.setChecked(True)
             self.chk_wm_enabled.blockSignals(False)
         self.watermark_changed.emit()
+        self.edit_debounced.emit("wm_text")
 
     def _on_load_png(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
@@ -1057,13 +1099,17 @@ class InspectorPanel(QFrame):
             return
         self._image_path = path
         self.lbl_png_path.setText(Path(path).name)
+        self.chk_wm_enabled.blockSignals(True)
         self.chk_wm_enabled.setChecked(True)
+        self.chk_wm_enabled.blockSignals(False)
         self.watermark_changed.emit()
+        self.edit_committed.emit("wm_load_png")
 
     def _on_clear_png(self) -> None:
         self._image_path = None
         self.lbl_png_path.setText(tr("wm.no_png"))
         self.watermark_changed.emit()
+        self.edit_committed.emit("wm_clear_png")
 
     def _on_pick_text_color(self) -> None:
         r, g, b = self._text_color
@@ -1071,6 +1117,7 @@ class InspectorPanel(QFrame):
         if col.isValid():
             self._text_color = (col.red(), col.green(), col.blue())
             self.watermark_changed.emit()
+            self.edit_committed.emit("wm_text_color")
 
     def _update_wm_pos_label(self) -> None:
         if self._wm_position == "custom":
@@ -1086,6 +1133,7 @@ class InspectorPanel(QFrame):
         self._wm_position = corner
         self._update_wm_pos_label()
         self.watermark_changed.emit()
+        self.edit_committed.emit("wm_corner")
 
     def set_custom_watermark_pos(self, nx: float, ny: float) -> None:
         self._wm_position = "custom"
@@ -1093,6 +1141,7 @@ class InspectorPanel(QFrame):
         self._wm_custom_y = max(0.0, min(1.0, float(ny)))
         self._update_wm_pos_label()
         self.watermark_changed.emit()
+        self.edit_debounced.emit("wm_drag")
 
     def set_eyedropper_checked(self, active: bool) -> None:
         if self.btn_wb_eyedropper.isChecked() != active:
@@ -1172,12 +1221,14 @@ class InspectorPanel(QFrame):
         self._load_active_slice_sliders()
         self._refresh_slice_buttons()
         self.color_changed.emit()
+        self.edit_committed.emit("reset_slice")
 
     def _reset_all_slices(self) -> None:
         self._color_slices = default_color_slices()
         self._load_active_slice_sliders()
         self._refresh_slice_buttons()
         self.color_changed.emit()
+        self.edit_committed.emit("reset_all_slices")
 
     def _refresh_lut_info(self) -> None:
         if self._lut_path:
@@ -1214,12 +1265,14 @@ class InspectorPanel(QFrame):
         self._lut_size = int(cube.size)
         self._refresh_lut_info()
         self.color_changed.emit()
+        self.edit_committed.emit("load_lut")
 
     def _on_clear_lut(self) -> None:
         self._lut_path = None
         self._lut_size = None
         self._refresh_lut_info()
         self.color_changed.emit()
+        self.edit_committed.emit("clear_lut")
 
     def _update_lock_deadzone_tag(self, pct: float) -> None:
         if pct <= 8.0:
@@ -1251,6 +1304,7 @@ class InspectorPanel(QFrame):
     def _on_stabilization_toggled(self, _checked: bool) -> None:
         self._sync_stabilization_enabled()
         self.smoothing_changed.emit()
+        self.edit_committed.emit("stabilization_toggle")
 
     def _on_lock_deadzone_changed(self, val: float) -> None:
         self._update_lock_deadzone_tag(val)
@@ -1330,6 +1384,7 @@ class InspectorPanel(QFrame):
 
     def _on_swap_wh(self) -> None:
         self.set_custom_resolution(self.spin_custom_h.value(), self.spin_custom_w.value(), emit=True)
+        self.edit_committed.emit("swap_wh")
 
     def set_vertical_clamp_hint(
         self,
@@ -1363,6 +1418,7 @@ class InspectorPanel(QFrame):
         self.set_stabilization_config(default_handheld_stabilization_config(), emit=False)
         self.framing_changed.emit()
         self.smoothing_changed.emit()
+        self.edit_committed.emit("reset_framing")
 
     def reset_color(self) -> None:
         for sl in (
@@ -1386,11 +1442,13 @@ class InspectorPanel(QFrame):
         self.sl_lut_intensity.set_value(100.0, emit=False)
         self._refresh_lut_info()
         self.color_changed.emit()
+        self.edit_committed.emit("reset_color")
 
     def set_white_balance(self, temperature: float, tint: float) -> None:
         self.sl_temp.set_value(temperature, emit=False)
         self.sl_tint.set_value(tint, emit=False)
         self.color_changed.emit()
+        self.edit_committed.emit("wb_pick")
 
     def get_color_params(self) -> ColorGradeParams:
         return ColorGradeParams(
@@ -1517,6 +1575,8 @@ class InspectorPanel(QFrame):
             self._export_user_customized = True
         self._refresh_export_ui()
         self.export_changed.emit()
+        if not self._applying_recommendation and not self.has_active_slider_drag():
+            self.edit_debounced.emit("export")
 
     def mark_export_customized(self, customized: bool = True) -> None:
         """Flag export profile as user-customized so auto recommendations won't overwrite it."""
@@ -1685,6 +1745,8 @@ class InspectorPanel(QFrame):
             self.export_resolution_requested.emit(spec.target_aspect, w, h)
         self._refresh_export_ui()
         self.export_changed.emit()
+        if not self._applying_recommendation:
+            self.edit_committed.emit("quick_export_preset")
 
     def get_export_codec(self) -> ExportCodec:
         try:

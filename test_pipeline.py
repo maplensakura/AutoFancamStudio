@@ -1817,6 +1817,286 @@ def run_phase_e_tests() -> None:
     )
 
 
+def run_v31_tests() -> None:
+    """Verify v3.1 master clock/frame-drop, preview stream, audio fallback, proxy alignment, and Undo/Redo."""
+    import collections
+    import os
+    import tempfile
+
+    from core.color_grade import ColorSliceAdjustment, write_cube_lut
+    from core.preview_player import (
+        PlaybackClock,
+        PreviewAudioPlayer,
+        PreviewVideoStream,
+        clear_decode_mode_cache,
+        get_cached_decode_mode,
+    )
+    from core.video_io import VideoFrameData
+    from ui.undo_manager import StudioUndoManager
+
+    print("\n[v3.1] Running real-time clock, preview stream, audio fallback, alignment & Undo/Redo tests...")
+
+    # 1) PlaybackClock monotonic audio priority + wall-clock fallback
+    fake_t = [100.0]
+    clk = PlaybackClock(start_pts=2.0, wall_clock_fn=lambda: fake_t[0])
+    clk.start(2.0)
+    assert abs(clk.current_pts() - 2.0) < 1e-6
+    assert not clk.is_audio_master
+    fake_t[0] = 100.25
+    assert abs(clk.current_pts() - 2.25) < 1e-6
+    # Audio takes over as master clock
+    clk.update_audio_elapsed(0.30)
+    assert clk.is_audio_master
+    assert abs(clk.current_pts() - 2.30) < 1e-6
+    # Audio jitter backwards never regresses clock
+    clk.update_audio_elapsed(0.295)
+    assert clk.current_pts() >= 2.30 - 1e-6
+    # Audio stops -> smoothly re-anchors wall clock
+    fake_t[0] = 101.0
+    clk.update_audio_elapsed(None)
+    assert not clk.is_audio_master
+    assert abs(clk.current_pts() - 2.30) < 1e-6
+    fake_t[0] = 101.20
+    assert abs(clk.current_pts() - 2.50) < 1e-6
+
+    # 2) Frame-dropping decision logic for slow 60fps consumer (45ms ticks -> 1.0x speed)
+    fps = 60.0
+    q: collections.deque[VideoFrameData] = collections.deque(
+        VideoFrameData(index=i, pts=i / fps, dts=None, bgr=None) for i in range(180)
+    )
+    # Before first frame is due
+    sel, drop = PlaybackClock.select_frame_from_queue(q, fps, now_pts=-0.05)
+    assert sel is None and drop == 0
+    total_dropped = 0
+    last_pts = -1.0
+    for step in range(1, 21):
+        now_pts = step * 0.045  # 45ms render tick on 60fps stream
+        sel, drop = PlaybackClock.select_frame_from_queue(q, fps, now_pts=now_pts)
+        assert sel is not None, f"Expected frame at {now_pts:.3f}s"
+        total_dropped += drop
+        last_pts = sel.pts
+        assert abs(sel.pts - now_pts) <= (1.0 / fps + 1e-3), (
+            f"Selected frame PTS {sel.pts:.4f}s drifted from clock {now_pts:.4f}s"
+        )
+    assert total_dropped >= 25, f"Expected stale frames dropped under slow consumer, got {total_dropped}"
+    assert abs(last_pts - 0.90) <= 0.025, f"Clock did not maintain 1.0x speed: last_pts={last_pts:.3f}"
+
+    # 3) StudioUndoManager unit tests (60-step cap, dedup, redo branch clear, trajectory diff)
+    um = StudioUndoManager(max_steps=60)
+    base = StudioPreset().to_dict()
+    um.reset(base)
+    assert not um.can_undo() and not um.can_redo()
+    assert um.push(base, "noop") is False  # identical snapshot deduplicated
+    for i in range(1, 75):
+        s = dict(base)
+        s["zoom"] = 1.0 + i * 0.01
+        assert um.push(s, f"z{i}") is True
+    assert um.undo_count() == 60, f"Expected 60 undo steps max, got {um.undo_count()}"
+    cur = um.current_state()
+    assert cur is not None and abs(cur["zoom"] - 1.74) < 1e-6
+    u1 = um.undo()
+    assert u1 is not None and abs(u1["zoom"] - 1.73) < 1e-6
+    assert um.can_redo() and um.redo_count() == 1
+    # Branching clears redo
+    s_branch = dict(u1)
+    s_branch["rotation_deg"] = 2.0
+    assert um.push(s_branch, "branch") is True
+    assert not um.can_redo()
+    # Trajectory recompute discrimination
+    s_color_only = dict(s_branch)
+    s_color_only["color"] = dict(s_branch["color"], exposure=0.5)
+    assert StudioUndoManager.needs_trajectory_recompute(s_branch, s_color_only) is False
+    assert StudioUndoManager.needs_trajectory_recompute(s_branch, base) is True
+
+    # 4) PreviewVideoStream + PreviewAudioPlayer (headless safe fallback)
+    ffmpeg_path = find_ffmpeg()
+    assert ffmpeg_path is not None, "FFmpeg required for v3.1 stream tests"
+    clear_decode_mode_cache()
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_dir = Path(tmp)
+        vid = _generate_synthetic_video(tmp_dir / "v31_src.mp4", ffmpeg_path)
+        meta = VideoReader.probe(vid)
+        assert meta.has_audio is True
+
+        stream = PreviewVideoStream(
+            path=str(vid),
+            meta=meta,
+            start_time=1.0,
+            proxy_max_dim=960,
+            buffer_size=12,
+        )
+        assert stream.start() is True
+        # Wait briefly for producer to decode initial frames
+        deadline = time.perf_counter() + 4.0
+        while stream.buffered_count() < 2 and time.perf_counter() < deadline:
+            time.sleep(0.02)
+        assert stream.buffered_count() >= 1, "PreviewVideoStream produced no frames"
+        fdata, _ = stream.pop_for_time(1.10)
+        assert fdata is not None and fdata.bgr is not None
+        assert max(fdata.bgr.shape[0], fdata.bgr.shape[1]) == 960, (
+            f"Expected 960px proxy, got {fdata.bgr.shape[:2]}"
+        )
+        assert fdata.pts >= 0.99
+        pw, ph = stream.proxy_size
+        assert get_cached_decode_mode(str(vid), pw, ph) is not None
+        stream.close()
+        assert stream.buffered_count() == 0
+
+        # Headless Qt UI integration: Audio fallback, proxy alignment, Undo/Redo
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtWidgets import QApplication
+        from ui.main_window import MainWindow
+
+        app = QApplication.instance() or QApplication([])
+
+        audio_player = PreviewAudioPlayer()
+        assert audio_player.start(str(vid), 0.5, has_audio=True) is False  # offscreen safe degradation
+        assert audio_player.start(str(vid), 0.0, has_audio=False) is False
+        audio_player.set_muted(True)
+        audio_player.set_volume(0.35)
+        audio_player.pump()
+        assert audio_player.elapsed_sec() is None
+        audio_player.stop()
+
+        win = MainWindow()
+        try:
+            win.load_video(str(vid), auto_open_picker=False)
+            assert win.preview.btn_mute.isEnabled() is True
+            win.preview.btn_mute.setChecked(True)
+            assert win._audio_player.is_muted is True
+            win.preview.sl_volume.setValue(42)
+            assert abs(win._audio_player.volume - 0.42) < 1e-3
+
+            # Sub-pixel alignment across 960 / 1280 / 1920 proxy sources
+            with VideoReader(vid) as vr:
+                f_hi = vr.read_frame_at_time(0.5, proxy_max_dim=1920)
+            assert f_hi is not None and f_hi.bgr is not None
+            f_1280 = cv2.resize(f_hi.bgr, (1280, 720), interpolation=cv2.INTER_AREA)
+            f_960 = cv2.resize(f_hi.bgr, (960, 540), interpolation=cv2.INTER_AREA)
+            tp_align = TransformParams.from_aspect("9:16", zoom=1.25, rotation_deg=3.5, headroom_y=0.05)
+            wm_off = WatermarkConfig(enabled=False)
+            cg_off = ColorGradeParams()
+            renders = []
+            for src_img, playing in ((f_960, True), (f_1280, False), (f_hi.bgr, False)):
+                win.preview.render_frame(
+                    source_bgr=src_img,
+                    src_full_w=meta.width,
+                    src_full_h=meta.height,
+                    center_full_xy=(meta.width * 0.52, meta.height * 0.48),
+                    transform_params=tp_align,
+                    grade_params=cg_off,
+                    watermark_cfg=wm_off,
+                    proxy_max_dim_override=720,
+                    is_playing=playing,
+                )
+                assert win.preview.last_graded_bgr is not None
+                renders.append(win.preview.last_graded_bgr.copy())
+            diff_960_1280 = float(np.mean(np.abs(renders[0].astype(np.float32) - renders[1].astype(np.float32))))
+            diff_1280_1920 = float(np.mean(np.abs(renders[1].astype(np.float32) - renders[2].astype(np.float32))))
+            assert diff_960_1280 < 3.5 and diff_1280_1920 < 3.0, (
+                f"Proxy alignment drift too high: 960vs1280={diff_960_1280:.2f}, 1280vs1920={diff_1280_1920:.2f}"
+            )
+
+            # Undo / Redo: slider drag coalescing -> multiple value changes commit exactly 1 step
+            win._undo_mgr.reset(win.get_current_preset().to_dict())
+            win._refresh_undo_buttons()
+            assert not win.btn_undo.isEnabled() and not win.btn_redo.isEnabled()
+
+            sl_exp = win.inspector.sl_exposure
+            sl_exp.slider.sliderPressed.emit()
+            for v in (10, 20, 35, 50):  # 0.50 .. 2.50 EV? step=0.05 -> 2.50 max
+                sl_exp.slider.setValue(v)
+            sl_exp.slider.sliderReleased.emit()
+            app.processEvents()
+            assert win._undo_mgr.undo_count() == 1, (
+                f"Expected 1 coalesced step for slider drag, got {win._undo_mgr.undo_count()}"
+            )
+            assert abs(win.inspector.sl_exposure.value() - 2.5) < 1e-3
+
+            # Aspect Ratio / Custom resolution + Color Slice + .cube LUT + WB Pick
+            idx_23 = win.combo_aspect.findData("2:3")
+            win.combo_aspect.setCurrentIndex(idx_23)
+            win.inspector._color_slices["skin"] = ColorSliceAdjustment(hue=4.0, saturation=-10.0, luminance=5.0)
+            win.inspector.edit_committed.emit("slice_test")
+
+            cube_path = tmp_dir / "test_v31.cube"
+            write_cube_lut(
+                np.stack(
+                    np.meshgrid(
+                        np.linspace(0, 1, 17, dtype=np.float32),
+                        np.linspace(0, 1, 17, dtype=np.float32),
+                        np.linspace(0, 1, 17, dtype=np.float32),
+                        indexing="ij",
+                    )[::-1],
+                    axis=-1,
+                ),
+                cube_path,
+            )
+            win.inspector._lut_path = str(cube_path)
+            win.inspector._lut_size = 17
+            win.inspector.edit_committed.emit("load_lut")
+            win.inspector.set_white_balance(12.0, -4.0)
+            win.inspector.sl_zoom.set_value(1.4, emit=False)
+            win.inspector.sl_zoom.editing_finished.emit()
+            app.processEvents()
+
+            saved_zoom = win.inspector.sl_zoom.value()
+            saved_temp = win.inspector.sl_temp.value()
+            saved_lut = win.inspector.get_color_params().lut_path
+            assert abs(saved_zoom - 1.4) < 1e-3 and abs(saved_temp - 12.0) < 1e-3 and saved_lut == str(cube_path)
+            assert win.btn_undo.isEnabled()
+
+            # Accidental Reset Color -> Undo MUST recover exposure, slices, LUT, and WB completely!
+            win.inspector.reset_color()
+            assert abs(win.inspector.sl_exposure.value()) < 1e-6
+            assert win.inspector.get_color_params().lut_path is None
+            assert win.undo() is True
+            assert abs(win.inspector.sl_exposure.value() - 2.5) < 1e-3
+            assert abs(win.inspector.sl_temp.value() - 12.0) < 1e-3
+            assert win.inspector.get_color_params().lut_path == str(cube_path)
+            assert abs(win.inspector.get_color_params().slices["skin"].hue - 4.0) < 1e-3
+            assert win.btn_redo.isEnabled()
+
+            # Accidental Reset Framing -> Undo recovers zoom!
+            win.inspector.reset_framing()
+            assert abs(win.inspector.sl_zoom.value() - 1.0) < 1e-3
+            assert win.undo() is True
+            assert abs(win.inspector.sl_zoom.value() - 1.4) < 1e-3
+
+            # Redo re-applies Reset Framing
+            assert win.redo() is True
+            assert abs(win.inspector.sl_zoom.value() - 1.0) < 1e-3
+            assert win.undo() is True
+            assert abs(win.inspector.sl_zoom.value() - 1.4) < 1e-3
+
+            # Apply Preset -> Undo restores previous state
+            preset_new = StudioPreset(aspect_ratio="16:9", output_width=1920, output_height=1080, zoom=1.8)
+            win.apply_preset(preset_new, record_undo=True)
+            assert win.combo_aspect.currentData() == "16:9"
+            assert win.undo() is True
+            assert win.combo_aspect.currentData() == "2:3"
+            assert abs(win.inspector.sl_zoom.value() - 1.4) < 1e-3
+
+            # Playback start/stop smoke in offscreen mode (no hang, clean close)
+            win._start_playback()
+            assert win._is_playing is True
+            win._on_play_tick()
+            win._stop_playback()
+            assert win._is_playing is False and win._play_stream is None
+        finally:
+            if win._probe_worker is not None:
+                win._probe_worker.wait(5000)
+            win.close()
+            app.processEvents()
+
+    print(
+        f"    OK [v3.1]: clock/frame-drop (dropped={total_dropped}, last_pts={last_pts:.2f}s), "
+        f"960px stream cache, audio offscreen fallback, proxy align "
+        f"(960/1280={diff_960_1280:.2f}, 1280/1920={diff_1280_1920:.2f}), "
+        f"60-step Undo/Redo + Reset recovery passed."
+    )
+
+
 def run_self_test() -> int:
     print("\n[1/7] Checking environment & core imports...")
     rep = print_environment_report(get_environment_report(probe_hw=True))
@@ -2325,6 +2605,7 @@ def run_self_test() -> int:
     run_phase_ab_tests()
     run_phase_cd_tests()
     run_phase_e_tests()
+    run_v31_tests()
     exporter = VideoExporter(ffmpeg_path=ffmpeg_path)
     export_transform = TransformParams.from_aspect(
         "9:16", zoom=1.10, rotation_deg=8.5, headroom_y=0.08
@@ -2703,6 +2984,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Run Phase E tests (2:3, 3:2, Custom mod-2 aspect ratios, Smart Export, FFmpeg exports & UI)",
     )
+    p.add_argument(
+        "--test-v31",
+        action="store_true",
+        help="Run v3.1 tests (real-time clock/frame-drop, preview stream, audio fallback, proxy align & Undo/Redo)",
+    )
     p.add_argument("--video", type=str, help="Input video path")
     p.add_argument("--output", type=str, help="Output video path")
     p.add_argument("--samples", type=int, default=12, help="Number of keyframes (5-20, default 12)")
@@ -2778,6 +3064,10 @@ def main() -> int:
     if args.test_phase_e:
         run_phase_e_tests()
         print("\nPHASE E TESTS PASSED.")
+        return 0
+    if args.test_v31:
+        run_v31_tests()
+        print("\nV3.1 TESTS PASSED.")
         return 0
     if args.self_test:
         return run_self_test()

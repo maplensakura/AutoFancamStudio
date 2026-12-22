@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+import bisect
+import time
 from pathlib import Path
-from typing import Iterator
 
 import numpy as np
 from PySide6.QtCore import QTimer, Qt
-from PySide6.QtGui import QDragEnterEvent, QDropEvent, QIcon, QKeyEvent
+from PySide6.QtGui import QDragEnterEvent, QDropEvent, QIcon, QKeyEvent, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
@@ -66,7 +67,8 @@ from core.transform import (
     format_aspect_ratio_label,
     snap_even_dimension,
 )
-from core.video_io import VideoFrameData, VideoMetadata, VideoReader
+from core.video_io import VideoMetadata, VideoReader
+from core.preview_player import PlaybackClock, PreviewAudioPlayer, PreviewVideoStream
 from ui.i18n import (
     SUPPORTED_LANGUAGES,
     get_language,
@@ -81,6 +83,7 @@ from ui.preview_canvas import PreviewCanvas
 from ui.relock_dialog import ReLockDialog
 from ui.target_picker_dialog import TargetPickerDialog
 from ui.timeline_bar import TimelineBar
+from ui.undo_manager import StudioUndoManager
 from ui.workers import EncoderProbeWorker, ExportWorker, KeyframeExtractWorker
 
 _VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".avi", ".webm", ".m4v", ".ts", ".mts"}
@@ -106,7 +109,10 @@ class MainWindow(QMainWindow):
         self.detector: YOLOPersonDetector | None = None
 
         self._proxy_reader: VideoReader | None = None
-        self._play_iter: Iterator[VideoFrameData] | None = None
+        self._play_stream: PreviewVideoStream | None = None
+        self._audio_player = PreviewAudioPlayer(self)
+        self._playback_clock = PlaybackClock()
+        self._last_played_frame: tuple[int, float, np.ndarray] | None = None
         self._frame_cache: OrderedDict[int, tuple[float, np.ndarray]] = OrderedDict()
         self._hires_cache: tuple[int, float, np.ndarray] | None = None
         self._cache_limit = 96
@@ -117,10 +123,17 @@ class MainWindow(QMainWindow):
         self._export_worker: ExportWorker | None = None
         self._probe_worker: EncoderProbeWorker | None = None
         self._encoder_caps: dict[str, bool] | None = None
-        self._hist_tick_counter: int = 0
+        self._last_hist_update_t: float = 0.0
         self._applying_rec_res: bool = False
 
+        self._undo_mgr = StudioUndoManager(max_steps=60)
+        self._restoring_undo: bool = False
+        self._undo_debounce_timer = QTimer(self)
+        self._undo_debounce_timer.setSingleShot(True)
+        self._undo_debounce_timer.timeout.connect(lambda: self._commit_undo_snapshot("edit"))
+
         self._play_timer = QTimer(self)
+        self._play_timer.setTimerType(Qt.TimerType.PreciseTimer)
         self._play_timer.timeout.connect(self._on_play_tick)
 
         self._scrub_timer = QTimer(self)
@@ -137,6 +150,8 @@ class MainWindow(QMainWindow):
         self._populate_resolutions("9:16")
         self.retranslate_ui()
         self._sync_export_context()
+        self._undo_mgr.reset(self.get_current_preset().to_dict())
+        self._refresh_undo_buttons()
         self._start_encoder_probe()
 
         if initial_video:
@@ -204,9 +219,17 @@ class MainWindow(QMainWindow):
 
         self.btn_save_preset = QPushButton()
         self.btn_load_preset = QPushButton()
+        self.btn_undo = QPushButton("↶")
+        self.btn_undo.setFixedWidth(32)
+        self.btn_undo.setEnabled(False)
+        self.btn_redo = QPushButton("↷")
+        self.btn_redo.setFixedWidth(32)
+        self.btn_redo.setEnabled(False)
         self.btn_about = QPushButton()
         tl.addWidget(self.btn_save_preset)
         tl.addWidget(self.btn_load_preset)
+        tl.addWidget(self.btn_undo)
+        tl.addWidget(self.btn_redo)
         tl.addWidget(self.btn_about)
 
         self.lbl_language = QLabel()
@@ -293,10 +316,23 @@ class MainWindow(QMainWindow):
         self.spin_custom_h.valueChanged.connect(self._on_manual_res_changed)
         self.btn_save_preset.clicked.connect(self._on_save_preset)
         self.btn_load_preset.clicked.connect(self._on_load_preset)
+        self.btn_undo.clicked.connect(self.undo)
+        self.btn_redo.clicked.connect(self.redo)
         self.btn_about.clicked.connect(self._on_about_clicked)
         self.combo_language.currentIndexChanged.connect(self._on_language_changed)
         self.btn_export.clicked.connect(self._on_export_clicked)
         self.btn_cancel_export.clicked.connect(self._on_cancel_export)
+
+        # Global Undo / Redo shortcuts (delegating to QLineEdit when typing text)
+        self._sc_undo = QShortcut(QKeySequence("Ctrl+Z"), self)
+        self._sc_undo.setContext(Qt.ShortcutContext.WindowShortcut)
+        self._sc_undo.activated.connect(self._on_shortcut_undo)
+        self._sc_redo_y = QShortcut(QKeySequence("Ctrl+Y"), self)
+        self._sc_redo_y.setContext(Qt.ShortcutContext.WindowShortcut)
+        self._sc_redo_y.activated.connect(self._on_shortcut_redo)
+        self._sc_redo_sz = QShortcut(QKeySequence("Ctrl+Shift+Z"), self)
+        self._sc_redo_sz.setContext(Qt.ShortcutContext.WindowShortcut)
+        self._sc_redo_sz.activated.connect(self._on_shortcut_redo)
 
         # Preview <-> Inspector bindings
         self.preview.eyedropper_mode_changed.connect(self.inspector.set_eyedropper_checked)
@@ -310,6 +346,8 @@ class MainWindow(QMainWindow):
         self.preview.watermark_dragged.connect(self.inspector.set_custom_watermark_pos)
         self.preview.compare_changed.connect(self._on_preview_compare_changed)
         self.preview.high_res_needed_changed.connect(lambda _hi: self._render_current_frame())
+        self.preview.mute_toggled.connect(self._audio_player.set_muted)
+        self.preview.volume_changed.connect(self._audio_player.set_volume)
 
         self.inspector.framing_changed.connect(self._on_framing_changed)
         self.inspector.smoothing_changed.connect(self._on_smoothing_changed)
@@ -321,6 +359,8 @@ class MainWindow(QMainWindow):
         self.inspector.custom_resolution_changed.connect(self._on_inspector_custom_res_changed)
         self.inspector.custom_ratio_apply_requested.connect(self._on_custom_ratio_apply)
         self.inspector.custom_match_source_requested.connect(self._on_custom_match_source)
+        self.inspector.edit_committed.connect(self._commit_undo_snapshot)
+        self.inspector.edit_debounced.connect(self._schedule_undo_snapshot)
         self.combo_export_preset.currentIndexChanged.connect(self._on_top_export_combo_changed)
 
         # Timeline bindings
@@ -390,6 +430,7 @@ class MainWindow(QMainWindow):
         self.btn_save_preset.setToolTip(tip("top.save_preset"))
         self.btn_load_preset.setText(tr("top.load_preset"))
         self.btn_load_preset.setToolTip(tip("top.load_preset"))
+        self._refresh_undo_buttons()
         self.btn_about.setText(tr("top.about"))
 
         self.lbl_language.setText(tr("top.language"))
@@ -472,6 +513,7 @@ class MainWindow(QMainWindow):
         self._close_proxy_reader()
         self._frame_cache.clear()
         self._hires_cache = None
+        self._last_played_frame = None
         self.track_result = None
         self.stabilization_states = []
         self.keyframes = []
@@ -493,6 +535,7 @@ class MainWindow(QMainWindow):
         self._update_window_title()
         self.btn_pick_target.setEnabled(True)
         self.btn_export.setEnabled(False)
+        self.preview.set_audio_available(bool(meta.has_audio))
         self.timeline.set_track_result(None, meta.frame_count_estimate, meta.fps)
         self._refresh_smart_recommendation(apply_now=self.inspector.chk_auto_apply_rec.isChecked())
         self._sync_export_context()
@@ -502,7 +545,9 @@ class MainWindow(QMainWindow):
             self._open_target_picker()
 
     def _close_proxy_reader(self) -> None:
-        self._play_iter = None
+        if self._play_stream is not None:
+            self._play_stream.close()
+            self._play_stream = None
         if self._proxy_reader is not None:
             self._proxy_reader.close()
             self._proxy_reader = None
@@ -544,10 +589,12 @@ class MainWindow(QMainWindow):
     def _on_aspect_changed(self) -> None:
         ar = str(self.combo_aspect.currentData())
         self._populate_resolutions(ar)
-        if not self._applying_rec_res and self.video_meta is not None:
+        if not self._applying_rec_res and not self._restoring_undo and self.video_meta is not None:
             self._refresh_smart_recommendation(apply_now=False)
             self.inspector.mark_export_customized(True)
         self._on_framing_changed()
+        if not self._applying_rec_res and not self._restoring_undo:
+            self._commit_undo_snapshot("aspect_ratio")
 
     def _on_res_changed(self) -> None:
         data = self.combo_res.currentData()
@@ -559,10 +606,12 @@ class MainWindow(QMainWindow):
             self.spin_custom_w.blockSignals(False)
             self.spin_custom_h.blockSignals(False)
         self._sync_custom_res_visibility()
-        if not self._applying_rec_res and self.video_meta is not None:
+        if not self._applying_rec_res and not self._restoring_undo and self.video_meta is not None:
             self._refresh_smart_recommendation(apply_now=False)
             self.inspector.mark_export_customized(True)
         self._on_framing_changed()
+        if not self._applying_rec_res and not self._restoring_undo:
+            self._commit_undo_snapshot("resolution")
 
     def _apply_custom_wh_both(self, width: int, height: int, mark_custom: bool = True) -> None:
         ew = snap_even_dimension(width, minimum=320, maximum=4320)
@@ -575,27 +624,31 @@ class MainWindow(QMainWindow):
         self.spin_custom_h.blockSignals(False)
         self.inspector.set_custom_resolution(ew, eh, emit=False)
         self.lbl_top_custom_ratio.setText(format_aspect_ratio_label(ew, eh))
-        if mark_custom and not self._applying_rec_res and self.video_meta is not None:
+        if mark_custom and not self._applying_rec_res and not self._restoring_undo and self.video_meta is not None:
             self._refresh_smart_recommendation(apply_now=False)
             self.inspector.mark_export_customized(True)
         self._on_framing_changed()
 
     def _on_manual_res_changed(self) -> None:
         self._apply_custom_wh_both(self.spin_custom_w.value(), self.spin_custom_h.value())
+        self._schedule_undo_snapshot("custom_res")
 
     def _on_inspector_custom_res_changed(self, width: int, height: int) -> None:
         self._apply_custom_wh_both(width, height)
+        self._schedule_undo_snapshot("custom_res")
 
     def _on_custom_ratio_apply(self, ratio_w: float, ratio_h: float) -> None:
         sw = self.video_meta.width if self.video_meta is not None else 1920
         sh = self.video_meta.height if self.video_meta is not None else 1080
         ew, eh = compute_native_resolution_for_ratio(sw, sh, ratio_w, ratio_h)
         self._apply_custom_wh_both(ew, eh)
+        self._commit_undo_snapshot("custom_ratio_apply")
 
     def _on_custom_match_source(self) -> None:
         if self.video_meta is None:
             return
         self._apply_custom_wh_both(self.video_meta.width, self.video_meta.height)
+        self._commit_undo_snapshot("custom_match_source")
 
     def get_output_resolution(self) -> tuple[int, int]:
         data = self.combo_res.currentData()
@@ -781,8 +834,10 @@ class MainWindow(QMainWindow):
         except Exception:
             codec = preset_to_codec(raw)
         self.inspector.set_export_codec(codec, emit=False)
-        if self.video_meta is not None:
+        if not self._restoring_undo and self.video_meta is not None:
             self.inspector.mark_export_customized(True)
+        if not self._restoring_undo:
+            self._commit_undo_snapshot("export_codec")
 
     def _on_inspector_export_changed(self) -> None:
         codec_val = self.inspector.get_export_codec().value
@@ -875,6 +930,8 @@ class MainWindow(QMainWindow):
                 if fdata is not None and fdata.bgr is not None:
                     self._hires_cache = (idx, fdata.pts, fdata.bgr)
                     return (fdata.pts, fdata.bgr)
+        if self._last_played_frame is not None and self._last_played_frame[0] == idx:
+            return (self._last_played_frame[1], self._last_played_frame[2])
         return self._get_proxy_frame(idx)
 
     def _render_current_frame(self) -> None:
@@ -910,8 +967,10 @@ class MainWindow(QMainWindow):
             watermark_cfg=self.inspector.get_watermark_config(),
             frame_state=state,
             proxy_max_dim_override=1080 if want_hires else 720,
+            is_playing=False,
         )
         self.inspector.update_histogram(self.preview.last_graded_bgr)
+        self._last_hist_update_t = time.perf_counter()
         self.timeline.set_current_frame(idx, pts=pts)
 
     def seek_to_frame(self, idx: int) -> None:
@@ -947,53 +1006,99 @@ class MainWindow(QMainWindow):
             self._start_playback()
 
     def _start_playback(self) -> None:
-        if self._proxy_reader is None or self.video_meta is None:
+        if not self.video_path or self.video_meta is None:
             return
+        if self._pending_scrub_idx is not None:
+            if self._scrub_timer.isActive():
+                self._scrub_timer.stop()
+            self._current_frame_idx = self._pending_scrub_idx
+            self._pending_scrub_idx = None
+
         total = self._total_frames()
-        if self._current_frame_idx >= total - 1:
+        if total > 0 and self._current_frame_idx >= total - 1:
             self._current_frame_idx = 0
         start_pts = self._pts_for_frame(self._current_frame_idx)
-        self._play_iter = self._proxy_reader.iter_frames(
-            start_time=start_pts, proxy_max_dim=1280
+
+        if self._play_stream is not None:
+            self._play_stream.close()
+            self._play_stream = None
+
+        pts_table = (
+            [tf.pts for tf in self.track_result.frames]
+            if (self.track_result is not None and self.track_result.frames)
+            else None
         )
+        self._play_stream = PreviewVideoStream(
+            path=self.video_path,
+            meta=self.video_meta,
+            start_time=start_pts,
+            proxy_max_dim=960,
+            pts_table=pts_table,
+            buffer_size=24,
+        )
+        self._play_stream.start()
+        self._audio_player.start(
+            self.video_path, start_pts, bool(self.video_meta.has_audio)
+        )
+        self._playback_clock.start(start_pts)
+        self._last_hist_update_t = 0.0
         self._is_playing = True
         self.timeline.set_playing(True)
-        fps = min(60.0, max(10.0, self.video_meta.fps or 30.0))
-        self._play_timer.start(max(15, int(round(1000.0 / fps))))
+        self._play_timer.start(8)
 
     def _stop_playback(self) -> None:
         was_playing = self._is_playing
         self._is_playing = False
         self._play_timer.stop()
-        self._play_iter = None
+        self._audio_player.stop()
+        if self._play_stream is not None:
+            self._play_stream.close()
+            self._play_stream = None
         self.timeline.set_playing(False)
-        if was_playing and self.preview.needs_high_res_preview():
-            self._render_current_frame()
+        if was_playing:
+            if self.preview.needs_high_res_preview():
+                self._render_current_frame()
+            elif self.preview.last_graded_bgr is not None:
+                self.inspector.update_histogram(self.preview.last_graded_bgr)
+
+    def _match_frame_index_for_pts(self, pts: float) -> int:
+        if self.track_result is not None and self.track_result.frames:
+            frames = self.track_result.frames
+            lo, hi = 0, len(frames) - 1
+            while lo < hi:
+                mid = (lo + hi) // 2
+                if frames[mid].pts < pts:
+                    lo = mid + 1
+                else:
+                    hi = mid
+            if lo > 0 and abs(frames[lo - 1].pts - pts) <= abs(frames[lo].pts - pts):
+                return lo - 1
+            return lo
+        fps = (self.video_meta.fps if self.video_meta else 30.0) or 30.0
+        total = self._total_frames()
+        est = int(round(pts * fps))
+        return max(0, min(max(0, total - 1), est))
 
     def _on_play_tick(self) -> None:
-        if not self._is_playing or self._play_iter is None or self.video_meta is None:
-            self._stop_playback()
-            return
-        try:
-            fdata = next(self._play_iter)
-        except StopIteration:
+        if not self._is_playing or self._play_stream is None or self.video_meta is None:
             self._stop_playback()
             return
 
+        self._audio_player.pump()
+        self._playback_clock.update_audio_elapsed(self._audio_player.elapsed_sec())
+        master_pts = self._playback_clock.current_pts()
+
+        fdata, _dropped = self._play_stream.pop_for_time(master_pts)
+        if fdata is None:
+            if self._play_stream.is_eof():
+                self._stop_playback()
+            return
         if fdata.bgr is None:
             return
 
-        # Match yielded PTS to closest frame index when track_result is loaded
-        if self.track_result is not None and self.track_result.frames:
-            idx = min(
-                len(self.track_result.frames) - 1,
-                max(self._current_frame_idx, int(round(fdata.pts * (self.video_meta.fps or 30.0)))),
-            )
-        else:
-            idx = min(self._total_frames() - 1, self._current_frame_idx + 1)
-
+        idx = self._match_frame_index_for_pts(fdata.pts)
         self._current_frame_idx = idx
-        self._cache_put(idx, fdata.pts, fdata.bgr)
+        self._last_played_frame = (idx, fdata.pts, fdata.bgr)
         center, state = self._center_and_state_for_frame(idx)
         self.preview.render_frame(
             source_bgr=fdata.bgr,
@@ -1004,9 +1109,11 @@ class MainWindow(QMainWindow):
             grade_params=self.inspector.get_color_params(),
             watermark_cfg=self.inspector.get_watermark_config(),
             frame_state=state,
+            is_playing=True,
         )
-        self._hist_tick_counter += 1
-        if self._hist_tick_counter % 2 == 0:
+        now = time.perf_counter()
+        if (now - self._last_hist_update_t) >= 0.09:
+            self._last_hist_update_t = now
             self.inspector.update_histogram(self.preview.last_graded_bgr)
         self.timeline.set_current_frame(idx, pts=fdata.pts)
 
@@ -1088,80 +1195,171 @@ class MainWindow(QMainWindow):
             copy_audio=exp_cfg.copy_audio,
         )
 
-    def apply_preset(self, preset: StudioPreset) -> None:
-        idx_ar = self.combo_aspect.findData(preset.aspect_ratio)
-        if idx_ar >= 0:
-            self.combo_aspect.setCurrentIndex(idx_ar)
+    # ------------------------------------------------------------------
+    # Global Multi-Step Undo / Redo (60 steps)
+    # ------------------------------------------------------------------
 
-        # Select matching resolution preset or fallback to Custom W x H
-        matched = False
-        for i in range(self.combo_res.count()):
-            data = self.combo_res.itemData(i)
-            if isinstance(data, tuple) and data == (preset.output_width, preset.output_height):
-                self.combo_res.setCurrentIndex(i)
-                matched = True
-                break
-        if not matched:
-            custom_idx = self.combo_res.findData(None)
-            if custom_idx >= 0:
-                self.combo_res.setCurrentIndex(custom_idx)
-            ew = snap_even_dimension(preset.output_width, minimum=320, maximum=4320)
-            eh = snap_even_dimension(preset.output_height, minimum=320, maximum=4320)
-            self._apply_custom_wh_both(ew, eh, mark_custom=False)
+    def _refresh_undo_buttons(self) -> None:
+        self.btn_undo.setEnabled(self._undo_mgr.can_undo())
+        self.btn_redo.setEnabled(self._undo_mgr.can_redo())
+        self.btn_undo.setToolTip(tip("top.undo"))
+        self.btn_redo.setToolTip(tip("top.redo"))
 
-        self.inspector.sl_zoom.set_value(preset.zoom, emit=False)
-        self.inspector.sl_rotate.set_value(preset.rotation_deg, emit=False)
-        self.inspector.sl_headroom_x.set_value(preset.headroom_x, emit=False)
-        self.inspector.set_headroom_y(preset.headroom_y, emit=False)
-        self.inspector.sl_smooth_cutoff.set_value(preset.one_euro_min_cutoff, emit=False)
-        self.inspector.sl_deadzone.set_value(preset.deadzone_ratio * 100.0, emit=False)
-        self.inspector.set_stabilization_config(
-            TrajectoryStabilizationConfig(
-                stationary_lock=preset.stationary_lock_enabled,
-                deadzone_width_ratio=preset.stationary_deadzone_width,
-                anchor_mode=preset.anchor_mode,
-                vertical_lock=preset.vertical_lock_enabled,
-            ),
-            emit=False,
+    def _schedule_undo_snapshot(self, _label: str = "edit") -> None:
+        if self._restoring_undo or self._applying_rec_res:
+            return
+        if self.inspector.has_active_slider_drag():
+            return
+        self._undo_debounce_timer.start(350)
+
+    def _commit_undo_snapshot(self, label: str = "edit") -> None:
+        if self._restoring_undo or self._applying_rec_res:
+            return
+        if self._undo_debounce_timer.isActive():
+            self._undo_debounce_timer.stop()
+        if self._undo_mgr.push(self.get_current_preset().to_dict(), label=label):
+            self._refresh_undo_buttons()
+
+    def _on_shortcut_undo(self) -> None:
+        focused = QApplication.focusWidget()
+        if isinstance(focused, QLineEdit):
+            focused.undo()
+            return
+        self.undo()
+
+    def _on_shortcut_redo(self) -> None:
+        focused = QApplication.focusWidget()
+        if isinstance(focused, QLineEdit):
+            focused.redo()
+            return
+        self.redo()
+
+    def undo(self) -> bool:
+        """Undo the most recent studio edit step."""
+        if self._undo_debounce_timer.isActive():
+            self._commit_undo_snapshot("pending")
+        prev_state = self._undo_mgr.current_state()
+        target = self._undo_mgr.undo()
+        if target is None:
+            return False
+        need_traj = StudioUndoManager.needs_trajectory_recompute(prev_state, target)
+        self.apply_preset(
+            StudioPreset.from_dict(target), record_undo=False, recompute_traj=need_traj
         )
-        self.inspector.set_color_params(preset.color)
-        self.inspector.set_watermark_config(preset.watermark)
+        self._refresh_undo_buttons()
+        return True
 
-        try:
-            exp_codec = ExportCodec(preset.export_codec)
-        except Exception:
-            exp_codec = preset_to_codec(preset.export_preset)
-        try:
-            exp_rc = RateControlMode(preset.rate_control_mode)
-        except Exception:
-            exp_rc = RateControlMode.CONSTANT_QUALITY
-        try:
-            exp_am = AutoMatchStrategy(preset.auto_match_strategy)
-        except Exception:
-            exp_am = AutoMatchStrategy.SMART_CROP_SCALED
-        try:
-            exp_cq_tier = CQTier(preset.cq_tier)
-        except Exception:
-            exp_cq_tier = CQTier.NEAR_LOSSLESS
-
-        self.inspector.set_export_settings(
-            codec=exp_codec,
-            rate_control=exp_rc,
-            auto_match_strategy=exp_am,
-            target_bitrate_mbps=preset.target_bitrate_mbps,
-            cq_tier=exp_cq_tier,
-            cq_value=preset.cq_value,
-            preserve_color_metadata=preset.preserve_color_metadata,
-            copy_audio=preset.copy_audio,
-            emit=False,
+    def redo(self) -> bool:
+        """Redo the next studio edit step."""
+        if self._undo_debounce_timer.isActive():
+            self._commit_undo_snapshot("pending")
+        prev_state = self._undo_mgr.current_state()
+        target = self._undo_mgr.redo()
+        if target is None:
+            return False
+        need_traj = StudioUndoManager.needs_trajectory_recompute(prev_state, target)
+        self.apply_preset(
+            StudioPreset.from_dict(target), record_undo=False, recompute_traj=need_traj
         )
-        self._on_inspector_export_changed()
-        self._sync_export_context()
+        self._refresh_undo_buttons()
+        return True
 
-        if self._traj_timer.isActive():
-            self._traj_timer.stop()
-        self._on_smoothing_changed()
-        self._render_current_frame()
+    def apply_preset(
+        self,
+        preset: StudioPreset,
+        record_undo: bool = True,
+        recompute_traj: bool = True,
+    ) -> None:
+        prev_restoring = self._restoring_undo
+        self._restoring_undo = True
+        try:
+            self.combo_aspect.blockSignals(True)
+            idx_ar = self.combo_aspect.findData(preset.aspect_ratio)
+            if idx_ar >= 0:
+                self.combo_aspect.setCurrentIndex(idx_ar)
+            self.combo_aspect.blockSignals(False)
+            self._populate_resolutions(str(self.combo_aspect.currentData()))
+
+            # Select matching resolution preset or fallback to Custom W x H
+            self.combo_res.blockSignals(True)
+            matched = False
+            for i in range(self.combo_res.count()):
+                data = self.combo_res.itemData(i)
+                if isinstance(data, tuple) and data == (preset.output_width, preset.output_height):
+                    self.combo_res.setCurrentIndex(i)
+                    matched = True
+                    break
+            if not matched:
+                custom_idx = self.combo_res.findData(None)
+                if custom_idx >= 0:
+                    self.combo_res.setCurrentIndex(custom_idx)
+            self.combo_res.blockSignals(False)
+            self._sync_custom_res_visibility()
+            if not matched:
+                ew = snap_even_dimension(preset.output_width, minimum=320, maximum=4320)
+                eh = snap_even_dimension(preset.output_height, minimum=320, maximum=4320)
+                self._apply_custom_wh_both(ew, eh, mark_custom=False)
+
+            self.inspector.sl_zoom.set_value(preset.zoom, emit=False)
+            self.inspector.sl_rotate.set_value(preset.rotation_deg, emit=False)
+            self.inspector.sl_headroom_x.set_value(preset.headroom_x, emit=False)
+            self.inspector.set_headroom_y(preset.headroom_y, emit=False)
+            self.inspector.sl_smooth_cutoff.set_value(preset.one_euro_min_cutoff, emit=False)
+            self.inspector.sl_deadzone.set_value(preset.deadzone_ratio * 100.0, emit=False)
+            self.inspector.set_stabilization_config(
+                TrajectoryStabilizationConfig(
+                    stationary_lock=preset.stationary_lock_enabled,
+                    deadzone_width_ratio=preset.stationary_deadzone_width,
+                    anchor_mode=preset.anchor_mode,
+                    vertical_lock=preset.vertical_lock_enabled,
+                ),
+                emit=False,
+            )
+            self.inspector.set_color_params(preset.color)
+            self.inspector.set_watermark_config(preset.watermark)
+
+            try:
+                exp_codec = ExportCodec(preset.export_codec)
+            except Exception:
+                exp_codec = preset_to_codec(preset.export_preset)
+            try:
+                exp_rc = RateControlMode(preset.rate_control_mode)
+            except Exception:
+                exp_rc = RateControlMode.CONSTANT_QUALITY
+            try:
+                exp_am = AutoMatchStrategy(preset.auto_match_strategy)
+            except Exception:
+                exp_am = AutoMatchStrategy.SMART_CROP_SCALED
+            try:
+                exp_cq_tier = CQTier(preset.cq_tier)
+            except Exception:
+                exp_cq_tier = CQTier.NEAR_LOSSLESS
+
+            self.inspector.set_export_settings(
+                codec=exp_codec,
+                rate_control=exp_rc,
+                auto_match_strategy=exp_am,
+                target_bitrate_mbps=preset.target_bitrate_mbps,
+                cq_tier=exp_cq_tier,
+                cq_value=preset.cq_value,
+                preserve_color_metadata=preset.preserve_color_metadata,
+                copy_audio=preset.copy_audio,
+                emit=False,
+            )
+            self._on_inspector_export_changed()
+            self._sync_export_context()
+
+            if self._traj_timer.isActive():
+                self._traj_timer.stop()
+            if recompute_traj:
+                self._on_smoothing_changed()
+            else:
+                self._render_current_frame()
+        finally:
+            self._restoring_undo = prev_restoring
+
+        if record_undo:
+            self._commit_undo_snapshot("apply_preset")
 
     def _on_save_preset(self) -> None:
         default_preset = str(get_presets_dir() / "autofancam_preset.json")
@@ -1338,6 +1536,7 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event) -> None:
         self._stop_playback()
+        self._audio_player.stop()
         if self._export_worker is not None:
             self._export_worker.request_cancel()
             self._export_worker.wait()

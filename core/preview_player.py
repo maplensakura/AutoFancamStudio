@@ -1,0 +1,709 @@
+"""Real-time preview playback engine: master clock, frame-dropping FFmpeg proxy stream, and PCM audio."""
+
+from __future__ import annotations
+
+import bisect
+import collections
+import subprocess
+import threading
+import time
+from typing import Callable
+
+import numpy as np
+
+from .env_check import find_ffmpeg
+from .paths import subprocess_no_window_kwargs
+from .video_io import VideoFrameData, VideoMetadata, VideoReader, compute_proxy_size
+
+# Cache the fastest working decode backend per (path, proxy_w, proxy_h)
+# so resume/replay skips re-probing (e.g. 10-bit HEVC unsupported by scale_cuda).
+_WORKING_DECODE_MODE: dict[tuple[str, int, int], str] = {}
+_MODE_CACHE_LOCK = threading.Lock()
+
+
+def clear_decode_mode_cache() -> None:
+    """Clear cached per-file preview decode modes."""
+    with _MODE_CACHE_LOCK:
+        _WORKING_DECODE_MODE.clear()
+
+
+def get_cached_decode_mode(path: str, pw: int, ph: int) -> str | None:
+    with _MODE_CACHE_LOCK:
+        return _WORKING_DECODE_MODE.get((str(path), int(pw), int(ph)))
+
+
+def _set_cached_decode_mode(path: str, pw: int, ph: int, mode: str) -> None:
+    with _MODE_CACHE_LOCK:
+        _WORKING_DECODE_MODE[(str(path), int(pw), int(ph))] = mode
+
+
+class PlaybackClock:
+    """Monotonic master playback clock preferring audio elapsed time with wall-clock fallback."""
+
+    def __init__(
+        self,
+        start_pts: float = 0.0,
+        wall_clock_fn: Callable[[], float] = time.perf_counter,
+    ) -> None:
+        self._wall_clock_fn = wall_clock_fn
+        self._start_pts = float(start_pts)
+        self._wall_start = float(wall_clock_fn())
+        self._last_pts = float(start_pts)
+        self._audio_active = False
+        self._audio_elapsed = 0.0
+
+    def start(self, start_pts: float) -> None:
+        self._start_pts = max(0.0, float(start_pts))
+        self._wall_start = float(self._wall_clock_fn())
+        self._last_pts = self._start_pts
+        self._audio_active = False
+        self._audio_elapsed = 0.0
+
+    def update_audio_elapsed(self, elapsed_sec: float | None) -> None:
+        """Update authoritative audio clock elapsed seconds since playback start."""
+        if elapsed_sec is not None and elapsed_sec > 0.0:
+            val = float(elapsed_sec)
+            if val >= self._audio_elapsed - 0.02:
+                self._audio_elapsed = max(self._audio_elapsed, val)
+                self._audio_active = True
+        elif self._audio_active:
+            # Audio stopped unexpectedly; re-anchor wall clock smoothly to _last_pts
+            self._start_pts = self._last_pts
+            self._wall_start = float(self._wall_clock_fn())
+            self._audio_active = False
+            self._audio_elapsed = 0.0
+
+    @property
+    def is_audio_master(self) -> bool:
+        return self._audio_active
+
+    def current_pts(self) -> float:
+        if self._audio_active:
+            pts = self._start_pts + self._audio_elapsed
+        else:
+            pts = self._start_pts + max(0.0, float(self._wall_clock_fn()) - self._wall_start)
+        if pts < self._last_pts:
+            pts = self._last_pts
+        else:
+            self._last_pts = pts
+        return pts
+
+    @staticmethod
+    def select_frame_from_queue(
+        frames: collections.deque[VideoFrameData],
+        fps: float,
+        now_pts: float,
+    ) -> tuple[VideoFrameData | None, int]:
+        """Select the frame matching now_pts from a PTS-ordered deque, dropping stale frames."""
+        if not frames:
+            return (None, 0)
+        frame_dur = 1.0 / max(1.0, float(fps))
+        early_margin = 0.45 * frame_dur
+        if frames[0].pts > now_pts + early_margin:
+            return (None, 0)
+
+        dropped = 0
+        late_threshold = now_pts + 0.15 * frame_dur
+        while len(frames) > 1 and frames[1].pts <= late_threshold:
+            frames.popleft()
+            dropped += 1
+        return (frames.popleft(), dropped)
+
+
+def _read_exact(stream, nbytes: int) -> bytes | None:
+    chunks: list[bytes] = []
+    remaining = nbytes
+    while remaining > 0:
+        try:
+            chunk = stream.read(remaining)
+        except Exception:
+            return None
+        if not chunk:
+            return None
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return chunks[0] if len(chunks) == 1 else b"".join(chunks)
+
+
+def _terminate_proc(proc: subprocess.Popen[bytes] | None, wait_timeout: float = 0.6) -> None:
+    if proc is None:
+        return
+    if proc.stdout is not None:
+        try:
+            proc.stdout.close()
+        except Exception:
+            pass
+    if proc.poll() is None:
+        try:
+            proc.terminate()
+            proc.wait(timeout=wait_timeout)
+        except Exception:
+            try:
+                proc.kill()
+                proc.wait(timeout=0.5)
+            except Exception:
+                pass
+
+
+class PreviewVideoStream:
+    """Background hardware-accelerated FFmpeg proxy stream with ring buffer and frame dropping."""
+
+    def __init__(
+        self,
+        path: str,
+        meta: VideoMetadata,
+        start_time: float = 0.0,
+        proxy_max_dim: int = 960,
+        pts_table: list[float] | None = None,
+        buffer_size: int = 24,
+        use_hw_decode: bool = True,
+        first_frame_timeout: float = 1.5,
+        ffmpeg_path: str | None = None,
+    ) -> None:
+        self.path = str(path)
+        self.meta = meta
+        self.start_time = max(0.0, float(start_time))
+        self.proxy_max_dim = max(64, int(proxy_max_dim))
+        self.proxy_size = compute_proxy_size(meta.width, meta.height, self.proxy_max_dim)
+        self._fps = meta.fps if meta.fps > 1e-3 else 30.0
+        self._pts_table = list(pts_table) if pts_table else None
+        self._base_pts_idx = self._find_base_pts_index()
+        self.buffer_size = max(4, int(buffer_size))
+        self.use_hw_decode = bool(use_hw_decode)
+        self.first_frame_timeout = max(0.3, float(first_frame_timeout))
+        self.ffmpeg_path = find_ffmpeg(ffmpeg_path)
+        self.backend: str = "uninitialized"
+
+        self._buf: collections.deque[VideoFrameData] = collections.deque()
+        self._cond = threading.Condition()
+        self._stop_event = threading.Event()
+        self._eof = False
+
+        self._proc: subprocess.Popen[bytes] | None = None
+        self._producer_thread: threading.Thread | None = None
+        self._stderr_thread: threading.Thread | None = None
+        self._stderr_chunks: list[bytes] = []
+
+    def _find_base_pts_index(self) -> int:
+        if not self._pts_table:
+            return 0
+        target = self.start_time - 0.5 / self._fps
+        idx = bisect.bisect_left(self._pts_table, target)
+        return max(0, min(len(self._pts_table) - 1, idx))
+
+    def _pts_for_offset(self, k: int) -> float:
+        if self._pts_table:
+            idx = self._base_pts_idx + k
+            if 0 <= idx < len(self._pts_table):
+                return self._pts_table[idx]
+        return self.start_time + (k / self._fps)
+
+    def _candidate_modes(self) -> list[str]:
+        pw, ph = self.proxy_size
+        if not self.use_hw_decode:
+            return ["ffmpeg_cpu"]
+        base = (
+            ["cuda_gpu_scale", "cuda_cpu_scale", "ffmpeg_cpu"]
+            if self.meta.rotation == 0
+            else ["cuda_cpu_scale", "ffmpeg_cpu"]
+        )
+        cached = get_cached_decode_mode(self.path, pw, ph)
+        if cached in base:
+            return [cached] + [m for m in base if m != cached]
+        return base
+
+    def _build_ffmpeg_cmd(self, ff: str, mode: str) -> list[str]:
+        pw, ph = self.proxy_size
+        if mode == "cuda_gpu_scale":
+            input_args = ["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"]
+            vf = f"scale_cuda={pw}:{ph}:format=nv12,hwdownload,format=nv12"
+        elif mode == "cuda_cpu_scale":
+            input_args = ["-hwaccel", "cuda"]
+            vf = f"scale={pw}:{ph}:flags=fast_bilinear"
+        else:
+            input_args = []
+            vf = f"scale={pw}:{ph}:flags=fast_bilinear"
+
+        cmd: list[str] = [ff, "-hide_banner", "-loglevel", "error", *input_args]
+        # Hybrid fast-accurate seek: coarse pre-input seek + fine post-input trim
+        if self.start_time > 2.0:
+            cmd.extend(["-ss", f"{self.start_time - 1.5:.6f}"])
+            cmd.extend(["-i", self.path])
+            cmd.extend(["-ss", "1.500000"])
+        elif self.start_time > 0.0:
+            cmd.extend(["-i", self.path])
+            cmd.extend(["-ss", f"{self.start_time:.6f}"])
+        else:
+            cmd.extend(["-i", self.path])
+
+        cmd.extend(
+            [
+                "-vf",
+                vf,
+                "-fps_mode",
+                "passthrough",
+                "-an",
+                "-sn",
+                "-dn",
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "bgr24",
+                "pipe:1",
+            ]
+        )
+        return cmd
+
+    def _try_start_ffmpeg_mode(
+        self, ff: str, mode: str
+    ) -> tuple[subprocess.Popen[bytes], bytes] | None:
+        pw, ph = self.proxy_size
+        frame_bytes = pw * ph * 3
+        cmd = self._build_ffmpeg_cmd(ff, mode)
+        self._stderr_chunks = []
+
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                bufsize=max(frame_bytes * 2, 1 << 20),
+                **subprocess_no_window_kwargs(),
+            )
+        except Exception:
+            return None
+
+        assert proc.stdout is not None and proc.stderr is not None
+
+        def _drain_stderr() -> None:
+            while True:
+                try:
+                    chunk = proc.stderr.read(4096)  # type: ignore[union-attr]
+                except Exception:
+                    break
+                if not chunk:
+                    break
+                self._stderr_chunks.append(chunk)
+
+        stderr_thread = threading.Thread(target=_drain_stderr, daemon=True)
+        stderr_thread.start()
+
+        # Read first frame with bounded timeout so 10-bit HEVC or broken hwaccel fails fast
+        first_box: list[bytes | None] = [None]
+        done_evt = threading.Event()
+
+        def _read_first() -> None:
+            first_box[0] = _read_exact(proc.stdout, frame_bytes)
+            done_evt.set()
+
+        t_first = threading.Thread(target=_read_first, daemon=True)
+        t_first.start()
+        finished = done_evt.wait(timeout=self.first_frame_timeout)
+
+        first_bytes = first_box[0] if finished else None
+        if not finished or first_bytes is None:
+            _terminate_proc(proc, wait_timeout=0.5)
+            t_first.join(timeout=0.3)
+            stderr_thread.join(timeout=0.3)
+            return None
+
+        self._proc = proc
+        self._stderr_thread = stderr_thread
+        return proc, first_bytes
+
+    def _push_frame(self, fdata: VideoFrameData) -> bool:
+        with self._cond:
+            while len(self._buf) >= self.buffer_size and not self._stop_event.is_set():
+                self._cond.wait(timeout=0.05)
+            if self._stop_event.is_set():
+                return False
+            self._buf.append(fdata)
+            self._cond.notify_all()
+            return True
+
+    def _mark_eof(self) -> None:
+        with self._cond:
+            self._eof = True
+            self._cond.notify_all()
+
+    def start(self) -> bool:
+        """Launch FFmpeg (with fast fallback) or PyAV CPU fallback in a background thread."""
+        self._stop_event.clear()
+        with self._cond:
+            self._buf.clear()
+            self._eof = False
+
+        pw, ph = self.proxy_size
+        started: tuple[subprocess.Popen[bytes], bytes, str] | None = None
+        if self.ffmpeg_path:
+            for mode in self._candidate_modes():
+                if self._stop_event.is_set():
+                    return False
+                res = self._try_start_ffmpeg_mode(self.ffmpeg_path, mode)
+                if res is not None:
+                    proc, first_bytes = res
+                    started = (proc, first_bytes, mode)
+                    _set_cached_decode_mode(self.path, pw, ph, mode)
+                    self.backend = mode
+                    break
+
+        if started is not None:
+            proc, first_bytes, _mode = started
+            frame_bytes = pw * ph * 3
+
+            def _ffmpeg_producer() -> None:
+                k = 0
+                try:
+                    first_arr = np.frombuffer(first_bytes, dtype=np.uint8).reshape((ph, pw, 3)).copy()
+                    if not self._push_frame(
+                        VideoFrameData(index=self._base_pts_idx + k, pts=self._pts_for_offset(k), dts=None, bgr=first_arr)
+                    ):
+                        return
+                    k += 1
+                    assert proc.stdout is not None
+                    while not self._stop_event.is_set():
+                        raw = _read_exact(proc.stdout, frame_bytes)
+                        if raw is None:
+                            break
+                        arr = np.frombuffer(raw, dtype=np.uint8).reshape((ph, pw, 3)).copy()
+                        if not self._push_frame(
+                            VideoFrameData(
+                                index=self._base_pts_idx + k,
+                                pts=self._pts_for_offset(k),
+                                dts=None,
+                                bgr=arr,
+                            )
+                        ):
+                            break
+                        k += 1
+                finally:
+                    self._mark_eof()
+
+            self._producer_thread = threading.Thread(target=_ffmpeg_producer, daemon=True)
+            self._producer_thread.start()
+            return True
+
+        # Fallback: PyAV CPU decoder in background thread
+        self.backend = "pyav_cpu"
+
+        def _pyav_producer() -> None:
+            try:
+                with VideoReader(self.path) as vr:
+                    for fdata in vr.iter_frames(
+                        start_time=self.start_time, proxy_max_dim=self.proxy_max_dim
+                    ):
+                        if self._stop_event.is_set():
+                            break
+                        if fdata.bgr is None:
+                            continue
+                        if not self._push_frame(fdata):
+                            break
+            except Exception:
+                pass
+            finally:
+                self._mark_eof()
+
+        self._producer_thread = threading.Thread(target=_pyav_producer, daemon=True)
+        self._producer_thread.start()
+        return True
+
+    def pop_for_time(self, target_pts: float) -> tuple[VideoFrameData | None, int]:
+        """Pop the best frame for target_pts from the ring buffer, dropping stale frames."""
+        with self._cond:
+            frame, dropped = PlaybackClock.select_frame_from_queue(
+                self._buf, self._fps, float(target_pts)
+            )
+            if frame is not None or dropped > 0:
+                self._cond.notify_all()
+            return frame, dropped
+
+    def is_eof(self) -> bool:
+        with self._cond:
+            return self._eof and not self._buf
+
+    def buffered_count(self) -> int:
+        with self._cond:
+            return len(self._buf)
+
+    def close(self) -> None:
+        """Stop producer thread and cleanly terminate FFmpeg subprocess."""
+        self._stop_event.set()
+        with self._cond:
+            self._cond.notify_all()
+        proc = self._proc
+        self._proc = None
+        _terminate_proc(proc, wait_timeout=0.6)
+        if self._producer_thread is not None and self._producer_thread.is_alive():
+            self._producer_thread.join(timeout=1.5)
+        self._producer_thread = None
+        if self._stderr_thread is not None and self._stderr_thread.is_alive():
+            self._stderr_thread.join(timeout=0.5)
+        self._stderr_thread = None
+        with self._cond:
+            self._buf.clear()
+
+
+class PreviewAudioPlayer:
+    """FFmpeg PCM S16LE + QtMultimedia QAudioSink preview audio player with headless fallback."""
+
+    SAMPLE_RATE = 48000
+    CHANNELS = 2
+    BYTES_PER_SAMPLE = 2  # Int16
+    BYTES_PER_SEC = SAMPLE_RATE * CHANNELS * BYTES_PER_SAMPLE  # 192000 bytes/sec
+    MAX_BUFFER_BYTES = BYTES_PER_SEC * 3 // 2  # 1.5s cap (~288 KB)
+    PREBUFFER_BYTES = (BYTES_PER_SEC * 40) // 1000  # ~40ms
+
+    def __init__(self, parent=None) -> None:
+        self._parent = parent
+        self._muted: bool = False
+        self._volume: float = 1.0
+        self._active: bool = False
+        self._backend_available: bool = False
+        self._ffmpeg_path = find_ffmpeg()
+
+        self._sink = None
+        self._io_device = None
+        self._proc: subprocess.Popen[bytes] | None = None
+        self._reader_thread: threading.Thread | None = None
+        self._stderr_thread: threading.Thread | None = None
+        self._stop_event = threading.Event()
+        self._buf = bytearray()
+        self._buf_lock = threading.Lock()
+        self._eof = False
+
+        self._init_qt_audio_refs()
+
+    def _init_qt_audio_refs(self) -> None:
+        self._QAudioFormat = None
+        self._QAudioSink = None
+        self._QMediaDevices = None
+        self._QAudio = None
+        try:
+            from PySide6.QtGui import QGuiApplication
+            from PySide6.QtMultimedia import QAudio, QAudioFormat, QAudioSink, QMediaDevices
+
+            app = QGuiApplication.instance()
+            if app is not None and app.platformName().lower() == "offscreen":
+                self._backend_available = False
+                return
+            self._QAudio = QAudio
+            self._QAudioFormat = QAudioFormat
+            self._QAudioSink = QAudioSink
+            self._QMediaDevices = QMediaDevices
+            self._backend_available = True
+        except Exception:
+            self._backend_available = False
+
+    @property
+    def is_active(self) -> bool:
+        return self._active
+
+    @property
+    def is_muted(self) -> bool:
+        return self._muted
+
+    @property
+    def volume(self) -> float:
+        return self._volume
+
+    def set_muted(self, muted: bool) -> None:
+        self._muted = bool(muted)
+        self._apply_volume()
+
+    def set_volume(self, volume: float) -> None:
+        self._volume = max(0.0, min(1.0, float(volume)))
+        self._apply_volume()
+
+    def _apply_volume(self) -> None:
+        if self._sink is not None:
+            try:
+                self._sink.setVolume(0.0 if self._muted else self._volume)
+            except Exception:
+                pass
+
+    def start(self, path: str, start_time: float, has_audio: bool) -> bool:
+        """Start decoding and playing audio from start_time. Safely returns False if unavailable."""
+        self.stop()
+        if not has_audio or not self._backend_available or not self._ffmpeg_path:
+            return False
+
+        try:
+            dev = self._QMediaDevices.defaultAudioOutput()
+            if dev is None or dev.isNull():
+                return False
+            fmt = self._QAudioFormat()
+            fmt.setSampleRate(self.SAMPLE_RATE)
+            fmt.setChannelCount(self.CHANNELS)
+            fmt.setSampleFormat(self._QAudioFormat.SampleFormat.Int16)
+        except Exception:
+            return False
+
+        cmd = [
+            self._ffmpeg_path,
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-ss",
+            f"{max(0.0, float(start_time)):.6f}",
+            "-i",
+            str(path),
+            "-vn",
+            "-sn",
+            "-dn",
+            "-ac",
+            str(self.CHANNELS),
+            "-ar",
+            str(self.SAMPLE_RATE),
+            "-f",
+            "s16le",
+            "pipe:1",
+        ]
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                bufsize=65536,
+                **subprocess_no_window_kwargs(),
+            )
+        except Exception:
+            return False
+
+        self._stop_event.clear()
+        self._eof = False
+        with self._buf_lock:
+            self._buf.clear()
+
+        self._proc = proc
+        assert proc.stdout is not None and proc.stderr is not None
+
+        def _drain_stderr() -> None:
+            while True:
+                try:
+                    chunk = proc.stderr.read(4096)  # type: ignore[union-attr]
+                except Exception:
+                    break
+                if not chunk:
+                    break
+
+        self._stderr_thread = threading.Thread(target=_drain_stderr, daemon=True)
+        self._stderr_thread.start()
+
+        def _audio_reader() -> None:
+            chunk_size = 8192
+            try:
+                while not self._stop_event.is_set():
+                    with self._buf_lock:
+                        space = self.MAX_BUFFER_BYTES - len(self._buf)
+                    if space < chunk_size:
+                        time.sleep(0.008)
+                        continue
+                    try:
+                        data = proc.stdout.read(min(chunk_size, space))  # type: ignore[union-attr]
+                    except Exception:
+                        break
+                    if not data:
+                        break
+                    with self._buf_lock:
+                        self._buf.extend(data)
+            finally:
+                self._eof = True
+
+        self._reader_thread = threading.Thread(target=_audio_reader, daemon=True)
+        self._reader_thread.start()
+
+        try:
+            sink = self._QAudioSink(dev, fmt, self._parent)
+            sink.setBufferSize(self.BYTES_PER_SEC // 4)  # ~250ms ring buffer
+            sink.setVolume(0.0 if self._muted else self._volume)
+            io_dev = sink.start()
+            if io_dev is None:
+                self.stop()
+                return False
+            self._sink = sink
+            self._io_device = io_dev
+            self._active = True
+        except Exception:
+            self.stop()
+            return False
+
+        # Wait briefly for a tiny pre-buffer so audio starts cleanly on the first pump
+        t0 = time.perf_counter()
+        while (time.perf_counter() - t0) < 0.06 and not self._eof:
+            with self._buf_lock:
+                if len(self._buf) >= self.PREBUFFER_BYTES:
+                    break
+            time.sleep(0.004)
+        self.pump()
+        return True
+
+    def pump(self) -> None:
+        """Feed buffered PCM bytes into QAudioSink (must be called on the Qt main thread)."""
+        if not self._active or self._sink is None or self._io_device is None:
+            return
+        try:
+            free = int(self._sink.bytesFree())
+        except Exception:
+            return
+        if free <= 0:
+            return
+        # Align to 4-byte stereo Int16 frame boundary
+        free -= free % 4
+        if free <= 0:
+            return
+        with self._buf_lock:
+            avail = len(self._buf)
+            take = min(free, avail)
+            take -= take % 4
+            if take <= 0:
+                return
+            chunk = bytes(self._buf[:take])
+            del self._buf[:take]
+        try:
+            self._io_device.write(chunk)
+        except Exception:
+            pass
+
+    def elapsed_sec(self) -> float | None:
+        """Return processed audio elapsed time in seconds, or None if inactive."""
+        if not self._active or self._sink is None or self._QAudio is None:
+            return None
+        try:
+            state = self._sink.state()
+            if state not in (self._QAudio.State.ActiveState, self._QAudio.State.IdleState):
+                return None
+            us = int(self._sink.processedUSecs())
+            if us > 0:
+                return us / 1_000_000.0
+        except Exception:
+            return None
+        return None
+
+    def stop(self) -> None:
+        """Stop audio sink and cleanly terminate FFmpeg audio subprocess."""
+        self._active = False
+        self._stop_event.set()
+        sink = self._sink
+        self._sink = None
+        self._io_device = None
+        if sink is not None:
+            try:
+                sink.stop()
+            except Exception:
+                pass
+            try:
+                sink.deleteLater()
+            except Exception:
+                pass
+
+        proc = self._proc
+        self._proc = None
+        _terminate_proc(proc, wait_timeout=0.5)
+        if self._reader_thread is not None and self._reader_thread.is_alive():
+            self._reader_thread.join(timeout=1.0)
+        self._reader_thread = None
+        if self._stderr_thread is not None and self._stderr_thread.is_alive():
+            self._stderr_thread.join(timeout=0.4)
+        self._stderr_thread = None
+        with self._buf_lock:
+            self._buf.clear()
