@@ -1,5 +1,5 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""PyInstaller --onedir --windowed spec for AutoFancam Studio v1.0.0."""
+"""PyInstaller --onedir --windowed spec for AutoFancam Studio v2.0.0."""
 
 from pathlib import Path
 from PyInstaller.utils.hooks import (
@@ -153,5 +153,5 @@ coll = COLLECT(
     strip=False,
     upx=False,
     upx_exclude=[],
-    name="AutoFancamStudio_v1.0.0",
+    name="AutoFancamStudio_v2.0.0",
 )

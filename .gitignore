@@ -13,6 +13,7 @@ test_outputs/
 # PyInstaller 打包產物（必加，避開 4.xGB）
 dist/
 build/
+deploy/
 
 # 測試用影片／其他權重／Log（如有放喺專案內）
 *.mp4

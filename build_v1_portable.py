@@ -1,4 +1,4 @@
-"""Build portable offline Windows --onedir distribution for AutoFancam Studio v1.0.0."""
+"""Build portable offline Windows --onedir distribution for AutoFancam Studio v2.0.0."""
 
 from __future__ import annotations
 
@@ -37,20 +37,25 @@ README_TEXT = f"""==============================================================
 
 2. 揀選追蹤目標 (Pick Target):
    點擊「Pick Target」，喺多張關鍵格上點擊要追蹤嘅目標人物（建議選 4-8 張唔同正面/側面/轉身角度）。
+   每格縮圖右上角提供「↻」按鈕，可獨立重新抽取附近時間點嘅清晰畫面。
    Click "Pick Target", select the subject across 4-8 keyframes (front/side/back), then click "Start Auto-Tracking".
+   Use the "↻" button on any thumbnail to resample a clearer frame independently.
    * 若個別轉身/遮擋位有偏差，可在下方 Timeline 按「Quick Re-Lock」快速微調。
 
 3. 調整構圖、調色與水印 (Framing / Color / Watermark):
-   - 右側面板可調較比例（預設 9:16 1080x1920；如需保留 4K 1:1 垂直畫質，可在頂部 Res 選「1216x2160 (Native 4K Crop)」）。
-   - 支援白平衡吸管、Exposure/Contrast/Vibrance 等實時調色，以及 PNG/文字水印。
+   - 支援通用手持防震預設（Stationary Lock + Vertical Lock）及直覺頭頂留白調整。
+   - 支援 9:16、4:5、1:1、3:4、2:3、3:2 及 Custom 自訂比例／解像度（自動 mod-2 偶數安全夾限）。
+   - Color 分頁提供即時 RGB/Luma 直方圖、Basic（含 Whites/Blacks）、7-Vector Color Slice 及 .cube 3D LUT（統一 33^3 烘焙）。
+   - 預覽畫布支援滾輪 1x–8x 縮放平移與 WB 3x3 / 5x5 中位數精準吸色；支援 PNG/文字水印。
+   - Top Bar 左側提供四語切換（繁體中文 / English / 日本語 / 한국어）。
    - Save / Load Preset 會預設儲存於本資料夾的 presets/ 目錄內。
 
-4. 匯出成品 (Export):
-   於頂部選擇輸出格式：
-   - H.265 Near-Lossless (CQ15): 高畫質兼檔案較細（推薦）
-   - H.264 High Quality (CQ15, Max Compat): 最高播放器/剪片軟件兼容性
-   - ProRes 422 (.mov): 專業後期剪輯無代損格式
-   然後點擊「Export」即可自動保留原片無損音訊並匯出。
+4. 智慧推薦與匯出成品 (Smart Auto Export):
+   切換至「Export」分頁即可查看原片分析與智慧推薦設定，或自訂 10 種 Codec 與碼率控制：
+   - H.264 / H.265（8-bit / 10-bit main10）: 支援 Auto-Match Source、Custom VBR 與 CQ/CRF。
+   - ProRes 422（Proxy / LT / Standard）、DNxHR（SQ / HQ / HQX 10-bit）、AV1（libsvtav1 / av1_nvenc）。
+   - 自動保留原片無損音訊（-c:a copy，容器不相容時自動轉為 AAC 320k）與色彩中繼資料。
+   然後點擊「Export」即可匯出成品。
 
 ------------------------------------------------------------------------
 【硬體加速與自動降級 / Hardware & CPU Fallback】

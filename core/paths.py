@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 
 APP_NAME = "AutoFancam Studio"
-APP_VERSION = "1.0.0"
+APP_VERSION = "2.0.0"
 
 _CUDA_PROBE_RESULT: tuple[bool, str] | None = None
 _LOG_INITIALIZED = False
