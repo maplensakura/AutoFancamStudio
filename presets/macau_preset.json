@@ -1,0 +1,101 @@
+{
+  "aspect_ratio": "9:16",
+  "output_width": 1440,
+  "output_height": 2560,
+  "zoom": 1.0,
+  "rotation_deg": 0.0,
+  "headroom_x": 0.0,
+  "headroom_y": -0.0,
+  "one_euro_min_cutoff": 0.3,
+  "deadzone_ratio": 0.025,
+  "stationary_lock_enabled": true,
+  "stationary_deadzone_width": 0.08,
+  "anchor_mode": "smart_core",
+  "vertical_lock_enabled": true,
+  "auto_zoom_enabled": false,
+  "auto_zoom_target_height": 0.65,
+  "auto_zoom_max_zoom": 2.2,
+  "auto_zoom_deadzone": 0.08,
+  "auto_zoom_damping": 1.0,
+  "color": {
+    "temperature": -17.9,
+    "tint": 9.6,
+    "exposure": 0.0,
+    "contrast": 0.0,
+    "highlights": 0.0,
+    "shadows": 0.0,
+    "whites": 0.0,
+    "blacks": 0.0,
+    "saturation": 0.0,
+    "vibrance": 0.0,
+    "slices": {
+      "red": {
+        "hue": 0.0,
+        "saturation": 5.0,
+        "luminance": 5.0
+      },
+      "yellow": {
+        "hue": 0.0,
+        "saturation": -20.0,
+        "luminance": 20.0
+      },
+      "green": {
+        "hue": 0.0,
+        "saturation": 0.0,
+        "luminance": 0.0
+      },
+      "cyan": {
+        "hue": 0.0,
+        "saturation": 0.0,
+        "luminance": 0.0
+      },
+      "blue": {
+        "hue": 0.0,
+        "saturation": 0.0,
+        "luminance": 0.0
+      },
+      "magenta": {
+        "hue": 0.0,
+        "saturation": 0.0,
+        "luminance": 0.0
+      },
+      "skin": {
+        "hue": 0.0,
+        "saturation": -20.0,
+        "luminance": 20.0
+      }
+    },
+    "lut_path": null,
+    "lut_intensity": 1.0
+  },
+  "watermark": {
+    "enabled": true,
+    "mode": "text",
+    "image_path": null,
+    "image_scale": 0.15,
+    "text": "maplensakura",
+    "font_path": "C:\\Windows\\Fonts\\STENCIL.TTF",
+    "font_size_ratio": 0.03,
+    "text_color": [
+      255,
+      255,
+      255
+    ],
+    "shadow_enabled": false,
+    "shadow_opacity": 0.65,
+    "opacity": 0.5,
+    "position": "custom",
+    "margin_ratio": 0.03,
+    "custom_x": 0.5,
+    "custom_y": 0.8
+  },
+  "export_preset": "hevc_near_lossless",
+  "export_codec": "hevc_10bit",
+  "rate_control_mode": "cq",
+  "auto_match_strategy": "smart_crop_scaled",
+  "target_bitrate_mbps": 35.0,
+  "cq_tier": "custom",
+  "cq_value": 16,
+  "preserve_color_metadata": true,
+  "copy_audio": true
+}

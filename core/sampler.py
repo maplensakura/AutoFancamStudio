@@ -14,6 +14,11 @@ import torch
 
 from .paths import resolve_yolo_model_path, safe_cuda_available
 from .reid import AppearanceReIDExtractor, BodyFeature, _l2_normalize
+from .segments import (
+    clamp_timestamp_to_ranges,
+    normalize_keep_ranges,
+    sample_timestamps_in_ranges,
+)
 from .video_io import VideoMetadata, VideoReader
 
 if TYPE_CHECKING:
@@ -208,6 +213,7 @@ def extract_keyframes(
     detector: YOLOPersonDetector | None = None,
     conf: float = 0.35,
     proxy_max_dim: int | None = 1280,
+    keep_ranges: Sequence[tuple[float, float]] | None = None,
 ) -> tuple[VideoMetadata, list[SampledKeyframe]]:
     """Extract N evenly spaced keyframes (5-20) and detect people in full-res coords."""
     if not (5 <= num_samples <= 20):
@@ -219,7 +225,14 @@ def extract_keyframes(
     with VideoReader(video_path) as reader:
         meta = reader.metadata
         duration = max(0.0, meta.duration)
-        if duration <= 0.0:
+        norm_ranges = (
+            normalize_keep_ranges(keep_ranges, duration)
+            if keep_ranges is not None
+            else []
+        )
+        if norm_ranges:
+            timestamps = sample_timestamps_in_ranges(norm_ranges, num_samples)
+        elif duration <= 0.0:
             timestamps = [0.0]
         else:
             margin = min(0.5, duration * 0.05)
@@ -255,12 +268,22 @@ def resample_single_keyframe(
     conf: float = 0.35,
     proxy_max_dim: int | None = 1280,
     duration_hint: float | None = None,
+    keep_ranges: Sequence[tuple[float, float]] | None = None,
 ) -> SampledKeyframe | None:
     """Decode and detect people on a single frame clamped safely inside video bounds."""
     det = detector or YOLOPersonDetector(conf=conf)
     with VideoReader(video_path) as reader:
         duration = max(0.0, float(reader.metadata.duration or duration_hint or 0.0))
-        if duration > 0.05:
+        norm_ranges = (
+            normalize_keep_ranges(keep_ranges, duration)
+            if keep_ranges is not None
+            else []
+        )
+        if norm_ranges:
+            clamped_ts = clamp_timestamp_to_ranges(target_timestamp, norm_ranges)
+            if duration > 0.05:
+                clamped_ts = max(0.0, min(duration - 0.05, clamped_ts))
+        elif duration > 0.05:
             clamped_ts = max(0.0, min(duration - 0.05, float(target_timestamp)))
         else:
             clamped_ts = 0.0

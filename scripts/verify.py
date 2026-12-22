@@ -40,6 +40,7 @@ def main() -> int:
         ("v3.1 Real-Time Preview & Undo/Redo", ["--test-v31"]),
         ("v3.2-A Proxy, Watermark & Auto Zoom", ["--test-v32a"]),
         ("v3.2-B Vectorscope, Skin ROI & Color Profiles", ["--test-v32b"]),
+        ("v3.3-A Trim Timeline, Onboarding & Segmented Track", ["--test-v33a"]),
     ]
     if args.full:
         suites.append(("Full End-to-End Self-Test", ["--self-test"]))

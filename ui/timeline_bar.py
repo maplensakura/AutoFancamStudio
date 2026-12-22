@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QColor, QMouseEvent, QPainter, QPen
+from PySide6.QtGui import QBrush, QColor, QMouseEvent, QPainter, QPen
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from core.segments import SegmentPlan, VideoSegment
 from core.tracker import TrackResult, WarningMarker
 from ui.i18n import tip, tr
 
@@ -25,7 +26,7 @@ def _fmt_timecode(sec: float) -> str:
 
 
 class TimelineScrubber(QWidget):
-    """Custom timeline track painting red occlusion spans, manual lock ticks, and playhead."""
+    """Custom timeline track painting segments, red occlusion spans, manual lock ticks, and playhead."""
 
     frame_seeked = Signal(int)
 
@@ -35,6 +36,9 @@ class TimelineScrubber(QWidget):
         self.current_frame = 0
         self.warnings: list[WarningMarker] = []
         self.manual_frames: list[int] = []
+        self.segments: list[VideoSegment] = []
+        self.duration_sec: float = 0.0
+        self.current_pts: float = 0.0
         self._dragging = False
         self.setMinimumHeight(34)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -45,8 +49,15 @@ class TimelineScrubber(QWidget):
         self.manual_frames = list(manual_frames)
         self.update()
 
-    def set_current_frame(self, idx: int) -> None:
+    def set_segments(self, segments: list[VideoSegment], duration_sec: float) -> None:
+        self.segments = list(segments)
+        self.duration_sec = max(0.0, float(duration_sec))
+        self.update()
+
+    def set_current_frame(self, idx: int, pts: float | None = None) -> None:
         self.current_frame = max(0, min(max(0, self.total_frames - 1), int(idx)))
+        if pts is not None:
+            self.current_pts = max(0.0, float(pts))
         self.update()
 
     def _x_to_frame(self, x: float) -> int:
@@ -76,7 +87,7 @@ class TimelineScrubber(QWidget):
         pad = 10
         w = max(4, self.width() - pad * 2)
         cy = self.height() // 2
-        track_h = 10
+        track_h = 12
         y0 = cy - track_h // 2
 
         # Base groove
@@ -88,12 +99,58 @@ class TimelineScrubber(QWidget):
             return
 
         denom = float(self.total_frames - 1)
-        # Played progress fill
         cur_x = pad + int(round((self.current_frame / denom) * w))
-        p.setBrush(QColor("#3B82F6"))
-        p.drawRoundedRect(pad, y0, max(2, cur_x - pad), track_h, 4, 4)
+
+        # Segment-aware painting (enabled blue/teal blocks, hatched dark gray skipped blocks)
+        if self.segments and self.duration_sec > 1e-4:
+            dur = self.duration_sec
+            active_idx = -1
+            for i, seg in enumerate(self.segments):
+                if seg.start_sec - 1e-4 <= self.current_pts <= seg.end_sec + 1e-4:
+                    active_idx = i
+                    break
+
+            for i, seg in enumerate(self.segments):
+                x0 = pad + int(round((max(0.0, min(dur, seg.start_sec)) / dur) * w))
+                x1 = pad + int(round((max(0.0, min(dur, seg.end_sec)) / dur) * w))
+                seg_w = max(2, x1 - x0)
+                if seg.enabled:
+                    p.setPen(Qt.PenStyle.NoPen)
+                    p.setBrush(QColor("#1E3A5F"))
+                    p.drawRoundedRect(x0, y0, seg_w, track_h, 3, 3)
+                    # Played progress highlight strictly inside enabled spans
+                    if cur_x > x0:
+                        prog_w = max(2, min(x1, cur_x) - x0)
+                        p.setBrush(QColor("#3B82F6"))
+                        p.drawRoundedRect(x0, y0, prog_w, track_h, 3, 3)
+                    if i == active_idx and len(self.segments) > 1:
+                        p.setPen(QPen(QColor("#93C5FD"), 1.0))
+                        p.setBrush(Qt.BrushStyle.NoBrush)
+                        p.drawRoundedRect(x0, y0, seg_w, track_h, 3, 3)
+                else:
+                    p.setPen(Qt.PenStyle.NoPen)
+                    p.setBrush(QColor("#232329"))
+                    p.drawRoundedRect(x0, y0, seg_w, track_h, 3, 3)
+                    p.setBrush(QBrush(QColor(113, 113, 122, 105), Qt.BrushStyle.BDiagPattern))
+                    p.drawRoundedRect(x0, y0, seg_w, track_h, 3, 3)
+                    if i == active_idx:
+                        p.setPen(QPen(QColor("#A1A1AA"), 1.0))
+                        p.setBrush(Qt.BrushStyle.NoBrush)
+                        p.drawRoundedRect(x0, y0, seg_w, track_h, 3, 3)
+
+            # Crisp cut divider lines between adjacent segments
+            if len(self.segments) > 1:
+                p.setPen(QPen(QColor("#E4E4E7"), 1.5))
+                for seg in self.segments[:-1]:
+                    dx = pad + int(round((max(0.0, min(dur, seg.end_sec)) / dur) * w))
+                    p.drawLine(dx, y0 - 3, dx, y0 + track_h + 3)
+        else:
+            # Played progress fill (legacy single-groove rendering)
+            p.setBrush(QColor("#3B82F6"))
+            p.drawRoundedRect(pad, y0, max(2, cur_x - pad), track_h, 4, 4)
 
         # Red occlusion warning spans
+        p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(QColor(239, 68, 68, 225))
         for warn in self.warnings:
             x0 = pad + int(round((warn.start_frame / denom) * w))
@@ -114,12 +171,16 @@ class TimelineScrubber(QWidget):
 
 
 class TimelineBar(QFrame):
-    """Bottom transport bar with Play/Pause, arrow stepping, issue jump, and Quick Re-Lock."""
+    """Bottom transport bar with Play/Pause, arrow stepping, compact trim controls, issue jump, and Quick Re-Lock."""
 
     play_toggled = Signal()
     step_requested = Signal(int)  # -1 or +1
     frame_seeked = Signal(int)
     relock_requested = Signal(int)
+    set_in_requested = Signal()
+    set_out_requested = Signal()
+    split_requested = Signal()
+    toggle_segment_requested = Signal()
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
@@ -131,6 +192,8 @@ class TimelineBar(QFrame):
         self._last_pts: float | None = None
         self._is_playing = False
         self._has_track_data = False
+        self._has_track_result = False
+        self._segment_plan: SegmentPlan | None = None
         self._build_ui()
         self.retranslate_ui()
 
@@ -144,7 +207,7 @@ class TimelineBar(QFrame):
         root.addWidget(self.scrubber)
 
         ctrl = QHBoxLayout()
-        ctrl.setSpacing(8)
+        ctrl.setSpacing(6)
 
         self.btn_prev_frame = QPushButton("< Frame")
         self.btn_prev_frame.clicked.connect(lambda: self.step_requested.emit(-1))
@@ -152,7 +215,7 @@ class TimelineBar(QFrame):
 
         self.btn_play = QPushButton("Play")
         self.btn_play.setObjectName("PrimaryButton")
-        self.btn_play.setMinimumWidth(78)
+        self.btn_play.setMinimumWidth(72)
         self.btn_play.clicked.connect(self.play_toggled)
         ctrl.addWidget(self.btn_play)
 
@@ -163,6 +226,32 @@ class TimelineBar(QFrame):
         self.lbl_timecode = QLabel("00:00.00 / 00:00.00  |  Frame 0 / 0")
         self.lbl_timecode.setStyleSheet("font-family: Consolas, monospace; font-size: 12px;")
         ctrl.addWidget(self.lbl_timecode)
+
+        # Compact inline trim buttons (detailed segment list & transitions live in [Trim] tab)
+        sep = QFrame()
+        sep.setFrameShape(QFrame.Shape.VLine)
+        sep.setStyleSheet("color: #3F3F46;")
+        ctrl.addWidget(sep)
+
+        self.btn_set_in = QPushButton()
+        self.btn_set_in.setStyleSheet("padding: 4px 8px;")
+        self.btn_set_in.clicked.connect(self.set_in_requested)
+        ctrl.addWidget(self.btn_set_in)
+
+        self.btn_set_out = QPushButton()
+        self.btn_set_out.setStyleSheet("padding: 4px 8px;")
+        self.btn_set_out.clicked.connect(self.set_out_requested)
+        ctrl.addWidget(self.btn_set_out)
+
+        self.btn_split = QPushButton()
+        self.btn_split.setStyleSheet("padding: 4px 8px;")
+        self.btn_split.clicked.connect(self.split_requested)
+        ctrl.addWidget(self.btn_split)
+
+        self.btn_toggle_seg = QPushButton()
+        self.btn_toggle_seg.setStyleSheet("padding: 4px 8px;")
+        self.btn_toggle_seg.clicked.connect(self.toggle_segment_requested)
+        ctrl.addWidget(self.btn_toggle_seg)
 
         ctrl.addStretch(1)
 
@@ -191,20 +280,58 @@ class TimelineBar(QFrame):
             self.btn_prev_frame,
             self.btn_play,
             self.btn_next_frame,
+            self.btn_set_in,
+            self.btn_set_out,
+            self.btn_split,
+            self.btn_toggle_seg,
             self.btn_prev_issue,
             self.btn_next_issue,
             self.btn_relock,
         ):
             w.setEnabled(enabled)
+        if enabled:
+            self.btn_prev_issue.setEnabled(len(self._warnings) > 0)
+            self.btn_next_issue.setEnabled(len(self._warnings) > 0)
+            self.btn_relock.setEnabled(self._has_track_result)
+            self._refresh_toggle_seg_button()
 
     def set_playing(self, playing: bool) -> None:
         self._is_playing = playing
         self.btn_play.setText(tr("timeline.pause") if playing else tr("timeline.play"))
 
+    def set_segment_plan(self, plan: SegmentPlan | None) -> None:
+        self._segment_plan = plan
+        if plan is None:
+            self.scrubber.set_segments([], 0.0)
+        else:
+            self.scrubber.set_segments(plan.segments, plan.duration_sec)
+        self._refresh_toggle_seg_button()
+
+    def _current_pts_sec(self) -> float:
+        if self._last_pts is not None:
+            return float(self._last_pts)
+        return self._current_frame / max(1e-3, self._fps)
+
+    def _refresh_toggle_seg_button(self) -> None:
+        if self._segment_plan is None or not self._segment_plan.segments:
+            self.btn_toggle_seg.setText(tr("timeline.disable_seg"))
+            self.btn_toggle_seg.setEnabled(False)
+            return
+        idx = self._segment_plan.segment_index_at(self._current_pts_sec())
+        seg = self._segment_plan.segments[idx]
+        if seg.enabled:
+            self.btn_toggle_seg.setText(tr("timeline.disable_seg"))
+            can_disable = len(self._segment_plan.enabled_segments()) > 1
+            self.btn_toggle_seg.setEnabled(self._total_frames > 0 and can_disable)
+        else:
+            self.btn_toggle_seg.setText(tr("timeline.enable_seg"))
+            self.btn_toggle_seg.setEnabled(self._total_frames > 0)
+
     def set_track_result(self, track_result: TrackResult | None, total_frames: int, fps: float) -> None:
         self._total_frames = max(0, int(total_frames))
         self._fps = float(fps or 30.0)
         self._has_track_data = True
+        self._has_track_result = track_result is not None
         if track_result is not None:
             self._warnings = list(track_result.warnings)
             manual = [f.frame_index for f in track_result.frames if f.state == "locked_manual"]
@@ -217,16 +344,14 @@ class TimelineBar(QFrame):
         self.lbl_issues.setStyleSheet(
             "color: #EF4444; font-weight: 700;" if n_warn > 0 else "color: #22C55E; font-weight: 600;"
         )
-        self.btn_prev_issue.setEnabled(n_warn > 0)
-        self.btn_next_issue.setEnabled(n_warn > 0)
         self.set_enabled_controls(self._total_frames > 0)
         self.set_current_frame(self._current_frame)
 
     def set_current_frame(self, idx: int, pts: float | None = None) -> None:
         self._current_frame = max(0, min(max(0, self._total_frames - 1), int(idx)))
         self._last_pts = pts
-        self.scrubber.set_current_frame(self._current_frame)
         cur_sec = pts if pts is not None else (self._current_frame / max(1e-3, self._fps))
+        self.scrubber.set_current_frame(self._current_frame, pts=cur_sec)
         tot_sec = (max(0, self._total_frames - 1)) / max(1e-3, self._fps)
         self.lbl_timecode.setText(
             tr(
@@ -237,12 +362,21 @@ class TimelineBar(QFrame):
                 f_tot=self._total_frames,
             )
         )
+        self._refresh_toggle_seg_button()
 
     def retranslate_ui(self) -> None:
         """Refresh all timeline labels, buttons, and hover tooltips live."""
         self.btn_prev_frame.setText(tr("timeline.prev_frame"))
         self.btn_play.setText(tr("timeline.pause") if self._is_playing else tr("timeline.play"))
         self.btn_next_frame.setText(tr("timeline.next_frame"))
+        self.btn_set_in.setText(tr("timeline.set_in"))
+        self.btn_set_in.setToolTip(tip("timeline.set_in"))
+        self.btn_set_out.setText(tr("timeline.set_out"))
+        self.btn_set_out.setToolTip(tip("timeline.set_out"))
+        self.btn_split.setText(tr("timeline.split"))
+        self.btn_split.setToolTip(tip("timeline.split"))
+        self.btn_toggle_seg.setToolTip(tip("timeline.toggle_seg"))
+        self._refresh_toggle_seg_button()
         self.btn_prev_issue.setText(tr("timeline.prev_issue"))
         self.btn_next_issue.setText(tr("timeline.next_issue"))
         self.btn_relock.setText(tr("timeline.relock"))

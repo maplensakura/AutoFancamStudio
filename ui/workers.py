@@ -48,6 +48,7 @@ class KeyframeExtractWorker(QThread):
         yolo_conf: float = 0.35,
         proxy_max_dim: int = 1280,
         detector: YOLOPersonDetector | None = None,
+        keep_ranges: Sequence[tuple[float, float]] | None = None,
         parent=None,
     ) -> None:
         super().__init__(parent)
@@ -57,6 +58,7 @@ class KeyframeExtractWorker(QThread):
         self.yolo_conf = yolo_conf
         self.proxy_max_dim = proxy_max_dim
         self.detector = detector
+        self.keep_ranges = list(keep_ranges) if keep_ranges else None
 
     def run(self) -> None:
         try:
@@ -71,6 +73,7 @@ class KeyframeExtractWorker(QThread):
                 detector=det,
                 conf=self.yolo_conf,
                 proxy_max_dim=self.proxy_max_dim,
+                keep_ranges=self.keep_ranges,
             )
             self.finished_ok.emit(meta, keyframes, det)
         except Exception as exc:
@@ -94,6 +97,7 @@ class TrackingWorker(QThread):
         tracker_config: TrackerConfig,
         detector: YOLOPersonDetector | None = None,
         enable_face: bool = True,
+        keep_ranges: Sequence[tuple[float, float]] | None = None,
         parent=None,
     ) -> None:
         super().__init__(parent)
@@ -103,6 +107,7 @@ class TrackingWorker(QThread):
         self.tracker_config = tracker_config
         self.detector = detector
         self.enable_face = enable_face
+        self.keep_ranges = list(keep_ranges) if keep_ranges else None
         self._cancel_event = threading.Event()
 
     def request_cancel(self) -> None:
@@ -182,6 +187,7 @@ class TrackingWorker(QThread):
                 bank,
                 progress_callback=_on_prog,
                 cancel_event=self._cancel_event,
+                keep_ranges=self.keep_ranges,
             )
             self.finished_ok.emit(result, bank)
         except InterruptedError:
@@ -320,6 +326,7 @@ class SingleKeyframeResampleWorker(QThread):
         yolo_conf: float = 0.35,
         proxy_max_dim: int = 1280,
         duration_hint: float | None = None,
+        keep_ranges: Sequence[tuple[float, float]] | None = None,
         parent=None,
     ) -> None:
         super().__init__(parent)
@@ -331,6 +338,7 @@ class SingleKeyframeResampleWorker(QThread):
         self.yolo_conf = float(yolo_conf)
         self.proxy_max_dim = int(proxy_max_dim)
         self.duration_hint = duration_hint
+        self.keep_ranges = list(keep_ranges) if keep_ranges else None
         self._cancel_event = threading.Event()
 
     def request_cancel(self) -> None:
@@ -351,6 +359,7 @@ class SingleKeyframeResampleWorker(QThread):
                 conf=self.yolo_conf,
                 proxy_max_dim=self.proxy_max_dim,
                 duration_hint=self.duration_hint,
+                keep_ranges=self.keep_ranges,
             )
             if self._cancel_event.is_set():
                 return

@@ -982,24 +982,75 @@ def apply_stabilization_to_track(
     src_h = int(getattr(meta, "height", 1080))
     fps = float(getattr(meta, "fps", 30.0) or 30.0)
 
-    raw_centers = [getattr(tf, "raw_center", tf.smoothed_center) for tf in frames]
-    smoothed_centers = [tf.smoothed_center for tf in frames]
-    bboxes = [getattr(tf, "bbox", None) for tf in frames]
-    pts = [float(getattr(tf, "pts", idx / max(1.0, fps))) for idx, tf in enumerate(frames)]
+    has_disabled = any(getattr(tf, "state", "") == "untracked_disabled" for tf in frames)
+    if not has_disabled:
+        raw_centers = [getattr(tf, "raw_center", tf.smoothed_center) for tf in frames]
+        smoothed_centers = [tf.smoothed_center for tf in frames]
+        bboxes = [getattr(tf, "bbox", None) for tf in frames]
+        pts = [float(getattr(tf, "pts", idx / max(1.0, fps))) for idx, tf in enumerate(frames)]
 
-    res = solve_stabilized_trajectory(
-        raw_centers=raw_centers,
-        smoothed_centers=smoothed_centers,
-        bboxes=bboxes,
-        pts=pts,
-        src_w=src_w,
-        src_h=src_h,
-        params=params,
-        config=config,
-        fps=fps,
+        res = solve_stabilized_trajectory(
+            raw_centers=raw_centers,
+            smoothed_centers=smoothed_centers,
+            bboxes=bboxes,
+            pts=pts,
+            src_w=src_w,
+            src_h=src_h,
+            params=params,
+            config=config,
+            fps=fps,
+        )
+        for tf, center in zip(frames, res.centers):
+            tf.smoothed_center = center
+        setattr(track_result, "stabilization_states", res.states)
+        setattr(track_result, "auto_zooms", list(res.zooms) if res.zooms is not None else [])
+        return res
+
+    # Segment-isolated stabilization & Auto Zoom prevents cross-cut bleed across deleted gaps
+    n = len(frames)
+    all_states = [STABILIZATION_FOLLOWING] * n
+    all_anchors = [getattr(tf, "raw_center", tf.smoothed_center) for tf in frames]
+    all_centers = [tf.smoothed_center for tf in frames]
+    all_zooms: list[float] | None = (
+        [max(1.0, float(params.zoom))] * n if config.auto_zoom else None
     )
-    for tf, center in zip(frames, res.centers):
-        tf.smoothed_center = center
-    setattr(track_result, "stabilization_states", res.states)
-    setattr(track_result, "auto_zooms", list(res.zooms) if res.zooms is not None else [])
-    return res
+    crop_w, crop_h, _, _, _, _ = compute_crop_dimensions(src_w, src_h, params)
+
+    i = 0
+    while i < n:
+        if getattr(frames[i], "state", "") == "untracked_disabled":
+            i += 1
+            continue
+        start = i
+        while i < n and getattr(frames[i], "state", "") != "untracked_disabled":
+            i += 1
+        sl = frames[start:i]
+        sub_res = solve_stabilized_trajectory(
+            raw_centers=[getattr(tf, "raw_center", tf.smoothed_center) for tf in sl],
+            smoothed_centers=[tf.smoothed_center for tf in sl],
+            bboxes=[getattr(tf, "bbox", None) for tf in sl],
+            pts=[float(getattr(tf, "pts", (start + k) / max(1.0, fps))) for k, tf in enumerate(sl)],
+            src_w=src_w,
+            src_h=src_h,
+            params=params,
+            config=config,
+            fps=fps,
+        )
+        for k, (tf, center) in enumerate(zip(sl, sub_res.centers)):
+            tf.smoothed_center = center
+            all_centers[start + k] = center
+            all_states[start + k] = sub_res.states[k]
+            all_anchors[start + k] = sub_res.anchor_centers[k]
+            if all_zooms is not None and sub_res.zooms is not None:
+                all_zooms[start + k] = float(sub_res.zooms[k])
+
+    setattr(track_result, "stabilization_states", all_states)
+    setattr(track_result, "auto_zooms", list(all_zooms) if all_zooms is not None else [])
+    return TrajectorySolveResult(
+        centers=all_centers,
+        states=all_states,
+        anchor_centers=all_anchors,
+        crop_width=crop_w,
+        crop_height=crop_h,
+        zooms=all_zooms,
+    )

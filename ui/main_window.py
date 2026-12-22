@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import OrderedDict
 import bisect
 import time
+from typing import Any
 from pathlib import Path
 
 import numpy as np
@@ -21,9 +22,11 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QMainWindow,
     QMessageBox,
+    QPlainTextEdit,
     QProgressBar,
     QPushButton,
     QSpinBox,
+    QTextEdit,
     QVBoxLayout,
     QWidget,
 )
@@ -51,6 +54,7 @@ from core.paths import (
     safe_cuda_available,
 )
 from core.sampler import SampledKeyframe, YOLOPersonDetector
+from core.segments import SegmentPlan
 from core.tracker import (
     TrackResult,
     recompute_smoothing,
@@ -111,6 +115,8 @@ class MainWindow(QMainWindow):
         self.track_result: TrackResult | None = None
         self.stabilization_states: list[str] = []
         self.keyframes: list[SampledKeyframe] = []
+        self._keyframes_keep_ranges: list[tuple[float, float]] | None = None
+        self.segment_plan: SegmentPlan | None = None
         self.detector: YOLOPersonDetector | None = None
 
         self._proxy_reader: VideoReader | None = None
@@ -158,7 +164,7 @@ class MainWindow(QMainWindow):
         self._populate_resolutions("9:16")
         self.retranslate_ui()
         self._sync_export_context()
-        self._undo_mgr.reset(self.get_current_preset().to_dict())
+        self._undo_mgr.reset(self._capture_undo_state())
         self._refresh_undo_buttons()
         self._start_encoder_probe()
 
@@ -282,13 +288,46 @@ class MainWindow(QMainWindow):
         root.addWidget(top_bar)
 
         # ------------------------------------------------------------------
-        # Center Workspace: Preview Canvas + Right Inspector
+        # Center Workspace: Onboarding Banner + Preview Canvas + Right Inspector
         # ------------------------------------------------------------------
         mid = QHBoxLayout()
         mid.setSpacing(10)
 
+        left_col = QVBoxLayout()
+        left_col.setSpacing(8)
+
+        self.onboarding_banner = QFrame()
+        self.onboarding_banner.setObjectName("OnboardingBanner")
+        self.onboarding_banner.setStyleSheet(
+            "QFrame#OnboardingBanner {"
+            "  background-color: #17253B;"
+            "  border: 1px solid #3B82F6;"
+            "  border-radius: 8px;"
+            "}"
+        )
+        ob_lay = QHBoxLayout(self.onboarding_banner)
+        ob_lay.setContentsMargins(12, 8, 12, 8)
+        ob_lay.setSpacing(10)
+        self.lbl_onboard_title = QLabel()
+        self.lbl_onboard_title.setStyleSheet("font-weight: 600; color: #EFF6FF;")
+        ob_lay.addWidget(self.lbl_onboard_title, 1)
+
+        self.btn_onboard_trim = QPushButton()
+        self.btn_onboard_trim.setStyleSheet(
+            "background-color: #1E3A5F; border: 1px solid #60A5FA; color: #EFF6FF; "
+            "font-weight: 600; padding: 6px 12px; border-radius: 6px;"
+        )
+        ob_lay.addWidget(self.btn_onboard_trim)
+
+        self.btn_onboard_pick = QPushButton()
+        self.btn_onboard_pick.setObjectName("PrimaryButton")
+        ob_lay.addWidget(self.btn_onboard_pick)
+        self.onboarding_banner.hide()
+        left_col.addWidget(self.onboarding_banner)
+
         self.preview = PreviewCanvas(proxy_max_dim=720)
-        mid.addWidget(self.preview, 1)
+        left_col.addWidget(self.preview, 1)
+        mid.addLayout(left_col, 1)
 
         self.inspector = InspectorPanel()
         mid.addWidget(self.inspector)
@@ -383,11 +422,29 @@ class MainWindow(QMainWindow):
         self.inspector.edit_debounced.connect(self._schedule_undo_snapshot)
         self.combo_export_preset.currentIndexChanged.connect(self._on_top_export_combo_changed)
 
+        # Onboarding banner bindings
+        self.btn_onboard_trim.clicked.connect(self._on_onboard_trim_clicked)
+        self.btn_onboard_pick.clicked.connect(self._on_onboard_direct_pick_clicked)
+
+        # Trim tab bindings
+        self.inspector.segment_enable_toggled.connect(self._on_segment_enable_toggled)
+        self.inspector.segment_label_changed.connect(self._on_segment_label_changed)
+        self.inspector.segment_jump_requested.connect(self._on_segment_jump_requested)
+        self.inspector.segment_reset_requested.connect(self._on_segment_reset_requested)
+        self.inspector.transition_changed.connect(self._on_transition_changed)
+        self.inspector.pick_target_from_trim_requested.connect(
+            lambda: self._open_target_picker(use_segments=True)
+        )
+
         # Timeline bindings
         self.timeline.play_toggled.connect(self.toggle_playback)
         self.timeline.step_requested.connect(self.step_frame)
         self.timeline.frame_seeked.connect(self.seek_to_frame)
         self.timeline.relock_requested.connect(self._on_relock_requested)
+        self.timeline.set_in_requested.connect(self._on_trim_set_in)
+        self.timeline.set_out_requested.connect(self._on_trim_set_out)
+        self.timeline.split_requested.connect(self._on_trim_split)
+        self.timeline.toggle_segment_requested.connect(self._on_trim_toggle_current_segment)
 
     def _on_language_changed(self) -> None:
         lang = str(self.combo_language.currentData() or "")
@@ -427,6 +484,9 @@ class MainWindow(QMainWindow):
 
         self.btn_open.setText(tr("top.open_video"))
         self.btn_pick_target.setText(tr("top.pick_target"))
+        self.lbl_onboard_title.setText(tr("onboard.title"))
+        self.btn_onboard_trim.setText(tr("onboard.btn_trim"))
+        self.btn_onboard_pick.setText(tr("onboard.btn_direct_pick"))
 
         self.lbl_aspect.setText(tr("top.aspect"))
         self.lbl_aspect.setToolTip(tip("top.aspect"))
@@ -519,7 +579,7 @@ class MainWindow(QMainWindow):
         if path:
             self.load_video(path)
 
-    def load_video(self, path: str, auto_open_picker: bool = True) -> None:
+    def load_video(self, path: str, auto_open_picker: bool = False) -> None:
         p = Path(path)
         if not p.is_file():
             QMessageBox.warning(
@@ -538,6 +598,7 @@ class MainWindow(QMainWindow):
         self.track_result = None
         self.stabilization_states = []
         self.keyframes = []
+        self._keyframes_keep_ranges = None
         self._current_frame_idx = 0
 
         try:
@@ -552,6 +613,7 @@ class MainWindow(QMainWindow):
 
         self.video_path = str(p.resolve())
         self.video_meta = meta
+        self.segment_plan = SegmentPlan.full_video(meta.duration)
         self._proxy_reader = VideoReader(self.video_path)
         self._update_window_title()
         self.btn_pick_target.setEnabled(True)
@@ -559,12 +621,119 @@ class MainWindow(QMainWindow):
         self.preview.set_proxy_state("idle")
         self.preview.set_audio_available(bool(meta.has_audio))
         self.timeline.set_track_result(None, meta.frame_count_estimate, meta.fps)
+        self._sync_segment_ui()
         self._refresh_smart_recommendation(apply_now=self.inspector.chk_auto_apply_rec.isChecked())
         self._sync_export_context()
+        self._undo_mgr.reset(self._capture_undo_state())
+        self._refresh_undo_buttons()
         self._render_current_frame()
 
         if auto_open_picker:
-            self._open_target_picker()
+            self.onboarding_banner.hide()
+            self._open_target_picker(use_segments=False)
+        else:
+            self.onboarding_banner.show()
+
+    def _on_onboard_trim_clicked(self) -> None:
+        self.onboarding_banner.hide()
+        self.inspector.tabs.setCurrentIndex(0)
+        self.preview.show_warning_toast(tr("toast.trim_mode_ready"), duration_ms=3200)
+
+    def _on_onboard_direct_pick_clicked(self) -> None:
+        self.onboarding_banner.hide()
+        self._open_target_picker(use_segments=False)
+
+    # ------------------------------------------------------------------
+    # Multi-Segment Trim Actions (Phase 3.3-A)
+    # ------------------------------------------------------------------
+
+    def _sync_segment_ui(self) -> None:
+        cur_pts = self._pts_for_frame(self._current_frame_idx) if self.video_meta is not None else 0.0
+        self.timeline.set_segment_plan(self.segment_plan)
+        self.inspector.set_segment_plan(
+            self.segment_plan,
+            active_pts=cur_pts,
+            has_video=self.video_meta is not None,
+            has_track=self.track_result is not None,
+            tracked_ranges=(
+                getattr(self.track_result, "tracked_ranges", None)
+                if self.track_result is not None
+                else None
+            ),
+        )
+
+    def _apply_trim_mutation(self, changed: bool, undo_label: str, fail_toast_key: str | None = None) -> None:
+        if not changed:
+            if fail_toast_key:
+                self.preview.show_warning_toast(tr(fail_toast_key), duration_ms=2600)
+            return
+        self._sync_segment_ui()
+        self._sync_export_context()
+        self._commit_undo_snapshot(undo_label)
+
+    def _on_trim_set_in(self) -> None:
+        if self.segment_plan is None or self.video_meta is None:
+            return
+        pts = self._pts_for_frame(self._current_frame_idx)
+        changed = self.segment_plan.set_in(pts)
+        self._apply_trim_mutation(changed, "trim_set_in", "toast.trim_too_short")
+
+    def _on_trim_set_out(self) -> None:
+        if self.segment_plan is None or self.video_meta is None:
+            return
+        pts = self._pts_for_frame(self._current_frame_idx)
+        changed = self.segment_plan.set_out(pts)
+        self._apply_trim_mutation(changed, "trim_set_out", "toast.trim_too_short")
+
+    def _on_trim_split(self) -> None:
+        if self.segment_plan is None or self.video_meta is None:
+            return
+        pts = self._pts_for_frame(self._current_frame_idx)
+        changed = self.segment_plan.split_at(pts)
+        self._apply_trim_mutation(changed, "trim_split", "toast.trim_too_short")
+
+    def _on_trim_toggle_current_segment(self) -> None:
+        if self.segment_plan is None or self.video_meta is None:
+            return
+        pts = self._pts_for_frame(self._current_frame_idx)
+        idx = self.segment_plan.segment_index_at(pts)
+        changed = self.segment_plan.toggle_segment_enabled(idx)
+        self._apply_trim_mutation(changed, "trim_toggle_seg", "toast.trim_keep_one")
+
+    def _on_segment_enable_toggled(self, seg_idx: int, enabled: bool) -> None:
+        if self.segment_plan is None or self.video_meta is None:
+            return
+        changed = self.segment_plan.set_segment_enabled(seg_idx, enabled)
+        if not changed and not enabled:
+            self._sync_segment_ui()
+            self.preview.show_warning_toast(tr("toast.trim_keep_one"), duration_ms=2600)
+            return
+        self._apply_trim_mutation(changed, "trim_seg_enable")
+
+    def _on_segment_label_changed(self, seg_idx: int, label: str) -> None:
+        if self.segment_plan is None:
+            return
+        if self.segment_plan.set_segment_label(seg_idx, label):
+            self._schedule_undo_snapshot("trim_label")
+
+    def _on_segment_jump_requested(self, start_sec: float) -> None:
+        if self.video_meta is None:
+            return
+        idx = self._match_frame_index_for_pts(start_sec)
+        self.seek_to_frame(idx)
+
+    def _on_segment_reset_requested(self) -> None:
+        if self.segment_plan is None:
+            return
+        changed = self.segment_plan.reset_full()
+        self._apply_trim_mutation(changed, "trim_reset")
+
+    def _on_transition_changed(self, trans_type: str, duration_sec: float) -> None:
+        if self.segment_plan is None:
+            return
+        if self.segment_plan.set_transition(trans_type, duration_sec):
+            self._sync_export_context()
+            self._schedule_undo_snapshot("trim_transition")
 
     def _cleanup_preview_proxy(self) -> None:
         if self._proxy_worker is not None:
@@ -763,28 +932,52 @@ class MainWindow(QMainWindow):
     # Target Picker & Tracking Integration
     # ------------------------------------------------------------------
 
-    def _open_target_picker(self) -> None:
+    def _open_target_picker(self, use_segments: bool | None = None) -> None:
         if not self.video_path:
             return
         self._stop_playback()
+        self.onboarding_banner.hide()
+
+        keep_ranges: list[tuple[float, float]] | None = None
+        if self.segment_plan is not None and not self.segment_plan.is_full_single_segment():
+            if use_segments is None or use_segments:
+                keep_ranges = self.segment_plan.enabled_ranges()
+
+        def _ranges_equal(
+            a: list[tuple[float, float]] | None, b: list[tuple[float, float]] | None
+        ) -> bool:
+            if a is None and b is None:
+                return True
+            if a is None or b is None or len(a) != len(b):
+                return False
+            return all(abs(x[0] - y[0]) <= 0.05 and abs(x[1] - y[1]) <= 0.05 for x, y in zip(a, b))
+
+        reuse_kfs = (
+            self.keyframes
+            if _ranges_equal(keep_ranges, self._keyframes_keep_ranges)
+            else []
+        )
+
         dlg = TargetPickerDialog(
             video_path=self.video_path,
             video_meta=self.video_meta,
-            keyframes=self.keyframes,
+            keyframes=reuse_kfs,
             detector=self.detector,
             default_proxy_dim=1280,
             one_euro_min_cutoff=self.inspector.sl_smooth_cutoff.value(),
             deadzone_ratio=self.inspector.sl_deadzone.value() / 100.0,
+            keep_ranges=keep_ranges,
             parent=self,
         )
         if dlg.exec() == TargetPickerDialog.DialogCode.Accepted and dlg.track_result is not None:
             self.keyframes = dlg.keyframes
+            self._keyframes_keep_ranges = dlg.active_keep_ranges()
             self.detector = dlg.detector
             self.apply_track_result(dlg.track_result)
         else:
-            # Keep extracted keyframes/detector cached even if user closes dialog
             if dlg.keyframes:
                 self.keyframes = dlg.keyframes
+                self._keyframes_keep_ranges = dlg.active_keep_ranges()
             if dlg.detector is not None:
                 self.detector = dlg.detector
 
@@ -792,6 +985,9 @@ class MainWindow(QMainWindow):
         """Load a TrackResult into the studio UI and sync smoothing sliders."""
         self.track_result = track_result
         self.video_meta = track_result.video_meta
+        self.onboarding_banner.hide()
+        if self.segment_plan is None:
+            self.segment_plan = SegmentPlan.full_video(self.video_meta.duration)
         self.inspector.sl_smooth_cutoff.set_value(
             track_result.config.one_euro_min_cutoff, emit=False
         )
@@ -809,6 +1005,7 @@ class MainWindow(QMainWindow):
             track_result.video_meta.fps,
         )
         self.btn_export.setEnabled(True)
+        self._sync_segment_ui()
         self._sync_export_context()
         self.seek_to_frame(0)
 
@@ -935,7 +1132,12 @@ class MainWindow(QMainWindow):
 
     def _sync_export_context(self) -> None:
         w, h = self.get_output_resolution()
-        self.inspector.set_export_context(self.video_meta, w, h)
+        eff_dur: float | None = None
+        if self.segment_plan is not None and not self.segment_plan.is_full_single_segment():
+            eff_dur = self.segment_plan.effective_duration_sec()
+        self.inspector.set_export_context(
+            self.video_meta, w, h, effective_duration_sec=eff_dur
+        )
 
     def _on_top_export_combo_changed(self) -> None:
         raw = str(self.combo_export_preset.currentData() or ExportCodec.HEVC_8BIT.value)
@@ -1082,6 +1284,7 @@ class MainWindow(QMainWindow):
         self.inspector.update_scope(self.preview.last_graded_bgr)
         self._last_hist_update_t = time.perf_counter()
         self.timeline.set_current_frame(idx, pts=pts)
+        self.inspector.refresh_trim_active_playhead(pts)
 
     def seek_to_frame(self, idx: int) -> None:
         total = self._total_frames()
@@ -1089,7 +1292,9 @@ class MainWindow(QMainWindow):
             return
         clamped = max(0, min(total - 1, int(idx)))
         self._current_frame_idx = clamped
-        self.timeline.set_current_frame(clamped, pts=self._pts_for_frame(clamped))
+        cur_pts = self._pts_for_frame(clamped)
+        self.timeline.set_current_frame(clamped, pts=cur_pts)
+        self.inspector.refresh_trim_active_playhead(cur_pts)
         if self._is_playing:
             self._stop_playback()
         if clamped in self._frame_cache:
@@ -1129,6 +1334,23 @@ class MainWindow(QMainWindow):
             self._current_frame_idx = 0
         start_pts = self._pts_for_frame(self._current_frame_idx)
 
+        if self.segment_plan is not None and not self.segment_plan.is_full_single_segment():
+            resolved = self.segment_plan.resolve_playback_start(start_pts)
+            if resolved is None:
+                return
+            if abs(resolved - start_pts) > 0.05:
+                start_pts = resolved
+                self._current_frame_idx = self._match_frame_index_for_pts(start_pts)
+
+        self._open_playback_streams(start_pts)
+        self._last_hist_update_t = 0.0
+        self._is_playing = True
+        self.timeline.set_playing(True)
+        self._play_timer.start(8)
+
+    def _open_playback_streams(self, start_pts: float) -> None:
+        if self.video_path is None or self.video_meta is None:
+            return
         if self._play_stream is not None:
             self._play_stream.close()
             self._play_stream = None
@@ -1160,10 +1382,18 @@ class MainWindow(QMainWindow):
             self.video_path, start_pts, bool(self.video_meta.has_audio)
         )
         self._playback_clock.start(start_pts)
-        self._last_hist_update_t = 0.0
-        self._is_playing = True
-        self.timeline.set_playing(True)
-        self._play_timer.start(8)
+
+    def _jump_playback_to_pts(self, target_pts: float) -> None:
+        if not self._is_playing or self.video_meta is None:
+            return
+        self._audio_player.stop()
+        if self._play_stream is not None:
+            self._play_stream.close()
+            self._play_stream = None
+        self._current_frame_idx = self._match_frame_index_for_pts(target_pts)
+        self._open_playback_streams(target_pts)
+        self.timeline.set_current_frame(self._current_frame_idx, pts=target_pts)
+        self.inspector.refresh_trim_active_playhead(target_pts)
 
     def _stop_playback(self) -> None:
         was_playing = self._is_playing
@@ -1207,6 +1437,21 @@ class MainWindow(QMainWindow):
         self._playback_clock.update_audio_elapsed(self._audio_player.elapsed_sec())
         master_pts = self._playback_clock.current_pts()
 
+        if self.segment_plan is not None and not self.segment_plan.is_full_single_segment():
+            action, target_pts = self.segment_plan.resolve_playback_tick(
+                master_pts, fps=self.video_meta.fps
+            )
+            if action == "stop":
+                self._stop_playback()
+                if target_pts is not None:
+                    self._current_frame_idx = self._match_frame_index_for_pts(target_pts)
+                    self.timeline.set_current_frame(self._current_frame_idx, pts=target_pts)
+                    self.inspector.refresh_trim_active_playhead(target_pts)
+                return
+            if action == "jump" and target_pts is not None:
+                self._jump_playback_to_pts(target_pts)
+                return
+
         fdata, _dropped = self._play_stream.pop_for_time(master_pts)
         if fdata is None:
             if self._play_stream.is_eof():
@@ -1235,6 +1480,7 @@ class MainWindow(QMainWindow):
             self._last_hist_update_t = now
             self.inspector.update_scope(self.preview.last_graded_bgr)
         self.timeline.set_current_frame(idx, pts=fdata.pts)
+        self.inspector.refresh_trim_active_playhead(fdata.pts)
 
     # ------------------------------------------------------------------
     # Quick Re-Lock Fix
@@ -1336,24 +1582,45 @@ class MainWindow(QMainWindow):
             return
         self._undo_debounce_timer.start(350)
 
+    def _capture_undo_state(self) -> dict[str, Any]:
+        state = self.get_current_preset().to_dict()
+        if self.segment_plan is not None:
+            state["segment_plan"] = self.segment_plan.to_dict()
+        return state
+
+    def _restore_undo_state(self, state: dict[str, Any], recompute_traj: bool) -> None:
+        self.apply_preset(
+            StudioPreset.from_dict(state), record_undo=False, recompute_traj=recompute_traj
+        )
+        raw_plan = state.get("segment_plan")
+        if isinstance(raw_plan, dict) and self.video_meta is not None:
+            self.segment_plan = SegmentPlan.from_dict(
+                raw_plan, duration_fallback=self.video_meta.duration
+            )
+            self._sync_segment_ui()
+            self._sync_export_context()
+        elif isinstance(raw_plan, dict):
+            self.segment_plan = SegmentPlan.from_dict(raw_plan)
+            self._sync_segment_ui()
+
     def _commit_undo_snapshot(self, label: str = "edit") -> None:
         if self._restoring_undo or self._applying_rec_res:
             return
         if self._undo_debounce_timer.isActive():
             self._undo_debounce_timer.stop()
-        if self._undo_mgr.push(self.get_current_preset().to_dict(), label=label):
+        if self._undo_mgr.push(self._capture_undo_state(), label=label):
             self._refresh_undo_buttons()
 
     def _on_shortcut_undo(self) -> None:
         focused = QApplication.focusWidget()
-        if isinstance(focused, QLineEdit):
+        if isinstance(focused, (QLineEdit, QPlainTextEdit, QTextEdit)):
             focused.undo()
             return
         self.undo()
 
     def _on_shortcut_redo(self) -> None:
         focused = QApplication.focusWidget()
-        if isinstance(focused, QLineEdit):
+        if isinstance(focused, (QLineEdit, QPlainTextEdit, QTextEdit)):
             focused.redo()
             return
         self.redo()
@@ -1367,9 +1634,7 @@ class MainWindow(QMainWindow):
         if target is None:
             return False
         need_traj = StudioUndoManager.needs_trajectory_recompute(prev_state, target)
-        self.apply_preset(
-            StudioPreset.from_dict(target), record_undo=False, recompute_traj=need_traj
-        )
+        self._restore_undo_state(target, recompute_traj=need_traj)
         self._refresh_undo_buttons()
         return True
 
@@ -1382,9 +1647,7 @@ class MainWindow(QMainWindow):
         if target is None:
             return False
         need_traj = StudioUndoManager.needs_trajectory_recompute(prev_state, target)
-        self.apply_preset(
-            StudioPreset.from_dict(target), record_undo=False, recompute_traj=need_traj
-        )
+        self._restore_undo_state(target, recompute_traj=need_traj)
         self._refresh_undo_buttons()
         return True
 
@@ -1643,9 +1906,17 @@ class MainWindow(QMainWindow):
     # Keyboard Shortcuts & Shutdown
     # ------------------------------------------------------------------
 
-    def keyPressEvent(self, event: QKeyEvent) -> None:
+    @staticmethod
+    def _is_text_input_focused() -> bool:
         focused = QApplication.focusWidget()
-        if isinstance(focused, (QLineEdit, QDoubleSpinBox, QSpinBox)):
+        if isinstance(focused, (QLineEdit, QPlainTextEdit, QTextEdit, QDoubleSpinBox, QSpinBox)):
+            return True
+        if isinstance(focused, QComboBox) and focused.isEditable():
+            return True
+        return False
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:
+        if self._is_text_input_focused():
             super().keyPressEvent(event)
             return
 
@@ -1661,6 +1932,29 @@ class MainWindow(QMainWindow):
             self.step_frame(1)
             event.accept()
             return
+
+        if (
+            self.video_meta is not None
+            and event.modifiers() == Qt.KeyboardModifier.NoModifier
+        ):
+            key = event.key()
+            if key == Qt.Key.Key_I:
+                self._on_trim_set_in()
+                event.accept()
+                return
+            if key == Qt.Key.Key_O:
+                self._on_trim_set_out()
+                event.accept()
+                return
+            if key == Qt.Key.Key_S:
+                self._on_trim_split()
+                event.accept()
+                return
+            if key in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace):
+                self._on_trim_toggle_current_segment()
+                event.accept()
+                return
+
         super().keyPressEvent(event)
 
     def closeEvent(self, event) -> None:

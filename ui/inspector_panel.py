@@ -1,4 +1,4 @@
-"""Right Inspector Panel with Framing, Color, Watermark, and Export tabs."""
+"""Right Inspector Panel with Trim, Framing, Color, Watermark, and Export tabs."""
 
 from __future__ import annotations
 
@@ -64,6 +64,14 @@ from core.transform import (
     snap_even_dimension,
 )
 from core.video_io import VideoMetadata
+from core.segments import (
+    DEFAULT_TRANSITION_DURATION_SEC,
+    MAX_TRANSITION_DURATION_SEC,
+    MIN_TRANSITION_DURATION_SEC,
+    SegmentPlan,
+    TransitionType,
+    is_range_covered_by,
+)
 from core.scopes import (
     SKIN_TONE_ANGLE_DEG,
     VectorscopeResult,
@@ -626,7 +634,14 @@ class PrecisionSliderRow(QWidget):
 
 
 class InspectorPanel(QFrame):
-    """Tabbed right inspector: Framing | Color | Watermark | Export."""
+    """Tabbed right inspector: Trim | Framing | Color | Watermark | Export."""
+
+    segment_enable_toggled = Signal(int, bool)
+    segment_label_changed = Signal(int, str)
+    segment_jump_requested = Signal(float)
+    segment_reset_requested = Signal()
+    transition_changed = Signal(str, float)
+    pick_target_from_trim_requested = Signal()
 
     framing_changed = Signal()
     smoothing_changed = Signal()
@@ -666,8 +681,16 @@ class InspectorPanel(QFrame):
         self._lut_size: int | None = None
         self._color_profiles_dir: Path | None = None
         self._export_video_meta: VideoMetadata | None = None
+        self._export_effective_dur: float | None = None
         self._export_out_w: int = 1080
         self._export_out_h: int = 1920
+        self._trim_plan: SegmentPlan | None = None
+        self._trim_tracked_ranges: list[tuple[float, float]] | None = None
+        self._trim_has_video: bool = False
+        self._trim_has_track: bool = False
+        self._trim_active_pts: float = 0.0
+        self._trim_row_sig: tuple | None = None
+        self._trim_rows: list[dict[str, object]] = []
         self._encoder_caps: dict[str, bool] | None = None
         self._smart_rec: ExportRecommendation | None = None
         self._export_user_customized: bool = False
@@ -698,10 +721,306 @@ class InspectorPanel(QFrame):
         self.tabs = QTabWidget()
         root.addWidget(self.tabs)
 
+        self.tabs.addTab(self._wrap_scroll(self._build_trim_tab()), "")
         self.tabs.addTab(self._wrap_scroll(self._build_framing_tab()), "")
         self.tabs.addTab(self._wrap_scroll(self._build_color_tab()), "")
         self.tabs.addTab(self._wrap_scroll(self._build_watermark_tab()), "")
         self.tabs.addTab(self._wrap_scroll(self._build_export_tab()), "")
+
+    @staticmethod
+    def _fmt_seg_time(sec: float) -> str:
+        s = max(0.0, float(sec))
+        m = int(s // 60)
+        rem = s - m * 60
+        return f"{m:02d}:{rem:05.2f}"
+
+    def _build_trim_tab(self) -> QWidget:
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        lay.setContentsMargins(10, 10, 10, 10)
+        lay.setSpacing(8)
+
+        # 1) Summary card
+        self.gb_trim_summary = QGroupBox()
+        sum_lay = QVBoxLayout(self.gb_trim_summary)
+        sum_lay.setSpacing(4)
+        self.lbl_trim_summary = QLabel()
+        self.lbl_trim_summary.setWordWrap(True)
+        self.lbl_trim_summary.setStyleSheet("font-weight: 600;")
+        sum_lay.addWidget(self.lbl_trim_summary)
+
+        self.lbl_trim_shortcut_hint = QLabel()
+        self.lbl_trim_shortcut_hint.setObjectName("MutedLabel")
+        self.lbl_trim_shortcut_hint.setWordWrap(True)
+        sum_lay.addWidget(self.lbl_trim_shortcut_hint)
+
+        self.lbl_trim_untracked_warn = QLabel()
+        self.lbl_trim_untracked_warn.setWordWrap(True)
+        self.lbl_trim_untracked_warn.setStyleSheet(
+            "color: #F59E0B; font-size: 11px; font-weight: 600;"
+        )
+        self.lbl_trim_untracked_warn.hide()
+        sum_lay.addWidget(self.lbl_trim_untracked_warn)
+        lay.addWidget(self.gb_trim_summary)
+
+        # 2) Segments list card
+        self.gb_trim_segments = QGroupBox()
+        self.trim_segments_layout = QVBoxLayout(self.gb_trim_segments)
+        self.trim_segments_layout.setContentsMargins(8, 8, 8, 8)
+        self.trim_segments_layout.setSpacing(6)
+        self.lbl_trim_empty = QLabel()
+        self.lbl_trim_empty.setObjectName("MutedLabel")
+        self.lbl_trim_empty.setWordWrap(True)
+        self.trim_segments_layout.addWidget(self.lbl_trim_empty)
+        lay.addWidget(self.gb_trim_segments)
+
+        # 3) Transitions card (for Merge mode when >1 enabled segments)
+        self.gb_trim_transition = QGroupBox()
+        tr_lay = QVBoxLayout(self.gb_trim_transition)
+        tr_lay.setSpacing(6)
+
+        self.combo_transition = QComboBox()
+        self.combo_transition.addItem("", TransitionType.HARD_CUT.value)
+        self.combo_transition.addItem("", TransitionType.CROSS_DISSOLVE.value)
+        self.combo_transition.addItem("", TransitionType.DIP_BLACK.value)
+        self.combo_transition.addItem("", TransitionType.DIP_WHITE.value)
+        self.combo_transition.currentIndexChanged.connect(self._on_trim_transition_ui_changed)
+        tr_lay.addWidget(self.combo_transition)
+
+        self.sl_transition_dur = PrecisionSliderRow(
+            "",
+            MIN_TRANSITION_DURATION_SEC,
+            MAX_TRANSITION_DURATION_SEC,
+            DEFAULT_TRANSITION_DURATION_SEC,
+            step=0.05,
+            decimals=2,
+            suffix=" s",
+        )
+        self.sl_transition_dur.value_changed.connect(
+            lambda _v: self._on_trim_transition_ui_changed()
+        )
+        tr_lay.addWidget(self.sl_transition_dur)
+
+        self.lbl_transition_hint = QLabel()
+        self.lbl_transition_hint.setObjectName("MutedLabel")
+        self.lbl_transition_hint.setWordWrap(True)
+        tr_lay.addWidget(self.lbl_transition_hint)
+        lay.addWidget(self.gb_trim_transition)
+
+        # 4) Action buttons
+        self.btn_trim_reset = QPushButton()
+        self.btn_trim_reset.clicked.connect(self.segment_reset_requested)
+        self.btn_trim_reset.setEnabled(False)
+        lay.addWidget(self.btn_trim_reset)
+
+        self.btn_trim_next_track = QPushButton()
+        self.btn_trim_next_track.setObjectName("SuccessButton")
+        self.btn_trim_next_track.setMinimumHeight(36)
+        self.btn_trim_next_track.clicked.connect(self.pick_target_from_trim_requested)
+        self.btn_trim_next_track.setEnabled(False)
+        lay.addWidget(self.btn_trim_next_track)
+
+        lay.addStretch(1)
+        return w
+
+    def _on_trim_transition_ui_changed(self) -> None:
+        t_type = str(self.combo_transition.currentData() or TransitionType.HARD_CUT.value)
+        dur = float(self.sl_transition_dur.value())
+        self._sync_transition_enabled_state()
+        self.transition_changed.emit(t_type, dur)
+
+    def _sync_transition_enabled_state(self) -> None:
+        n_en = len(self._trim_plan.enabled_segments()) if self._trim_plan is not None else 0
+        multi = n_en > 1
+        t_type = str(self.combo_transition.currentData() or TransitionType.HARD_CUT.value)
+        self.combo_transition.setEnabled(multi)
+        self.sl_transition_dur.setEnabled(multi and t_type != TransitionType.HARD_CUT.value)
+        self.lbl_transition_hint.setText(
+            tr("trim.trans_multi_hint") if multi else tr("trim.trans_single_hint")
+        )
+
+    def _clear_trim_rows(self) -> None:
+        for row in self._trim_rows:
+            holder = row.get("widget")
+            if isinstance(holder, QWidget):
+                self.trim_segments_layout.removeWidget(holder)
+                holder.deleteLater()
+        self._trim_rows.clear()
+        self._trim_row_sig = None
+
+    def set_segment_plan(
+        self,
+        plan: SegmentPlan | None,
+        active_pts: float = 0.0,
+        has_video: bool = False,
+        has_track: bool = False,
+        tracked_ranges: list[tuple[float, float]] | None = None,
+    ) -> None:
+        """Update Trim tab UI without rebuilding rows during label typing."""
+        self._trim_plan = plan
+        self._trim_active_pts = float(active_pts)
+        self._trim_has_video = bool(has_video)
+        self._trim_has_track = bool(has_track)
+        self._trim_tracked_ranges = list(tracked_ranges) if tracked_ranges is not None else None
+
+        self.btn_trim_next_track.setEnabled(self._trim_has_video)
+        self.btn_trim_next_track.setText(
+            tr("trim.retrack") if self._trim_has_track else tr("trim.next_track")
+        )
+
+        if plan is None or not self._trim_has_video:
+            self._clear_trim_rows()
+            self.lbl_trim_empty.show()
+            self.lbl_trim_summary.setText(tr("trim.no_video"))
+            self.lbl_trim_untracked_warn.hide()
+            self.btn_trim_reset.setEnabled(False)
+            self._sync_transition_enabled_state()
+            return
+
+        self.lbl_trim_empty.hide()
+        enabled = plan.enabled_segments()
+        eff_dur = plan.effective_duration_sec()
+        self.lbl_trim_summary.setText(
+            tr(
+                "trim.summary_text",
+                en=len(enabled),
+                tot=len(plan.segments),
+                eff=self._fmt_seg_time(eff_dur),
+                full=self._fmt_seg_time(plan.duration_sec),
+            )
+        )
+        self.btn_trim_reset.setEnabled(not plan.is_full_single_segment())
+
+        # Warn gently if user re-enabled a segment outside previously tracked ranges
+        untracked_exists = False
+        if self._trim_has_track and self._trim_tracked_ranges is not None:
+            for seg in enabled:
+                if not is_range_covered_by(seg.start_sec, seg.end_sec, self._trim_tracked_ranges):
+                    untracked_exists = True
+                    break
+        self.lbl_trim_untracked_warn.setVisible(untracked_exists)
+
+        # Sync transition widgets without re-emitting signals
+        self.combo_transition.blockSignals(True)
+        idx_t = self.combo_transition.findData(plan.transition_type.value)
+        if idx_t >= 0:
+            self.combo_transition.setCurrentIndex(idx_t)
+        self.combo_transition.blockSignals(False)
+        if not self.sl_transition_dur.is_dragging():
+            self.sl_transition_dur.set_value(plan.transition_duration_sec, emit=False)
+        self._sync_transition_enabled_state()
+
+        # Rebuild row widgets only when structural signature changes (preserves QLineEdit focus!)
+        new_sig = tuple(
+            (s.seg_id, round(s.start_sec, 4), round(s.end_sec, 4), bool(s.enabled))
+            for s in plan.segments
+        )
+        if new_sig != self._trim_row_sig:
+            self._clear_trim_rows()
+            self._trim_row_sig = new_sig
+            for i, seg in enumerate(plan.segments):
+                row_w = QWidget()
+                rl = QVBoxLayout(row_w)
+                rl.setContentsMargins(6, 5, 6, 5)
+                rl.setSpacing(4)
+
+                top_l = QHBoxLayout()
+                top_l.setContentsMargins(0, 0, 0, 0)
+                top_l.setSpacing(6)
+
+                chk = QCheckBox()
+                chk.setChecked(seg.enabled)
+                chk.setToolTip(tip("trim.segment_toggle"))
+                chk.toggled.connect(
+                    lambda checked, idx=i: self.segment_enable_toggled.emit(idx, bool(checked))
+                )
+                top_l.addWidget(chk)
+
+                btn_jump = QPushButton(
+                    f"#{i + 1}  {self._fmt_seg_time(seg.start_sec)}–{self._fmt_seg_time(seg.end_sec)} "
+                    f"({seg.duration_sec:.1f}s)"
+                )
+                btn_jump.setStyleSheet(
+                    "text-align: left; border: none; background: transparent; padding: 2px 4px; "
+                    "font-family: Consolas, monospace; font-size: 11px;"
+                )
+                btn_jump.setCursor(Qt.CursorShape.PointingHandCursor)
+                btn_jump.setToolTip(tip("trim.segment_jump"))
+                btn_jump.clicked.connect(
+                    lambda _c=False, t=seg.start_sec: self.segment_jump_requested.emit(float(t))
+                )
+                top_l.addWidget(btn_jump, 1)
+                rl.addLayout(top_l)
+
+                edit_lbl = QLineEdit()
+                edit_lbl.setPlaceholderText(tr("trim.label_placeholder"))
+                edit_lbl.setText(seg.label)
+                edit_lbl.setToolTip(tip("trim.label_input"))
+                edit_lbl.textEdited.connect(
+                    lambda txt, idx=i: self.segment_label_changed.emit(idx, txt)
+                )
+                rl.addWidget(edit_lbl)
+
+                self.trim_segments_layout.addWidget(row_w)
+                self._trim_rows.append(
+                    {"widget": row_w, "chk": chk, "btn_jump": btn_jump, "edit": edit_lbl}
+                )
+
+        # In-place active highlight & label sync (never steals focus)
+        active_idx = plan.segment_index_at(self._trim_active_pts)
+        for i, (seg, row) in enumerate(zip(plan.segments, self._trim_rows)):
+            row_w = row["widget"]
+            chk = row["chk"]
+            btn_jump = row["btn_jump"]
+            edit_lbl = row["edit"]
+            assert isinstance(row_w, QWidget)
+            assert isinstance(chk, QCheckBox)
+            assert isinstance(btn_jump, QPushButton)
+            assert isinstance(edit_lbl, QLineEdit)
+
+            if i == active_idx:
+                border = "#3B82F6" if seg.enabled else "#71717A"
+                bg = "#17253B" if seg.enabled else "#26262E"
+            else:
+                border = "#2E2E36"
+                bg = "#18181B" if seg.enabled else "#141417"
+            row_w.setStyleSheet(
+                f"QWidget {{ background-color: {bg}; border: 1px solid {border}; border-radius: 5px; }}"
+                "QCheckBox, QPushButton { border: none; background: transparent; }"
+            )
+            text_color = "#F4F4F5" if seg.enabled else "#71717A"
+            btn_jump.setStyleSheet(
+                f"text-align: left; border: none; background: transparent; padding: 2px 4px; "
+                f"font-family: Consolas, monospace; font-size: 11px; color: {text_color};"
+            )
+            if not edit_lbl.hasFocus() and edit_lbl.text() != seg.label:
+                edit_lbl.blockSignals(True)
+                edit_lbl.setText(seg.label)
+                edit_lbl.blockSignals(False)
+            if chk.isChecked() != seg.enabled:
+                chk.blockSignals(True)
+                chk.setChecked(seg.enabled)
+                chk.blockSignals(False)
+
+    def refresh_trim_active_playhead(self, active_pts: float) -> None:
+        """Lightweight playhead highlight update without touching segment rows."""
+        if self._trim_plan is None or not self._trim_rows:
+            return
+        self._trim_active_pts = float(active_pts)
+        active_idx = self._trim_plan.segment_index_at(self._trim_active_pts)
+        for i, (seg, row) in enumerate(zip(self._trim_plan.segments, self._trim_rows)):
+            row_w = row["widget"]
+            assert isinstance(row_w, QWidget)
+            if i == active_idx:
+                border = "#3B82F6" if seg.enabled else "#71717A"
+                bg = "#17253B" if seg.enabled else "#26262E"
+            else:
+                border = "#2E2E36"
+                bg = "#18181B" if seg.enabled else "#141417"
+            row_w.setStyleSheet(
+                f"QWidget {{ background-color: {bg}; border: 1px solid {border}; border-radius: 5px; }}"
+                "QCheckBox, QPushButton { border: none; background: transparent; }"
+            )
 
     @staticmethod
     def _wrap_scroll(widget: QWidget) -> QScrollArea:
@@ -2315,11 +2634,15 @@ class InspectorPanel(QFrame):
         video_meta: VideoMetadata | None,
         out_w: int,
         out_h: int,
+        effective_duration_sec: float | None = None,
     ) -> None:
         """Sync loaded source video metadata and output resolution for live estimation."""
         self._export_video_meta = video_meta
         self._export_out_w = max(2, int(out_w))
         self._export_out_h = max(2, int(out_h))
+        self._export_effective_dur = (
+            float(effective_duration_sec) if effective_duration_sec is not None else None
+        )
         self._refresh_export_ui()
 
     def set_export_codec(self, codec: ExportCodec, emit: bool = False) -> None:
@@ -2547,7 +2870,10 @@ class InspectorPanel(QFrame):
 
         # Live bitrate & file size estimate
         fps = (meta.fps if meta and meta.fps > 1e-3 else 30.0)
-        dur = (meta.duration if meta and meta.duration > 0.0 else 0.0)
+        if self._export_effective_dur is not None and self._export_effective_dur >= 0.0:
+            dur = float(self._export_effective_dur)
+        else:
+            dur = (meta.duration if meta and meta.duration > 0.0 else 0.0)
         est = estimate_export_size(
             config=cfg,
             out_w=self._export_out_w,
@@ -2583,11 +2909,62 @@ class InspectorPanel(QFrame):
 
     def retranslate_ui(self) -> None:
         """Refresh all localized labels, combo box display texts, and hover tooltips live."""
-        # Tab titles
-        self.tabs.setTabText(0, tr("tab.framing"))
-        self.tabs.setTabText(1, tr("tab.color"))
-        self.tabs.setTabText(2, tr("tab.watermark"))
-        self.tabs.setTabText(3, tr("tab.export"))
+        # Tab titles (order: Trim -> Framing -> Color -> Watermark -> Export)
+        self.tabs.setTabText(0, tr("tab.trim"))
+        self.tabs.setTabText(1, tr("tab.framing"))
+        self.tabs.setTabText(2, tr("tab.color"))
+        self.tabs.setTabText(3, tr("tab.watermark"))
+        self.tabs.setTabText(4, tr("tab.export"))
+
+        # --- Trim Tab ---
+        self.gb_trim_summary.setTitle(tr("trim.group_summary"))
+        self.lbl_trim_shortcut_hint.setText(tr("trim.shortcut_hint"))
+        self.lbl_trim_untracked_warn.setText(tr("trim.untracked_warn"))
+        self.gb_trim_segments.setTitle(tr("trim.group_segments"))
+        self.lbl_trim_empty.setText(tr("trim.no_video"))
+        self.gb_trim_transition.setTitle(tr("trim.group_transition"))
+        self.gb_trim_transition.setToolTip(tip("trim.transition"))
+        self.combo_transition.setToolTip(tip("trim.transition"))
+        trans_map = {
+            TransitionType.HARD_CUT.value: ("trim.trans_hard_cut", "trim.trans_hard_cut"),
+            TransitionType.CROSS_DISSOLVE.value: (
+                "trim.trans_cross_dissolve",
+                "trim.trans_cross_dissolve",
+            ),
+            TransitionType.DIP_BLACK.value: ("trim.trans_dip_black", "trim.trans_dip_black"),
+            TransitionType.DIP_WHITE.value: ("trim.trans_dip_white", "trim.trans_dip_white"),
+        }
+        self.combo_transition.blockSignals(True)
+        for i in range(self.combo_transition.count()):
+            val = str(self.combo_transition.itemData(i))
+            if val in trans_map:
+                lbl_k, tip_k = trans_map[val]
+                self.combo_transition.setItemText(i, tr(lbl_k))
+                self.combo_transition.setItemData(i, tip(tip_k), Qt.ItemDataRole.ToolTipRole)
+        self.combo_transition.blockSignals(False)
+        self.sl_transition_dur.set_title(tr("trim.trans_duration"))
+        self.sl_transition_dur.set_tooltip_key("trim.trans_duration")
+        self.btn_trim_reset.setText(tr("trim.reset_full"))
+        self.btn_trim_reset.setToolTip(tip("trim.reset_full"))
+        self.btn_trim_next_track.setToolTip(tip("trim.next_track"))
+        for row in self._trim_rows:
+            edit_lbl = row.get("edit")
+            chk = row.get("chk")
+            btn_jump = row.get("btn_jump")
+            if isinstance(edit_lbl, QLineEdit):
+                edit_lbl.setPlaceholderText(tr("trim.label_placeholder"))
+                edit_lbl.setToolTip(tip("trim.label_input"))
+            if isinstance(chk, QCheckBox):
+                chk.setToolTip(tip("trim.segment_toggle"))
+            if isinstance(btn_jump, QPushButton):
+                btn_jump.setToolTip(tip("trim.segment_jump"))
+        self.set_segment_plan(
+            self._trim_plan,
+            active_pts=self._trim_active_pts,
+            has_video=self._trim_has_video,
+            has_track=self._trim_has_track,
+            tracked_ranges=self._trim_tracked_ranges,
+        )
 
         # --- Framing Tab ---
         self.gb_custom_res.setTitle(tr("framing.group_custom_res"))

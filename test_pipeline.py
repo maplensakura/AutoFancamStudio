@@ -2876,6 +2876,303 @@ def run_v32b_tests() -> None:
     )
 
 
+def run_v33a_tests() -> None:
+    """Phase 3.3-A tests: SegmentPlan, playback skip, keep-range sampling/tracking, UI & shortcut guard."""
+    import os
+    from PySide6.QtCore import Qt
+    from PySide6.QtGui import QKeyEvent
+    from PySide6.QtWidgets import QApplication, QLineEdit
+
+    from core.sampler import IdentityBank, PersonDetection, extract_keyframes
+    from core.segments import (
+        ExportMode,
+        SegmentPlan,
+        TransitionType,
+        build_segment_output_filename,
+        clamp_timestamp_to_ranges,
+        is_range_covered_by,
+        normalize_keep_ranges,
+        sample_timestamps_in_ranges,
+        sanitize_segment_label,
+    )
+    from core.tracker import DualLockTracker, TrackFrame, TrackerConfig, recompute_smoothing
+    from core.transform import (
+        TransformParams,
+        apply_stabilization_to_track,
+        default_handheld_stabilization_config,
+    )
+    from ui.i18n import get_language, set_language
+    from ui.main_window import MainWindow
+    from ui.undo_manager import StudioUndoManager
+
+    print("\n[v3.3-A] Running SegmentPlan, playback skip, keep-range tracking & UI smoke tests...")
+
+    # 1) SegmentPlan model invariants & non-destructive edits
+    plan = SegmentPlan.full_video(10.0)
+    assert plan.is_full_single_segment(), "Fresh full-video plan must take fast path"
+    assert abs(plan.effective_duration_sec() - 10.0) < 1e-6
+
+    # Too-short boundary rejection (< 0.10s)
+    assert not plan.set_in(0.05)
+    assert not plan.set_out(9.95)
+    assert not plan.split_at(0.02)
+
+    assert plan.set_in(1.0)
+    assert len(plan.segments) == 2 and not plan.segments[0].enabled and plan.segments[1].enabled
+    assert not plan.is_full_single_segment()
+    assert plan.set_out(9.0)
+    assert len(plan.segments) == 3 and plan.segments[1].enabled and not plan.segments[2].enabled
+    assert plan.split_at(4.0) and plan.split_at(6.0)
+    assert len(plan.segments) == 5
+    # Disable middle segment [4.0, 6.0] (index 2)
+    assert plan.toggle_segment_enabled(2)
+    assert [round(s.start_sec, 2) for s in plan.enabled_segments()] == [1.0, 6.0]
+    assert abs(plan.effective_duration_sec() - 6.0) < 1e-6
+
+    # Cross dissolve overlap deduction & clamp
+    plan.set_transition(TransitionType.CROSS_DISSOLVE, 0.5)
+    assert abs(plan.effective_duration_sec() - 5.5) < 1e-6
+    plan.set_transition(TransitionType.DIP_BLACK, 0.5)
+    assert abs(plan.effective_duration_sec() - 6.0) < 1e-6
+
+    # Guard: refuse disabling last remaining enabled segment
+    assert plan.set_segment_enabled(1, False)
+    assert not plan.set_segment_enabled(3, False), "Must refuse disabling last enabled segment"
+    assert plan.set_segment_enabled(1, True)
+    assert plan.set_segment_label(1, "intro")
+    assert plan.set_segment_label(3, "chorus/final*")
+
+    # Serialization round-trip
+    restored = SegmentPlan.from_dict(plan.to_dict())
+    assert len(restored.segments) == len(plan.segments)
+    assert restored.enabled_ranges() == plan.enabled_ranges()
+    assert restored.transition_type == TransitionType.DIP_BLACK
+    assert restored.segments[3].label == "chorus/final*"
+
+    # Reset full
+    assert plan.reset_full()
+    assert plan.is_full_single_segment()
+
+    # Filename sanitization
+    assert sanitize_segment_label("CON") == "CON_clip"
+    assert sanitize_segment_label('  chorus: part 1 / *?  ') == "chorus_part_1"
+    fn1 = build_segment_output_filename("aespa:live*2026", 1, 4, "ending_fairy", "mp4")
+    fn2 = build_segment_output_filename("my_fancam", 2, 12, "", ".mov")
+    fn3 = build_segment_output_filename("my_fancam", 1, 3, "副歌/特寫", ".mp4")
+    assert fn1 == "aespa_live_2026_01_ending_fairy.mp4", fn1
+    assert fn2 == "my_fancam_02.mov", fn2
+    assert fn3 == "my_fancam_01_副歌_特寫.mp4", fn3
+    assert is_range_covered_by(1.0, 3.0, [(0.8, 3.2)])
+    assert not is_range_covered_by(1.0, 5.0, [(0.8, 3.2)])
+
+    # 2) WYSIWYG playback skip resolution
+    skip_plan = SegmentPlan.full_video(10.0)
+    skip_plan.split_at(3.0)
+    skip_plan.split_at(6.0)
+    skip_plan.set_segment_enabled(1, False)  # Keep [0..3] and [6..10]
+    assert abs((skip_plan.resolve_playback_start(4.2) or 0.0) - 6.0) < 1e-6
+    assert abs((skip_plan.resolve_playback_start(9.99) or 0.0) - 0.0) < 1e-6
+    assert skip_plan.resolve_playback_tick(1.5, fps=30.0) == ("continue", None)
+    act, tgt = skip_plan.resolve_playback_tick(2.99, fps=30.0)
+    assert act == "jump" and tgt is not None and abs(tgt - 6.0) < 1e-6, (act, tgt)
+    act_end, _ = skip_plan.resolve_playback_tick(9.99, fps=30.0)
+    assert act_end == "stop", act_end
+
+    # Contiguous enabled split must NOT jump/pause
+    contig_plan = SegmentPlan.full_video(10.0)
+    contig_plan.split_at(5.0)
+    assert contig_plan.resolve_playback_tick(4.99, fps=30.0) == ("continue", None)
+
+    # 3) Enabled-segment keyframe sampling & segmented tracking with 0 AI calls in disabled gap
+    ffmpeg_path = find_ffmpeg()
+    assert ffmpeg_path is not None, "FFmpeg must be available"
+    work_dir = Path("test_outputs") / "v33a"
+    work_dir.mkdir(parents=True, exist_ok=True)
+    vid = _generate_synthetic_video(work_dir / "synth_trim.mp4", ffmpeg_path)  # 4.0s @ 30fps
+
+    keep_ranges = [(0.4, 1.4), (2.6, 3.6)]
+    norm_r = normalize_keep_ranges(keep_ranges, 4.0)
+    sampled_ts = sample_timestamps_in_ranges(norm_r, 12)
+    assert len(sampled_ts) == 12
+    for t in sampled_ts:
+        assert any(s - 1e-4 <= t <= e + 1e-4 for s, e in norm_r), f"Out of range ts={t}"
+    assert clamp_timestamp_to_ranges(2.0, norm_r) in (
+        clamp_timestamp_to_ranges(1.4, norm_r),
+        clamp_timestamp_to_ranges(2.6, norm_r),
+    )
+
+    class _StubDetector:
+        device_summary = "stub"
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def detect(self, frame_bgr, conf=0.35, scale_to=None):
+            self.calls += 1
+            h, w = frame_bgr.shape[:2]
+            sx = (scale_to[0] / float(w)) if scale_to else 1.0
+            sy = (scale_to[1] / float(h)) if scale_to else 1.0
+            return [
+                PersonDetection(
+                    det_id=0,
+                    bbox=(80 * sx, 40 * sy, 160 * sx, 200 * sy),
+                    confidence=0.95,
+                    area=(80 * sx) * (160 * sy),
+                )
+            ]
+
+        def detect_batch(self, frames_bgr, conf=0.35, scale_to=None):
+            return [self.detect(f, conf=conf, scale_to=scale_to) for f in frames_bgr]
+
+    class _StubReID:
+        device_summary = "stub"
+
+        def extract(self, frame_bgr, boxes):
+            from core.reid import BodyFeature
+
+            vec = np.zeros(8, dtype=np.float32)
+            vec[0] = 1.0
+            col = np.zeros(8, dtype=np.float32)
+            col[0] = 1.0
+            return [BodyFeature(deep_embedding=vec, color_descriptor=col) for _ in boxes]
+
+        def extract_batch(self, frames_bgr, boxes_per_frame):
+            return [self.extract(f, b) for f, b in zip(frames_bgr, boxes_per_frame)]
+
+    det_kf = _StubDetector()
+    _meta, kfs = extract_keyframes(
+        vid, num_samples=12, detector=det_kf, keep_ranges=keep_ranges
+    )
+    assert len(kfs) == 12
+    for kf in kfs:
+        assert any(s - 0.12 <= kf.timestamp <= e + 0.12 for s, e in keep_ranges), (
+            f"Keyframe leaked into skipped range: {kf.timestamp:.3f}s"
+        )
+
+    det_trk = _StubDetector()
+    bank = IdentityBank()
+    bank.add_sample(
+        kfs[0].frame_bgr,
+        (80.0, 40.0, 160.0, 200.0),
+        timestamp=kfs[0].timestamp,
+        reid_extractor=_StubReID(),
+    )
+    tracker = DualLockTracker(
+        config=TrackerConfig(detect_stride=1, verbose=False, use_hw_decode=False),
+        detector=det_trk,
+        reid_extractor=_StubReID(),
+        enable_face=False,
+    )
+    res = tracker.track_video(vid, bank, keep_ranges=keep_ranges)
+    assert res.tracked_ranges is not None and len(res.tracked_ranges) == 2
+    assert [f.frame_index for f in res.frames] == list(range(len(res.frames)))
+    disabled_cnt = sum(1 for f in res.frames if f.state == "untracked_disabled")
+    assert disabled_cnt > 30, f"Expected untracked disabled gap frames, got {disabled_cnt}"
+    assert det_trk.calls < 90, f"Expected disabled gap to skip AI inference, got {det_trk.calls} calls"
+
+    # Segment-isolated smoothing & stabilization must not crash or bleed
+    recompute_smoothing(res, one_euro_min_cutoff=0.35, deadzone_ratio=0.02)
+    stab_cfg = default_handheld_stabilization_config()
+    stab_cfg.auto_zoom = True
+    apply_stabilization_to_track(res, TransformParams.from_aspect("9:16"), stab_cfg)
+    assert len(getattr(res, "stabilization_states", [])) == len(res.frames)
+    assert len(getattr(res, "auto_zooms", [])) == len(res.frames)
+
+    # Save/load round-trip preserves tracked_ranges
+    trk_json = work_dir / "track_seg.json"
+    res.save(trk_json)
+    res_loaded = res.load(trk_json)
+    assert res_loaded.tracked_ranges == res.tracked_ranges
+
+    # 4) Headless Qt UI smoke: onboarding banner, 5 tabs order, Undo/Redo (0 traj recomputes) & focus guard
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    app = QApplication.instance() or QApplication([])
+    saved_lang = get_language()
+    win = MainWindow()
+    try:
+        assert win.inspector.tabs.count() == 5, f"Expected 5 tabs, got {win.inspector.tabs.count()}"
+        win.load_video(str(vid))
+        app.processEvents()
+        assert not win.onboarding_banner.isHidden(), "Onboarding banner must show after load_video"
+        assert win.segment_plan is not None and win.segment_plan.is_full_single_segment()
+
+        # Click "Trim Segments First" -> banner hides & switches to Trim tab (0)
+        win.btn_onboard_trim.click()
+        app.processEvents()
+        assert win.onboarding_banner.isHidden()
+        assert win.inspector.tabs.currentIndex() == 0
+
+        # Trim edit + Undo/Redo must require 0 trajectory recomputations
+        win.seek_to_frame(40)  # ~2.0s
+        win._flush_scrub_seek()
+        prev_state = win._capture_undo_state()
+        win._on_trim_split()
+        app.processEvents()
+        assert len(win.segment_plan.segments) == 2
+        next_state = win._capture_undo_state()
+        assert not StudioUndoManager.needs_trajectory_recompute(prev_state, next_state)
+
+        win._on_trim_toggle_current_segment()
+        app.processEvents()
+        assert len(win.segment_plan.enabled_segments()) == 1
+        assert win.undo()
+        assert len(win.segment_plan.enabled_segments()) == 2
+        assert win.undo()
+        assert len(win.segment_plan.segments) == 1
+        assert win.redo()
+        assert len(win.segment_plan.segments) == 2
+
+        # Focus guard: typing I / O / S / Delete inside QLineEdit MUST NOT mutate segment_plan
+        segs_before = win.segment_plan.to_dict()
+        lbl_edit = None
+        for row in win.inspector._trim_rows:
+            if isinstance(row.get("edit"), QLineEdit):
+                lbl_edit = row["edit"]
+                break
+        assert lbl_edit is not None
+        win.show()
+        app.processEvents()
+        lbl_edit.setFocus(Qt.FocusReason.ActiveWindowFocusReason)
+        app.processEvents()
+        for qkey, ch in (
+            (Qt.Key.Key_I, "i"),
+            (Qt.Key.Key_O, "o"),
+            (Qt.Key.Key_S, "s"),
+            (Qt.Key.Key_Delete, ""),
+        ):
+            ev = QKeyEvent(QKeyEvent.Type.KeyPress, qkey, Qt.KeyboardModifier.NoModifier, ch)
+            win.keyPressEvent(ev)
+        assert win.segment_plan.to_dict() == segs_before, "Text-input focus guard failed!"
+
+        # Also test with watermark QLineEdit focused
+        win.inspector.tabs.setCurrentIndex(3)
+        win.inspector.edit_wm_text.setFocus(Qt.FocusReason.ActiveWindowFocusReason)
+        app.processEvents()
+        win.keyPressEvent(
+            QKeyEvent(QKeyEvent.Type.KeyPress, Qt.Key.Key_S, Qt.KeyboardModifier.NoModifier, "s")
+        )
+        assert win.segment_plan.to_dict() == segs_before
+
+        # 4-language live switch sanity check
+        for lang_code in ("zh_TW", "en", "ja", "ko"):
+            win.set_language_code(lang_code, persist=False)
+            app.processEvents()
+            assert win.inspector.tabs.tabText(0).strip()
+    finally:
+        win.set_language_code(saved_lang, persist=False)
+        if win._probe_worker is not None:
+            win._probe_worker.wait(5000)
+        win.close()
+        app.processEvents()
+
+    print(
+        f"    OK [v3.3-A]: SegmentPlan invariants, playback skip, "
+        f"keep-range sampling (12/12 in-range), segmented tracking "
+        f"(det_calls={det_trk.calls}, disabled_frames={disabled_cnt}), "
+        f"onboarding banner, 5 tabs, Undo/Redo (0 traj recomputes) & text-input shortcut guard passed."
+    )
+
+
 def run_self_test() -> int:
     print("\n[1/7] Checking environment & core imports...")
     rep = print_environment_report(get_environment_report(probe_hw=True))
@@ -3387,6 +3684,7 @@ def run_self_test() -> int:
     run_v31_tests()
     run_v32a_tests()
     run_v32b_tests()
+    run_v33a_tests()
     exporter = VideoExporter(ffmpeg_path=ffmpeg_path)
     export_transform = TransformParams.from_aspect(
         "9:16", zoom=1.10, rotation_deg=8.5, headroom_y=0.08
@@ -3780,6 +4078,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Run v3.2-B tests (Rec.709 Vectorscope, Skin ROI, Color Profiles & UI)",
     )
+    p.add_argument(
+        "--test-v33a",
+        action="store_true",
+        help="Run v3.3-A tests (SegmentPlan, playback skip, keep-range sampling/tracking, UI & focus guard)",
+    )
     p.add_argument("--video", type=str, help="Input video path")
     p.add_argument("--output", type=str, help="Output video path")
     p.add_argument("--samples", type=int, default=12, help="Number of keyframes (5-20, default 12)")
@@ -3867,6 +4170,10 @@ def main() -> int:
     if args.test_v32b:
         run_v32b_tests()
         print("\nV3.2-B TESTS PASSED.")
+        return 0
+    if args.test_v33a:
+        run_v33a_tests()
+        print("\nV3.3-A TESTS PASSED.")
         return 0
     if args.self_test:
         return run_self_test()

@@ -10,6 +10,7 @@ import numpy as np
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QColor, QFont, QImage, QMouseEvent, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
+    QCheckBox,
     QComboBox,
     QDialog,
     QFrame,
@@ -26,6 +27,7 @@ from PySide6.QtWidgets import (
 )
 
 from core.sampler import SampledKeyframe, YOLOPersonDetector
+from core.segments import clamp_timestamp_to_ranges
 from core.tracker import IdentityBank, TrackResult, TrackerConfig
 from core.video_io import VideoMetadata
 from ui.i18n import tip, tr
@@ -220,6 +222,7 @@ class TargetPickerDialog(QDialog):
         default_proxy_dim: int = 1280,
         one_euro_min_cutoff: float = 0.30,
         deadzone_ratio: float = 0.025,
+        keep_ranges: Sequence[tuple[float, float]] | None = None,
         parent=None,
     ) -> None:
         super().__init__(parent)
@@ -231,6 +234,9 @@ class TargetPickerDialog(QDialog):
         self.default_proxy_dim = default_proxy_dim
         self._one_euro_min_cutoff = float(one_euro_min_cutoff)
         self._deadzone_ratio = float(deadzone_ratio)
+        self._keep_ranges: list[tuple[float, float]] | None = (
+            [(float(s), float(e)) for s, e in keep_ranges] if keep_ranges else None
+        )
 
         self._selections: dict[int, int] = {}  # sample_index -> det_id
         self._tiles: dict[int, _KeyframeTile] = {}
@@ -269,6 +275,11 @@ class TargetPickerDialog(QDialog):
         self.lbl_step_sub.setWordWrap(True)
         title_col.addWidget(self.lbl_step_title)
         title_col.addWidget(self.lbl_step_sub)
+        self.chk_keep_ranges_only = QCheckBox()
+        self.chk_keep_ranges_only.setChecked(bool(self._keep_ranges))
+        self.chk_keep_ranges_only.setVisible(bool(self._keep_ranges))
+        self.chk_keep_ranges_only.toggled.connect(self._on_keep_ranges_toggled)
+        title_col.addWidget(self.chk_keep_ranges_only)
         hl.addLayout(title_col, 1)
 
         self.lbl_keyframes = QLabel()
@@ -395,6 +406,12 @@ class TargetPickerDialog(QDialog):
         self.btn_clear.setText(tr("picker.clear"))
         self.btn_cancel.setText(tr("picker.cancel"))
         self.btn_start.setText(tr("picker.start"))
+        if self._keep_ranges:
+            tot_keep = sum(max(0.0, e - s) for s, e in self._keep_ranges)
+            self.chk_keep_ranges_only.setText(
+                tr("picker.keep_ranges_only", n=len(self._keep_ranges), dur=tot_keep)
+            )
+            self.chk_keep_ranges_only.setToolTip(tip("picker.keep_ranges_only"))
         if not self.lbl_status.text():
             self.lbl_status.setText(tr("picker.ready"))
         self._update_selection_label()
@@ -425,10 +442,20 @@ class TargetPickerDialog(QDialog):
             self.grid_layout.addWidget(tile, r, c, Qt.AlignmentFlag.AlignTop)
         self._update_selection_label()
 
+    def active_keep_ranges(self) -> list[tuple[float, float]] | None:
+        if self._keep_ranges and self.chk_keep_ranges_only.isChecked():
+            return list(self._keep_ranges)
+        return None
+
+    def _on_keep_ranges_toggled(self, _checked: bool) -> None:
+        if self._extract_worker is None and self._track_worker is None:
+            self._start_extraction()
+
     def _compute_next_resample_target(self, tile: _KeyframeTile) -> tuple[float, int]:
-        """Pick the next valid cycle offset timestamp inside video bounds."""
+        """Pick the next valid cycle offset timestamp inside video bounds (or active keep ranges)."""
         duration = float(self.video_meta.duration) if (self.video_meta and self.video_meta.duration > 0.0) else 0.0
         max_ts = max(0.0, duration - 0.05) if duration > 0.05 else 0.0
+        keep = self.active_keep_ranges()
         n_off = len(_TILE_REFRESH_OFFSETS)
         start_step = tile.refresh_step
         cur_ts = float(tile.keyframe.timestamp)
@@ -438,7 +465,12 @@ class TargetPickerDialog(QDialog):
         for k in range(n_off):
             step_idx = (start_step + k) % n_off
             cand_raw = tile.orig_timestamp + _TILE_REFRESH_OFFSETS[step_idx]
-            cand_ts = max(0.0, min(max_ts, cand_raw)) if max_ts > 0.0 else 0.0
+            if keep:
+                cand_ts = clamp_timestamp_to_ranges(cand_raw, keep)
+                if max_ts > 0.0:
+                    cand_ts = max(0.0, min(max_ts, cand_ts))
+            else:
+                cand_ts = max(0.0, min(max_ts, cand_raw)) if max_ts > 0.0 else 0.0
             if k == 0:
                 fallback_ts = cand_ts
                 fallback_step = (step_idx + 1) % n_off
@@ -477,6 +509,7 @@ class TargetPickerDialog(QDialog):
             detector=self.detector,
             proxy_max_dim=self.default_proxy_dim,
             duration_hint=dur_hint,
+            keep_ranges=self.active_keep_ranges(),
             parent=self,
         )
         worker.finished_ok.connect(self._on_single_resample_ok)
@@ -575,6 +608,7 @@ class TargetPickerDialog(QDialog):
         self.btn_clear.setEnabled(not busy)
         self.combo_stride.setEnabled(not busy)
         self.combo_face.setEnabled(not busy)
+        self.chk_keep_ranges_only.setEnabled(not busy)
         self.btn_start.setEnabled(not busy and len(self._selections) > 0)
 
     def _start_extraction(self) -> None:
@@ -589,6 +623,7 @@ class TargetPickerDialog(QDialog):
             num_samples=self.spin_samples.value(),
             proxy_max_dim=self.default_proxy_dim,
             detector=self.detector,
+            keep_ranges=self.active_keep_ranges(),
             parent=self,
         )
         self._extract_worker.status.connect(self.lbl_status.setText)
@@ -646,6 +681,7 @@ class TargetPickerDialog(QDialog):
             tracker_config=cfg,
             detector=self.detector,
             enable_face=enable_face,
+            keep_ranges=self.active_keep_ranges(),
             parent=self,
         )
         self._track_worker.status.connect(self.lbl_status.setText)
