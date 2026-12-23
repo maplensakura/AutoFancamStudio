@@ -124,8 +124,8 @@ python -m venv .venv
 
 ## Support the Project
 
-AutoFancam Studio is built and maintained independently by **[@maplensakura](https://x.com/maplensakura)**.  
-If this tool saves you hours editing concert fancams, consider supporting development:
+AutoFancam Studio is built and maintained independently by [@maplensakura](https://x.com/maplensakura).
+If you enjoy this tool and it helps you with your fancams, please show lots of love and support to **Sakura** and **LE SSERAFIM**! 🌸✨
 
 [![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-maplensakura-FFDD00?style=for-the-badge&logo=buy-me-a-coffee&logoColor=000000)](https://buymeacoffee.com/maplensakura)
 
@@ -148,3 +148,10 @@ If this tool saves you hours editing concert fancams, consider supporting develo
 
 ### 授權與聲明
 本專案採用 **GNU AGPL-3.0** 開源授權；InsightFace `buffalo_l` 預訓練模型僅限非商業研究用途，不隨公開版本打包。詳見 [LICENSE](LICENSE) 與 [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md)。
+
+### 支持與致謝
+
+AutoFancam Studio 由 [@maplensakura](https://x.com/maplensakura) 獨立開發與維護。
+如果你也喜歡這個工具、覺得它幫到你的話，就請多多支持 **Sakura（宮脇咲良）** 和 **LE SSERAFIM** 吧！🌸✨
+
+[![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-maplensakura-FFDD00?style=for-the-badge&logo=buy-me-a-coffee&logoColor=000000)](https://buymeacoffee.com/maplensakura)
