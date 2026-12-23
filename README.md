@@ -1,4 +1,4 @@
-# AutoFancam Studio v3.0.0
+# AutoFancam Studio v3.0.2
 
 [![Version](https://img.shields.io/badge/version-v3.0.0-3B82F6?style=flat-square)](https://github.com/maplensakura/AutoFancamStudio/releases)
 [![License: AGPL-3.0](https://img.shields.io/badge/license-GNU%20AGPL--3.0-10B981?style=flat-square)](LICENSE)
@@ -21,7 +21,7 @@
 
 ---
 
-## v3.0.0 Key Highlights
+## v3.0.2 Key Highlights
 
 - **⚡ 126 fps 2K60 GPU Export & Smart Auto Export**
   - End-to-end CUDA rendering + NVENC hardware encoding (`H.264 8-bit`, `H.265 8-bit & 10-bit main10`, `ProRes 422 Proxy/LT/Standard`, `DNxHR SQ/HQ/HQX`, `AV1`).
@@ -46,7 +46,7 @@
   - Basic grading (with Whites/Blacks + 3×3/5×5 median WB eyedropper), **7-Vector Color Slice** (including neutral-guarded Skin Tone), `.cube` 3D LUT (`17³`/`33³`/`65³`) with intensity slider, and standalone **Color Profiles** (`presets/color/`).
   - Unified `33³` float32 LUT baking guarantees visual parity across Preview (NumPy/CUDA), GPU Export, and CPU FFmpeg `lut3d` — always graded before watermark compositing.
 
-- **🎥 Tripod-Style Stabilization, Dynamic Auto Zoom & Fluid Playback**
+- **🎥 Tripod-Style Stabilization, Dynamic Auto Zoom & Fluid Playback, Also works on native 9:16 vertical footage with Zoom 1.15×–1.25× for handheld shake reduction.**
   - Offline lookahead **Stationary Lock** (Smart Core anti-arm-sway anchor) + **Vertical Lock** + anti-breathing **Dynamic Auto Zoom** with zero-black-corner protection.
   - One-click **720p Smooth Preview Proxy** for heavy 4K 10-bit 4:2:2 footage (while paused zoom, WB picking, and final export always use the full-resolution source).
   - **60-Step Global Undo/Redo** (`Ctrl+Z` / `Ctrl+Y`), PNG & custom font watermarks with ±1.5% center snap guides, **9:16 / 2:3 / 3:2 / 4:5 / 3:4 / 1:1 / 16:9 / Custom (Mod-2)** aspect ratios.
@@ -61,7 +61,7 @@
 | Requirement | Recommended | Minimum (CPU Fallback) |
 | :--- | :--- | :--- |
 | **OS** | Windows 10 / 11 (64-bit) | Windows 10 (64-bit) |
-| **GPU** | NVIDIA RTX GPU with ≥ 6 GB VRAM (CUDA + NVENC) | Any CPU (automatic safe CPU fallback) |
+| **GPU** | NVIDIA GPU with ≥ 6 GB VRAM (RTX recommended for FP16 speed; GTX 16xx supported in safe FP32 mode) | Any CPU (automatic safe CPU fallback) |
 | **RAM** | 16 GB or higher (for 4K60 footage) | 8 GB |
 | **Storage** | ~500 MB for AI models + workspace for exported videos | ~500 MB |
 
@@ -71,7 +71,7 @@
 
 ### Option A: Windows Portable Release (Recommended for Users)
 
-1. Download the latest `AutoFancamStudio_v3.0.0_Public.zip` from [GitHub Releases](https://github.com/maplensakura/AutoFancamStudio/releases).
+1. Download the latest `AutoFancamStudio_v3.0.2_Public.7z.001/002` from [GitHub Releases](https://github.com/maplensakura/AutoFancamStudio/releases).
 2. **Extract the entire ZIP folder** before running (do not launch inside the Windows ZIP preview).
 3. Double-click `AutoFancamStudio.exe`.
    - If Windows Defender SmartScreen appears on first launch, click **More info** → **Run anyway**.
@@ -133,14 +133,14 @@ If this tool saves you hours editing concert fancams, consider supporting develo
 
 ## 繁體中文簡介
 
-**AutoFancam Studio v3.0.0** 是一款專為 Windows 打造的本機端 AI 自動直拍（Fancam）製作工作站，將 4K60／10-bit 橫向舞台錄影自動轉化為穩定流暢的直式或自訂比例影片，無需上傳雲端即可在本機完成剪輯、追蹤、調色、浮水印與高畫質匯出。
+**AutoFancam Studio v3.0.2** 是一款專為 Windows 打造的本機端 AI 自動直拍（Fancam）製作工作站，將 4K60／10-bit 橫向舞台錄影自動轉化為穩定流暢的直式或自訂比例影片，無需上傳雲端即可在本機完成剪輯、追蹤、調色、浮水印與高畫質匯出。
 
 ### 核心亮點
 - **126 fps 2K60 GPU 極速匯出與智慧推薦**：支援 H.264 / H.265（8-bit 及 10-bit `main10`）、ProRes 422、DNxHR 與 AV1；自動依原片位深推薦 2K H.264（8-bit 社群通用）或 H.265 10-bit（防止舞台燈光色帶），保留色彩中繼資料並支援無損音訊直通（`-c:a copy`）。
 - **3× 超實時 4K60 雙鎖定 AI 追蹤與防 LED 誤鎖**：整合 YOLO11n、ArcFace 人臉辨識與 MobileNetV3 外觀 Re-ID，內建 **Anti-LED 大螢幕防誤鎖保護**，並支援單格重抽與真正前向重追蹤修復（Quick Re-Lock）。
 - **Timeline Pro 音訊聲浪剪輯與智能分段**：提供 1×–20× DaVinci 風格時間軸縮放平移、背景聲浪圖、段落邊界拖拉微調、Smart Cut 長離場剪輯建議、4 種實時轉場及合併／批次獨立匯出。
 - **DaVinci 等級調色示波器與統一 33³ 3D LUT**：具備 RGB 直方圖、Rec.709 矢量示波器、臉部局部 Skin ROI、7 向量分色、`.cube` 3D LUT 與獨立調色預設集，確保預覽與匯出色彩一致。
-- **6 步互動聚光燈教學與四語介面**：首次啟動自動偵測系統語系，支援繁體中文、English、日本語與 한국어即時切換；內建 720p 流暢預覽代理、60 步全域復原／重做、腳架式防震鎖定與動態 Auto Zoom。
+- **6 步互動聚光燈教學與四語介面**：首次啟動自動偵測系統語系，支援繁體中文、English、日本語與 한국어即時切換；內建 720p 流暢預覽代理、60 步全域復原／重做、腳架式防震鎖定，亦支援原生 9:16 直片搭配 Zoom 1.15×–1.25× 作手持防手震與動態 Auto Zoom。
 
 ### 快速開始
 1. **免安裝公開版（推薦）**：前往 Releases 下載 `AutoFancamStudio_v3.0.0_Public.zip`，**完整解壓縮**後執行 `AutoFancamStudio.exe`。首次啟動時內建下載視窗將引導您從官方上游直接下載必要 AI 模型至 `models/` 資料夾。
