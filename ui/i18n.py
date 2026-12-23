@@ -103,6 +103,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "preview.audio_unmute": "Unmute",
         "preview.audio_none": "No Audio Track",
         "top.about": "About",
+        "top.tutorial": "Tour",
         "top.language": "Lang:",
         "top.cancel": "Cancel",
         "top.export": "Export",
@@ -332,23 +333,28 @@ STRINGS: dict[str, dict[str, str]] = {
         "export.group_smart_rec": "Source Analysis & Smart Recommendation",
         "export.rec_no_video": "Load a video to analyze resolution, bit depth, and bitrate.",
         "export.rec_source_line": "Source: {w}×{h} @ {fps:.2f}fps · {bits} · {codec} · {br} (crop {crop_w}×{crop_h})",
-        "export.rec_summary_line": "Recommended: {out_w}×{out_h} · {codec} · {rc}\nReason: {res_reason}; {rc_reason}",
+        "export.rec_summary_line": "Recommended: {out_w}×{out_h} · {codec} · {rc}\nReason: {res_reason}; {codec_reason}; {rc_reason}",
         "export.rec_status_active": "● Smart Recommendation Active",
         "export.rec_status_custom": "● Custom Settings Active (auto-apply paused)",
         "export.rec_auto_apply": "Auto-apply recommendation when loading video",
         "export.rec_reapply": "Re-apply Recommended Profile",
         "export.rec_reason_res_4k_vertical": "Native 4K vertical source",
-        "export.rec_reason_res_4k_crop": "Native 4K 9:16 crop avoids unnecessary upscaling",
+        "export.rec_reason_res_4k_crop": "2K QHD (1440×2560) prevents YouTube/Shorts 1080p downgrade while keeping IG 2K sharpness",
         "export.rec_reason_res_1080p": "Best fit for 1080p/1440p effective crop",
         "export.rec_reason_res_720p": "Matches ≤720p source without inflating file size",
         "export.rec_reason_res_matched": "Matched to effective aspect crop",
         "export.rec_reason_res_custom": "Respects custom mod-2 width × height",
+        "export.rec_reason_codec_h264_nvenc": "8-bit source -> H.264 NVENC for 100% X / IG / TikTok / YouTube upload compatibility",
+        "export.rec_reason_codec_h264_cpu": "8-bit source -> H.264 CPU for 100% X / IG / TikTok / YouTube upload compatibility",
+        "export.rec_reason_codec_hevc10_nvenc": "10-bit source -> H.265 10-bit NVENC to preserve color gradients without banding",
+        "export.rec_reason_codec_hevc10_cpu": "10-bit source -> H.265 10-bit CPU to preserve color gradients without banding",
         "export.rec_reason_rc_auto_match_cap": "Capped at ≤1.25× source bitrate to avoid bloat",
         "export.rec_reason_rc_cq_master": "High source headroom supports near-master CQ",
         "export.rec_reason_rc_cq_high": "Balanced high-quality CQ for source bitrate",
         "export.group_quick": "One-Click Export Presets",
-        "export.preset_youtube_4k60_master": "YouTube 4K60 Master (H.265 10-bit · 80M)",
-        "export.preset_social_media": "TikTok / Reels / Shorts (H.264 1080p · 25M)",
+        "export.preset_social_2k": "Social 2K Universal (X / IG / YouTube · H.264 1440p)",
+        "export.preset_youtube_4k60_master": "YouTube 4K60 Master (H.265 10-bit · CQ 16)",
+        "export.preset_social_media": "Short-Form Lite 1080p (H.264 1080p · 25M)",
         "export.preset_editing_mezzanine": "Editing Mezzanine (ProRes 422 LT · MOV)",
         "export.group_codec": "Codec & Container",
         "export.probing_hw": "Probing hardware encoders...",
@@ -519,6 +525,42 @@ STRINGS: dict[str, dict[str, str]] = {
         "relock.mode_forward": "Forward re-track (fix tail + gap)",
         "relock.mode_local": "Local warning segment only",
         "relock.apply": "Apply Re-Lock",
+        # Spotlight Guided Tour
+        "tutorial.step_counter": "{cur} / {total}",
+        "tutorial.btn_prev": "Back",
+        "tutorial.btn_next": "Next",
+        "tutorial.btn_done": "Done",
+        "tutorial.btn_skip": "Skip",
+        "tutorial.step1_title": "1. Open Source Video",
+        "tutorial.step1_body": (
+            "Click 'Open Video' or drag & drop a concert recording here to begin. "
+            "For heavy 4K/10-bit footage, click '⚡ Smooth Proxy' on the preview toolbar for silky 720p playback."
+        ),
+        "tutorial.step2_title": "2. Timeline & Waveform Trimming",
+        "tutorial.step2_body": (
+            "Use the audio waveform and shortcuts [I] / [O] / [S] to trim or split segments non-destructively. "
+            "Hold Ctrl + Wheel to zoom up to 20x, or drag segment edges directly to fine-tune cuts."
+        ),
+        "tutorial.step3_title": "3. Pick Target & AI Tracking",
+        "tutorial.step3_body": (
+            "Click 'Pick Target' to select your performer across 12 sampled angles with built-in Anti-LED guard. "
+            "If an occlusion occurs later, jump to red markers and use 'Re-Lock Target Here' to repair smoothly."
+        ),
+        "tutorial.step4_title": "4. Framing & Stabilization",
+        "tutorial.step4_body": (
+            "Fine-tune tripod-style Stationary Lock, Vertical Lock, and Dynamic Auto Zoom in the Framing tab. "
+            "Vertical 9:16 starts at 2K (1440×2560) by default for sharp YouTube Shorts and Instagram playback."
+        ),
+        "tutorial.step5_title": "5. Color Grading & Watermark",
+        "tutorial.step5_body": (
+            "Balance stage lighting with 7-Vector Color Slices, Rec.709 Skin Vectorscope, and .cube 3D LUTs. "
+            "Switch to the Watermark tab to add PNG logos or custom imported fonts with drag placement."
+        ),
+        "tutorial.step6_title": "6. Smart Auto Export",
+        "tutorial.step6_body": (
+            "Smart Auto picks 2K H.264 for 8-bit videos (100% X/IG/YouTube compatible) and H.265 10-bit for 10-bit footage. "
+            "Use one-click Social 2K presets and export either a merged video with transitions or split clips."
+        ),
     },
     LANG_ZH_TW: {
         # Main window & Top bar
@@ -536,6 +578,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "preview.audio_unmute": "解除靜音",
         "preview.audio_none": "原片無音軌",
         "top.about": "關於",
+        "top.tutorial": "教學",
         "top.language": "語言:",
         "top.cancel": "取消",
         "top.export": "匯出影片",
@@ -765,23 +808,28 @@ STRINGS: dict[str, dict[str, str]] = {
         "export.group_smart_rec": "原片分析與智慧推薦",
         "export.rec_no_video": "載入影片後將自動分析解析度、位元深度與碼率。",
         "export.rec_source_line": "原片：{w}×{h} @ {fps:.2f}fps · {bits} · {codec} · {br}（有效裁切 {crop_w}×{crop_h}）",
-        "export.rec_summary_line": "推薦：{out_w}×{out_h} · {codec} · {rc}\n原因：{res_reason}；{rc_reason}",
+        "export.rec_summary_line": "推薦：{out_w}×{out_h} · {codec} · {rc}\n原因：{res_reason}；{codec_reason}；{rc_reason}",
         "export.rec_status_active": "● 套用智慧推薦中",
         "export.rec_status_custom": "● 自訂設定中（唔會自動覆寫）",
         "export.rec_auto_apply": "載入影片時自動套用推薦方案",
         "export.rec_reapply": "重新套用推薦方案",
         "export.rec_reason_res_4k_vertical": "原生 4K 直片輸出最高畫質",
-        "export.rec_reason_res_4k_crop": "4K 橫片原生 9:16 裁切無需過度放大",
+        "export.rec_reason_res_4k_crop": "2K QHD（1440×2560）避免 YouTube / Shorts 降檔 1080p，同時兼顧 IG 2K 清晰度",
         "export.rec_reason_res_1080p": "最適合 1080p/1440p 有效裁切區域",
         "export.rec_reason_res_720p": "配合 ≤720p 原片避免無意義放大及爆檔案",
         "export.rec_reason_res_matched": "按目標長寬比有效裁切匹配",
         "export.rec_reason_res_custom": "保留自訂偶數寬高（按像素量推薦碼率）",
+        "export.rec_reason_codec_h264_nvenc": "8-bit 原片採用 H.264 NVENC，確保 X / IG / TikTok / YouTube 100% 順利上載",
+        "export.rec_reason_codec_h264_cpu": "8-bit 原片採用 H.264 CPU，確保 X / IG / TikTok / YouTube 100% 順利上載",
+        "export.rec_reason_codec_hevc10_nvenc": "10-bit 原片採用 H.265 10-bit NVENC，保留燈光漸層不現色帶",
+        "export.rec_reason_codec_hevc10_cpu": "10-bit 原片採用 H.265 10-bit CPU，保留燈光漸層不現色帶",
         "export.rec_reason_rc_auto_match_cap": "碼率上限為原片 1.25×，避免檔案膨脹",
         "export.rec_reason_rc_cq_master": "原片碼率充裕，採用近母帶級 CQ",
         "export.rec_reason_rc_cq_high": "配合原片碼率採用均衡高畫質 CQ",
         "export.group_quick": "一鍵匯出預設 (Export Presets)",
-        "export.preset_youtube_4k60_master": "YouTube 4K60 母帶級 (H.265 10-bit · 80M)",
-        "export.preset_social_media": "短影音社群 (TikTok/Reels/Shorts · H.264 1080p)",
+        "export.preset_social_2k": "社群通用 2K (X / IG / YouTube · H.264 1440p)",
+        "export.preset_youtube_4k60_master": "YouTube 4K60 母帶級 (H.265 10-bit · CQ 16)",
+        "export.preset_social_media": "短影音輕量 1080p (H.264 1080p · 25M)",
         "export.preset_editing_mezzanine": "剪輯後期中間檔 (ProRes 422 LT · MOV)",
         "export.group_codec": "編碼器與封裝格式 (Codec)",
         "export.probing_hw": "正在探測硬體編碼器能力...",
@@ -952,6 +1000,42 @@ STRINGS: dict[str, dict[str, str]] = {
         "relock.mode_forward": "從此格向後重追蹤（兼修補脫鎖區）",
         "relock.mode_local": "僅修補目前脫鎖區段",
         "relock.apply": "套用重鎖修復",
+        # Spotlight Guided Tour
+        "tutorial.step_counter": "{cur} / {total}",
+        "tutorial.btn_prev": "上一步",
+        "tutorial.btn_next": "下一步",
+        "tutorial.btn_done": "完成",
+        "tutorial.btn_skip": "跳過",
+        "tutorial.step1_title": "1. 開啟影片",
+        "tutorial.step1_body": (
+            "點擊「開啟影片」或直接拖放現場直拍檔案即可開始。"
+            "處理高碼率 4K／10-bit 素材時，可於預覽列開啟「⚡ 流暢代理」生成 720p 絲滑預覽。"
+        ),
+        "tutorial.step2_title": "2. 時間軸與聲浪剪輯",
+        "tutorial.step2_body": (
+            "對照背景音訊聲浪圖，用快捷鍵 I / O / S 無損剪出保留段落。"
+            "按住 Ctrl + 滾輪可放大至 20 倍，亦可直接拉動段落邊界微調出入點。"
+        ),
+        "tutorial.step3_title": "3. 選取主角與 AI 追蹤",
+        "tutorial.step3_body": (
+            "點擊「選取目標」於 12 格畫面點選主角，內建自動防 LED 大屏誤鎖保護。"
+            "如遇到長遮擋，跳至紅色警示點按「重鎖目標」即可平滑修復軌跡。"
+        ),
+        "tutorial.step4_title": "4. 構圖與防震",
+        "tutorial.step4_body": (
+            "於「構圖與穩定」分頁微調定點防晃鎖定、垂直防震與動態自動縮放。"
+            "9:16 預設採用 2K（1440×2560），確保 YouTube Shorts 與 IG 呈現高畫質。"
+        ),
+        "tutorial.step5_title": "5. 調色與浮水印",
+        "tutorial.step5_body": (
+            "透過 7 色區分色、Rec.709 膚色矢量示波器與 .cube 3D LUT 快速校正舞台偏色。"
+            "切至「浮水印」分頁可疊加去背 PNG Logo 或匯入自訂字型自由拖曳擺位。"
+        ),
+        "tutorial.step6_title": "6. 智能匯出",
+        "tutorial.step6_body": (
+            "智慧推薦會按原片位深自動揀選 2K H.264（8-bit 社群通用）或 H.265 10-bit。"
+            "亦可一鍵套用「社群通用 2K」預設，並自由選擇合併轉場或分段獨立匯出。"
+        ),
     },
     LANG_JA: {
         # Main window & Top bar
@@ -969,6 +1053,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "preview.audio_unmute": "ミュート解除",
         "preview.audio_none": "音声なし",
         "top.about": "情報",
+        "top.tutorial": "ガイド",
         "top.language": "言語:",
         "top.cancel": "キャンセル",
         "top.export": "書き出し",
@@ -1198,23 +1283,28 @@ STRINGS: dict[str, dict[str, str]] = {
         "export.group_smart_rec": "元動画の解析とスマート推奨",
         "export.rec_no_video": "動画を読み込むと解像度・ビット深度・ビットレートを自動解析します。",
         "export.rec_source_line": "元動画: {w}×{h} @ {fps:.2f}fps · {bits} · {codec} · {br}（有効クロップ {crop_w}×{crop_h}）",
-        "export.rec_summary_line": "推奨: {out_w}×{out_h} · {codec} · {rc}\n理由: {res_reason}・{rc_reason}",
+        "export.rec_summary_line": "推奨: {out_w}×{out_h} · {codec} · {rc}\n理由: {res_reason}・{codec_reason}・{rc_reason}",
         "export.rec_status_active": "● スマート推奨を適用中",
         "export.rec_status_custom": "● カスタム設定中（自動上書き停止）",
         "export.rec_auto_apply": "読み込み時に推奨設定を自動適用",
         "export.rec_reapply": "推奨設定を再適用",
         "export.rec_reason_res_4k_vertical": "ネイティブ4K縦動画を維持",
-        "export.rec_reason_res_4k_crop": "4K横動画のネイティブ9:16クロップ",
+        "export.rec_reason_res_4k_crop": "2K QHD (1440×2560) で YouTube/Shorts の1080p降格を防ぎ IG でも高精細",
         "export.rec_reason_res_1080p": "1080p/1440p 有効クロップに最適",
         "export.rec_reason_res_720p": "720p以下に合わせファイル肥大化を防止",
         "export.rec_reason_res_matched": "アスペクト比の有効クロップに一致",
         "export.rec_reason_res_custom": "カスタム偶数解像度を維持",
+        "export.rec_reason_codec_h264_nvenc": "8-bit元動画のため X / IG / TikTok / YouTube で確実投稿できる H.264 NVENC を推奨",
+        "export.rec_reason_codec_h264_cpu": "8-bit元動画のため X / IG / TikTok / YouTube で確実投稿できる H.264 CPU を推奨",
+        "export.rec_reason_codec_hevc10_nvenc": "10-bit元動画のため階調を保つ H.265 10-bit NVENC を推奨",
+        "export.rec_reason_codec_hevc10_cpu": "10-bit元動画のため階調を保つ H.265 10-bit CPU を推奨",
         "export.rec_reason_rc_auto_match_cap": "元ビットレートの1.25倍以内に制限",
         "export.rec_reason_rc_cq_master": "十分な元ビットレートのため高画質CQ",
         "export.rec_reason_rc_cq_high": "元ビットレートに合うバランスCQ",
         "export.group_quick": "ワンクリック書き出しプリセット",
-        "export.preset_youtube_4k60_master": "YouTube 4K60 マスター (H.265 10-bit · 80M)",
-        "export.preset_social_media": "SNS 縦動画 (TikTok/Reels/Shorts · H.264 1080p)",
+        "export.preset_social_2k": "SNS 汎用 2K (X / IG / YouTube · H.264 1440p)",
+        "export.preset_youtube_4k60_master": "YouTube 4K60 マスター (H.265 10-bit · CQ 16)",
+        "export.preset_social_media": "ショート動画軽量 1080p (H.264 1080p · 25M)",
         "export.preset_editing_mezzanine": "編集用中間ファイル (ProRes 422 LT · MOV)",
         "export.group_codec": "コーデック・コンテナ",
         "export.probing_hw": "ハードウェアエンコーダを確認中...",
@@ -1385,6 +1475,42 @@ STRINGS: dict[str, dict[str, str]] = {
         "relock.mode_forward": "このフレーム以降を再追跡（欠落区間も修復）",
         "relock.mode_local": "現在の警告区間のみ修復",
         "relock.apply": "再ロックを適用",
+        # Spotlight Guided Tour
+        "tutorial.step_counter": "{cur} / {total}",
+        "tutorial.btn_prev": "前へ",
+        "tutorial.btn_next": "次へ",
+        "tutorial.btn_done": "完了",
+        "tutorial.btn_skip": "スキップ",
+        "tutorial.step1_title": "1. 動画を開く",
+        "tutorial.step1_body": (
+            "「動画を開く」またはドラッグ＆ドロップでライブ映像を読み込みます。"
+            "4K/10-bit 素材はプレビューの「⚡ 滑らか代理」で 720p 快適再生が可能です。"
+        ),
+        "tutorial.step2_title": "2. タイムライン＆波形トリム",
+        "tutorial.step2_body": (
+            "音声波形を見ながら I / O / S キーで非破壊トリムや分割を行えます。"
+            "Ctrl + ホイールで最大 20 倍ズームし、区間端をドラッグして微調整できます。"
+        ),
+        "tutorial.step3_title": "3. 対象選択＆AI 追尾",
+        "tutorial.step3_body": (
+            "「対象を選択」で 12 枚の候補から推しを指定（LED 背景誤ロック防止付き）。"
+            "遮蔽でズレた区間は赤マーカーへ移動し「再ロック」で滑らかに修復できます。"
+        ),
+        "tutorial.step4_title": "4. 構図＆手ブレ補正",
+        "tutorial.step4_body": (
+            "「構図・安定化」タブで三脚風ロック、縦揺れ抑制、ダイナミック自動ズームを設定。"
+            "9:16 は初期値 2K（1440×2560）で YouTube Shorts や IG でも高精細に仕上がります。"
+        ),
+        "tutorial.step5_title": "5. カラー補正＆透かし",
+        "tutorial.step5_body": (
+            "7 色カラースライス、Rec.709 肌色ベクトルスコープ、.cube 3D LUT で舞台照明を補正。"
+            "「透かし」タブで透過 PNG ロゴやカスタムフォントを自由配置できます。"
+        ),
+        "tutorial.step6_title": "6. スマート書き出し",
+        "tutorial.step6_body": (
+            "8-bit 動画は SNS 互換性抜群の 2K H.264、10-bit 動画は H.265 10-bit を自動推奨。"
+            "「SNS 汎用 2K」プリセットや結合／個別区間書き出しをワンクリックで選べます。"
+        ),
     },
     LANG_KO: {
         # Main window & Top bar
@@ -1402,6 +1528,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "preview.audio_unmute": "음소거 해제",
         "preview.audio_none": "오디오 없음",
         "top.about": "정보",
+        "top.tutorial": "가이드",
         "top.language": "언어:",
         "top.cancel": "취소",
         "top.export": "내보내기",
@@ -1631,23 +1758,28 @@ STRINGS: dict[str, dict[str, str]] = {
         "export.group_smart_rec": "원본 분석 및 스마트 추천",
         "export.rec_no_video": "영상을 불러오면 해상도, 비트 심도, 비트레이트를 자동 분석합니다.",
         "export.rec_source_line": "원본: {w}×{h} @ {fps:.2f}fps · {bits} · {codec} · {br} (유효 크롭 {crop_w}×{crop_h})",
-        "export.rec_summary_line": "추천: {out_w}×{out_h} · {codec} · {rc}\n이유: {res_reason}; {rc_reason}",
+        "export.rec_summary_line": "추천: {out_w}×{out_h} · {codec} · {rc}\n이유: {res_reason}; {codec_reason}; {rc_reason}",
         "export.rec_status_active": "● 스마트 추천 적용 중",
         "export.rec_status_custom": "● 사용자 설정 중 (자동 덮어쓰기 중지)",
         "export.rec_auto_apply": "영상 불러올 때 추천 설정 자동 적용",
         "export.rec_reapply": "추천 설정 다시 적용",
         "export.rec_reason_res_4k_vertical": "네이티브 4K 세로 원본 유지",
-        "export.rec_reason_res_4k_crop": "4K 가로 영상의 네이티브 9:16 크롭",
+        "export.rec_reason_res_4k_crop": "2K QHD(1440×2560)로 YouTube/Shorts 1080p 강등 방지 및 IG 2K 선명도 유지",
         "export.rec_reason_res_1080p": "1080p/1440p 유효 크롭에 최적",
         "export.rec_reason_res_720p": "720p 이하 원본에 맞춰 용량 낭비 방지",
         "export.rec_reason_res_matched": "화면 비율 유효 크롭에 맞춤",
         "export.rec_reason_res_custom": "사용자 지정 짝수 해상도 유지",
+        "export.rec_reason_codec_h264_nvenc": "8-bit 원본 -> X / IG / TikTok / YouTube 100% 호환 H.264 NVENC 추천",
+        "export.rec_reason_codec_h264_cpu": "8-bit 원본 -> X / IG / TikTok / YouTube 100% 호환 H.264 CPU 추천",
+        "export.rec_reason_codec_hevc10_nvenc": "10-bit 원본 -> 계조 보존용 H.265 10-bit NVENC 추천",
+        "export.rec_reason_codec_hevc10_cpu": "10-bit 원본 -> 계조 보존용 H.265 10-bit CPU 추천",
         "export.rec_reason_rc_auto_match_cap": "원본 비트레이트의 1.25배 이하로 제한",
         "export.rec_reason_rc_cq_master": "충분한 원본 비트레이트로 고화질 CQ 사용",
         "export.rec_reason_rc_cq_high": "원본 비트레이트에 적합한 균형 CQ",
         "export.group_quick": "원클릭 내보내기 프리셋",
-        "export.preset_youtube_4k60_master": "YouTube 4K60 마스터 (H.265 10-bit · 80M)",
-        "export.preset_social_media": "숏폼 SNS용 (TikTok/Reels/Shorts · H.264 1080p)",
+        "export.preset_social_2k": "SNS 범용 2K (X / IG / YouTube · H.264 1440p)",
+        "export.preset_youtube_4k60_master": "YouTube 4K60 마스터 (H.265 10-bit · CQ 16)",
+        "export.preset_social_media": "숏폼 경량 1080p (H.264 1080p · 25M)",
         "export.preset_editing_mezzanine": "편집용 중간 코덱 (ProRes 422 LT · MOV)",
         "export.group_codec": "코덱 및 컨테이너",
         "export.probing_hw": "하드웨어 인코더 감지 중...",
@@ -1818,6 +1950,42 @@ STRINGS: dict[str, dict[str, str]] = {
         "relock.mode_forward": "이 프레임 이후 재추적 (이탈 구간 함께 복구)",
         "relock.mode_local": "현재 경고 구간만 복구",
         "relock.apply": "재잠금 적용",
+        # Spotlight Guided Tour
+        "tutorial.step_counter": "{cur} / {total}",
+        "tutorial.btn_prev": "이전",
+        "tutorial.btn_next": "다음",
+        "tutorial.btn_done": "완료",
+        "tutorial.btn_skip": "건너뛰기",
+        "tutorial.step1_title": "1. 영상 열기",
+        "tutorial.step1_body": (
+            "'영상 열기'를 누르거나 직캠 파일을 드래그해 시작하세요. "
+            "고용량 4K/10-bit 영상은 미리보기 바의 '⚡ 프록시'로 720p 부드러운 재생이 가능합니다."
+        ),
+        "tutorial.step2_title": "2. 타임라인 및 파형 편집",
+        "tutorial.step2_body": (
+            "오디오 파형을 보며 I / O / S 단축키로 구간을 비파괴 편집·분할할 수 있습니다. "
+            "Ctrl + 휠로 최대 20배 확대하고 구간 경계를 드래그해 정밀하게 다듬으세요."
+        ),
+        "tutorial.step3_title": "3. 대상 선택 및 AI 추적",
+        "tutorial.step3_body": (
+            "'대상 선택'에서 12개 프레임의 주인공을 클릭하면 LED 오인식 방지와 함께 자동 추적됩니다. "
+            "가림이 생기면 빨간 경고 구간에서 '재잠금'으로 자연스럽게 복구할 수 있습니다."
+        ),
+        "tutorial.step4_title": "4. 구도 및 손떨림 보정",
+        "tutorial.step4_body": (
+            "'구도/안정화' 탭에서 삼각대 고정 모드, 수직 보정, 다이내믹 자동 줌을 조절하세요. "
+            "9:16은 기본 2K(1440×2560)로 설정되어 YouTube Shorts와 IG에서 선명하게 유지됩니다."
+        ),
+        "tutorial.step5_title": "5. 색보정 및 워터마크",
+        "tutorial.step5_body": (
+            "7색 컬러 슬라이스, Rec.709 피부톤 벡터스코프, .cube 3D LUT로 무대 조명을 보정하세요. "
+            "'워터마크' 탭에서는 투명 PNG 로고나 사용자 폰트를 추가해 자유롭게 배치할 수 있습니다."
+        ),
+        "tutorial.step6_title": "6. 스마트 내보내기",
+        "tutorial.step6_body": (
+            "8-bit 원본은 SNS 호환성이 뛰어난 2K H.264, 10-bit 원본은 H.265 10-bit를 자동 추천합니다. "
+            "'SNS 범용 2K' 원클릭 프리셋과 병합/분할 내보내기를 상황에 맞게 선택하세요."
+        ),
     },
 }
 
@@ -1837,6 +2005,7 @@ TOOLTIPS: dict[str, dict[str, str]] = {
         "top.load_preset": "Load previously saved Studio settings from a JSON preset file.",
         "top.undo": "Undo the last framing, color, aspect ratio, reset, or preset change (Ctrl+Z).",
         "top.redo": "Redo the previously undone change (Ctrl+Y / Ctrl+Shift+Z).",
+        "top.tutorial": "Replay the 6-step interactive spotlight guided tour at any time.",
         # Framing & Stabilization
         "framing.zoom": (
             "Zooms into the tracked subject (1.0x = full crop height). "
@@ -1971,9 +2140,13 @@ TOOLTIPS: dict[str, dict[str, str]] = {
         "wm.opacity": "Transparency of both PNG logo and text (0.0 = invisible, 1.0 = fully solid).",
         "wm.position": "Snap watermark to a corner, or drag it directly on the preview canvas for custom placement.",
         # Export Presets
+        "export.preset_social_2k": (
+            "Best universal SNS upload (X / Instagram / YouTube Shorts): 9:16 1440×2560 (2K QHD), "
+            "H.264 8-bit, Constant Quality CQ 19 — avoids YouTube 1080p downgrade and X H.265 rejection."
+        ),
         "export.preset_youtube_4k60_master": (
-            "Best for YouTube 4K60 archival uploads: 9:16 2160×3840, H.265 10-bit (prevents stage light banding), "
-            "80 Mbps VBR, lossless audio passthrough."
+            "Best for YouTube 4K60 archival uploads: H.265 10-bit (prevents stage light banding), "
+            "Constant Quality CQ 16, lossless audio passthrough."
         ),
         "export.preset_social_media": (
             "Best for TikTok / Instagram Reels / YouTube Shorts: 9:16 1080×1920, universally compatible H.264 8-bit, "
@@ -2128,6 +2301,7 @@ TOOLTIPS: dict[str, dict[str, str]] = {
         "top.load_preset": "從 JSON 預設檔快速套用先前儲存的工作站設定。",
         "top.undo": "復原上一步構圖、調色、比例、重設或套用預設操作（Ctrl+Z）。",
         "top.redo": "重做已復原的操作（Ctrl+Y / Ctrl+Shift+Z）。",
+        "top.tutorial": "隨時重新播放 6 步互動聚光燈新手導覽。",
         # Framing & Stabilization
         "framing.zoom": (
             "放大裁切畫面（1.0x 為原始高度滿框）。\n"
@@ -2257,9 +2431,13 @@ TOOLTIPS: dict[str, dict[str, str]] = {
         "wm.opacity": "控制 PNG Logo 與文字的不透明度（0.0 全透明 ～ 1.0 完全不透明）。",
         "wm.position": "快速對齊至畫面四角，或直接於中央預覽畫布上用滑鼠自由拖曳位置。",
         # Export Presets
+        "export.preset_social_2k": (
+            "社群通用 2K 首選（X / IG / YouTube Shorts）：\n"
+            "9:16 1440×2560（2K QHD）、H.264 8-bit、恆定畫質 CQ 19，避免 YouTube 降為 1080p 且 100% 通過 X 上載。"
+        ),
         "export.preset_youtube_4k60_master": (
             "最適合上傳 YouTube 4K60 高畫質母帶：\n"
-            "9:16 2160×3840、H.265 10-bit（有效防止舞台燈光色帶）、80M VBR 與無損音訊直通。"
+            "H.265 10-bit（有效防止舞台燈光色帶）、恆定畫質 CQ 16 與無損音訊直通。"
         ),
         "export.preset_social_media": (
             "最適合 TikTok / Instagram Reels / YouTube Shorts：\n"
@@ -2389,6 +2567,7 @@ TOOLTIPS: dict[str, dict[str, str]] = {
         "top.load_preset": "保存済みの JSON プリセットから設定を一括復元します。",
         "top.undo": "直前の構図・カラー・比率・リセット・プリセット変更を元に戻します (Ctrl+Z)。",
         "top.redo": "元に戻した操作をやり直します (Ctrl+Y / Ctrl+Shift+Z)。",
+        "top.tutorial": "6 ステップのインタラクティブ・ガイドツアーをいつでも再生します。",
         # Framing & Stabilization
         "framing.zoom": (
             "追尾対象にズームインします（1.0x = 元フレーム縦幅いっぱい）。\n"
@@ -2518,9 +2697,13 @@ TOOLTIPS: dict[str, dict[str, str]] = {
         "wm.opacity": "ロゴとテキスト全体の不透明度（0.0 透明 〜 1.0 不透明）。",
         "wm.position": "四隅へワンクリック配置、またはプレビュー画面上でドラッグして自由配置できます。",
         # Export Presets
+        "export.preset_social_2k": (
+            "SNS 汎用 2K 定番（X / Instagram / YouTube Shorts）：\n"
+            "9:16 1440×2560 (2K QHD)、H.264 8-bit、CQ 19。YouTube の 1080p 降格や X の H.265 拒否を回避します。"
+        ),
         "export.preset_youtube_4k60_master": (
             "YouTube 4K60 高画質投稿に最適：\n"
-            "9:16 2160×3840、H.265 10-bit（照明のバンディング防止）、80M VBR、無劣化音声コピー。"
+            "H.265 10-bit（照明のバンディング防止）、固定品質 CQ 16、無劣化音声コピー。"
         ),
         "export.preset_social_media": (
             "TikTok / Instagram Reels / YouTube Shorts に最適：\n"
@@ -2649,6 +2832,7 @@ TOOLTIPS: dict[str, dict[str, str]] = {
         "top.load_preset": "저장된 JSON 프리셋 파일에서 설정을 한 번에 불러옵니다.",
         "top.undo": "이전 구도, 색보정, 비율, 초기화 또는 프리셋 변경을 되돌립니다 (Ctrl+Z).",
         "top.redo": "실행 취소한 작업을 다시 실행합니다 (Ctrl+Y / Ctrl+Shift+Z).",
+        "top.tutorial": "6단계 스포트라이트 인터랙티브 가이드를 언제든 다시 재생합니다.",
         # Framing & Stabilization
         "framing.zoom": (
             "추적 대상을 확대합니다 (1.0x = 원본 높이 전체 크롭).\n"
@@ -2778,9 +2962,13 @@ TOOLTIPS: dict[str, dict[str, str]] = {
         "wm.opacity": "로고 및 텍스트 워터마크의 불투명도 (0.0 투명 ~ 1.0 완전 불투명).",
         "wm.position": "네 모서리로 빠르게 정렬하거나, 미리보기 캔버스에서 직접 드래그해 배치할 수 있습니다.",
         # Export Presets
+        "export.preset_social_2k": (
+            "SNS 범용 2K 추천 (X / Instagram / YouTube Shorts):\n"
+            "9:16 1440×2560 (2K QHD), H.264 8-bit, CQ 19. YouTube 1080p 강등과 X의 H.265 거부를 방지합니다."
+        ),
         "export.preset_youtube_4k60_master": (
             "YouTube 4K60 마스터 업로드 추천:\n"
-            "9:16 2160×3840, H.265 10-bit (무대 조명 밴딩 방지), 80M VBR, 무손실 오디오 패스스루."
+            "H.265 10-bit (무대 조명 밴딩 방지), 고정 화질 CQ 16, 무손실 오디오 패스스루."
         ),
         "export.preset_social_media": (
             "TikTok / Instagram Reels / YouTube Shorts 추천:\n"

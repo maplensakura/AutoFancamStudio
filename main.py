@@ -135,7 +135,7 @@ def main() -> int:
     from PySide6.QtGui import QIcon
     from PySide6.QtWidgets import QApplication
     from ui.main_window import MainWindow
-    from ui.theme import DARK_STUDIO_QSS
+    from ui.theme import apply_dark_theme
 
     QApplication.setHighDpiScaleFactorRoundingPolicy(
         Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
@@ -144,8 +144,7 @@ def main() -> int:
     app.setApplicationName(APP_NAME)
     app.setApplicationVersion(APP_VERSION)
     app.setOrganizationName("AutoFancam")
-    app.setStyle("Fusion")
-    app.setStyleSheet(DARK_STUDIO_QSS)
+    apply_dark_theme(app)
     if icon_path := resolve_asset("app_icon.ico"):
         app.setWindowIcon(QIcon(str(icon_path)))
 

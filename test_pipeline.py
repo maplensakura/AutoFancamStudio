@@ -1070,7 +1070,29 @@ def run_phase_ab_tests() -> None:
         assert "https://x.com/maplensakura" in about_txt, f"Missing X link in {lang} about_body"
 
     # 2) Universal handheld framing defaults & intuitive Vertical Offset sign mapping
+    from PySide6.QtGui import QImage
+    from PySide6.QtWidgets import QSpinBox
+    from ui.theme import apply_dark_theme
+
     app = QApplication.instance() or QApplication([])
+    apply_dark_theme(app)
+
+    # 3b) Pixel-level check: SpinBox up/down arrows render bright silver-white on dark surface
+    sb_test = QSpinBox()
+    sb_test.resize(90, 28)
+    sb_test.setValue(19)
+    sb_test.show()
+    app.processEvents()
+    sb_img = sb_test.grab().toImage().convertToFormat(QImage.Format.Format_RGBA8888)
+    sb_arr = np.frombuffer(
+        sb_img.constBits(), dtype=np.uint8
+    ).reshape((sb_img.height(), sb_img.width(), 4))
+    arrow_strip = sb_arr[:, sb_img.width() - 18 :, :3]
+    assert int(arrow_strip.max()) >= 160, (
+        f"SpinBox arrows not visible on dark theme (max RGB={int(arrow_strip.max())})"
+    )
+    sb_test.close()
+
     win = MainWindow()
     try:
         assert abs(win.inspector.sl_smooth_cutoff.value() - 0.30) < 1e-6
@@ -1537,18 +1559,18 @@ def run_phase_cd_tests() -> None:
 
     nvenc_caps = {"hevc_nvenc": True, "hevc_nvenc_10bit": True, "h264_nvenc": True, "av1_nvenc": False}
     rec_4k60_10 = recommend_export_profile(_mk_meta(3840, 2160, 59.94, "yuv420p10le", 100_000_000), "9:16", nvenc_caps)
-    assert (rec_4k60_10.output_width, rec_4k60_10.output_height) == (1216, 2160)
+    assert (rec_4k60_10.output_width, rec_4k60_10.output_height) == (1440, 2560)
     assert rec_4k60_10.codec == ExportCodec.HEVC_10BIT and rec_4k60_10.encoder_backend == "hevc_nvenc"
 
     rec_1080_low = recommend_export_profile(_mk_meta(1920, 1080, 30.0, "yuv420p", 4_500_000, "h264"), "9:16", nvenc_caps)
     assert (rec_1080_low.output_width, rec_1080_low.output_height) == (1080, 1920)
-    assert rec_1080_low.codec == ExportCodec.HEVC_8BIT
+    assert rec_1080_low.codec == ExportCodec.H264_8BIT
     assert rec_1080_low.rate_control == RateControlMode.AUTO_MATCH_SOURCE
     assert rec_1080_low.target_bitrate_mbps <= 4.5 * 1.25 + 1e-3
 
     rec_720 = recommend_export_profile(_mk_meta(1280, 720, 30.0, "yuv420p", 3_000_000, "h264"), "9:16", nvenc_caps)
     assert (rec_720.output_width, rec_720.output_height) == (720, 1280)
-    assert rec_720.codec == ExportCodec.HEVC_8BIT
+    assert rec_720.codec == ExportCodec.H264_8BIT
     assert rec_720.rate_control == RateControlMode.AUTO_MATCH_SOURCE
     assert rec_720.target_bitrate_mbps <= 3.0 * 1.25 + 1e-3
 
@@ -1557,11 +1579,33 @@ def run_phase_cd_tests() -> None:
     assert rec_4k_vert.codec == ExportCodec.HEVC_10BIT
 
     # 8) Offscreen UI Smoke Test (Color sub-tabs, Histogram, Slices, LUT, Smart Auto Export card)
+    from PySide6.QtGui import QImage
+    from PySide6.QtWidgets import QSpinBox
+    from ui.theme import apply_dark_theme
+
     app = QApplication.instance() or QApplication([])
+    apply_dark_theme(app)
+
+    # 3b) Pixel-level check: SpinBox up/down arrows render bright silver-white on dark surface
+    sb_test = QSpinBox()
+    sb_test.resize(90, 28)
+    sb_test.setValue(19)
+    sb_test.show()
+    app.processEvents()
+    sb_img = sb_test.grab().toImage().convertToFormat(QImage.Format.Format_RGBA8888)
+    sb_arr = np.frombuffer(
+        sb_img.constBits(), dtype=np.uint8
+    ).reshape((sb_img.height(), sb_img.width(), 4))
+    arrow_strip = sb_arr[:, sb_img.width() - 18 :, :3]
+    assert int(arrow_strip.max()) >= 160, (
+        f"SpinBox arrows not visible on dark theme (max RGB={int(arrow_strip.max())})"
+    )
+    sb_test.close()
+
     win = MainWindow()
     try:
-        # Startup default MUST remain 1080x1920 even after adding 720x1280
-        assert win.get_output_resolution() == (1080, 1920)
+        # Startup default for 9:16 is now 2K QHD (1440x2560)
+        assert win.get_output_resolution() == (1440, 2560)
         assert win.inspector.histogram.height() == 68
         assert win.inspector.color_sub_stack.count() == 3
         assert len(win.inspector._slice_buttons) == len(COLOR_SLICE_ORDER) == 7
@@ -1588,9 +1632,9 @@ def run_phase_cd_tests() -> None:
         meta_4k = _mk_meta(3840, 2160, 59.94, "yuv420p10le", 100_000_000)
         win.video_meta = meta_4k
         win._encoder_caps = nvenc_caps
-        win.inspector.set_export_context(meta_4k, 1080, 1920)
+        win.inspector.set_export_context(meta_4k, 1440, 2560)
         win._refresh_smart_recommendation(apply_now=True)
-        assert win.get_output_resolution() == (1216, 2160)
+        assert win.get_output_resolution() == (1440, 2560)
         assert win.inspector.get_export_codec() == ExportCodec.HEVC_10BIT
         assert win.inspector._export_user_customized is False
 
@@ -1605,7 +1649,7 @@ def run_phase_cd_tests() -> None:
         # Re-apply restores recommended profile
         win._on_reapply_recommendation()
         assert win.inspector.get_export_codec() == ExportCodec.HEVC_10BIT
-        assert win.get_output_resolution() == (1216, 2160)
+        assert win.get_output_resolution() == (1440, 2560)
         assert win.inspector._export_user_customized is False
     finally:
         if win._probe_worker is not None:
@@ -1766,7 +1810,29 @@ def run_phase_e_tests() -> None:
             assert all(int(c.max()) > 5 for c in corners), f"{label} has black corner: {corners}"
 
     # 6) Offscreen UI smoke test: 2:3, 3:2, Custom controls, mod-2 snap, Fit to Source, Swap W/H, Match Source
+    from PySide6.QtGui import QImage
+    from PySide6.QtWidgets import QSpinBox
+    from ui.theme import apply_dark_theme
+
     app = QApplication.instance() or QApplication([])
+    apply_dark_theme(app)
+
+    # 3b) Pixel-level check: SpinBox up/down arrows render bright silver-white on dark surface
+    sb_test = QSpinBox()
+    sb_test.resize(90, 28)
+    sb_test.setValue(19)
+    sb_test.show()
+    app.processEvents()
+    sb_img = sb_test.grab().toImage().convertToFormat(QImage.Format.Format_RGBA8888)
+    sb_arr = np.frombuffer(
+        sb_img.constBits(), dtype=np.uint8
+    ).reshape((sb_img.height(), sb_img.width(), 4))
+    arrow_strip = sb_arr[:, sb_img.width() - 18 :, :3]
+    assert int(arrow_strip.max()) >= 160, (
+        f"SpinBox arrows not visible on dark theme (max RGB={int(arrow_strip.max())})"
+    )
+    sb_test.close()
+
     win = MainWindow()
     try:
         assert win.combo_aspect.findData("2:3") >= 0
@@ -5576,6 +5642,370 @@ def run_v30_polish_tests() -> None:
         assert len(ob_old.samples) == 4 and all(s.face_bbox is None for s in ob_old.samples)
     print("    OK: Layers 1-3 (Face-Scale A2, Floor LED C2, Distant Re-Acquire, strong_override, Outlier Pruning) passed.")
 
+    # 9) Layer 4: Impostor cooldown re-check unlock, healthy active hijack guard, stateful Guard A2 quarantine
+    # 9a) Impostor cooldown re-check unlock with faceless bystander present + backward-pass abs(dt)
+    bystander_box = (40.0, 680.0, 180.0, 960.0)
+    bystander_body = BodyFeature(deep_embedding=_unit(14, 64), color_descriptor=_unit(14, 64))
+
+    def _face_bystander_vs_real(pbox):
+        cx = 0.5 * (pbox[0] + pbox[2]) * sx
+        if cx < 250.0:
+            return None
+        fbox = (pbox[0] + 10.0 / sx, pbox[1] + 10.0 / sy, pbox[0] + 50.0 / sx, pbox[1] + 60.0 / sy)
+        sim = 0.55
+        orth = math.sqrt(max(0.0, 1.0 - sim * sim))
+        return (sim * target_face + orth * _unit(7, 64), fbox, True)
+
+    p_rc, f_rc = _make_det_pair([bystander_box, real_box])
+    tm_rc = _TrackletManager(max_age_sec=1.0)
+    tids_rc = tm_rc.update(f_rc, 0.45, src_w, src_h)
+    tm_rc.tracklets[tids_rc[1]].is_impostor_confirmed = True
+    tm_rc.tracklets[tids_rc[1]].last_face_check_pts = 0.45
+
+    tr_rc = _new_tracker(_face_bystander_vs_real)
+    # Within cooldown (0.05s < 0.25s): bystander keeps non_imp non-empty -> impostor stays skipped
+    best_rc_cool, *_ = tr_rc._score_candidates(
+        proxy_bgr=proxy_bgr,
+        proxy_dets=p_rc,
+        full_dets=f_rc,
+        det_tids=tids_rc,
+        tracklets=tm_rc.tracklets,
+        active_target_tid=None,
+        identity_bank=bank,
+        last_confident_bbox=real_box,
+        last_confident_pts=0.4,
+        current_pts=0.50,
+        src_w=src_w,
+        src_h=src_h,
+        body_feats=[bystander_body, target_body],
+        force_face_check=True,
+        geom_baseline=gb_face,
+        has_causal_lock=True,
+    )
+    assert best_rc_cool is None and tm_rc.tracklets[tids_rc[1]].is_impostor_confirmed
+
+    # After cooldown (0.35s >= 0.25s): re-checked and unlocked via strong_override
+    best_rc_ok, _, _, _, st_rc_ok, _ = tr_rc._score_candidates(
+        proxy_bgr=proxy_bgr,
+        proxy_dets=p_rc,
+        full_dets=f_rc,
+        det_tids=tids_rc,
+        tracklets=tm_rc.tracklets,
+        active_target_tid=None,
+        identity_bank=bank,
+        last_confident_bbox=real_box,
+        last_confident_pts=0.4,
+        current_pts=0.80,
+        src_w=src_w,
+        src_h=src_h,
+        body_feats=[bystander_body, target_body],
+        force_face_check=True,
+        geom_baseline=gb_face,
+        has_causal_lock=True,
+    )
+    assert best_rc_ok == 1 and st_rc_ok == "locked_face"
+    assert not tm_rc.tracklets[tids_rc[1]].is_impostor_confirmed
+    assert tm_rc.tracklets[tids_rc[1]].is_target_confirmed
+
+    # Backward-pass safety: decreasing current_pts (abs(0.10 - 0.45) = 0.35 >= 0.25)
+    tm_rc_bw = _TrackletManager(max_age_sec=1.0)
+    tids_rc_bw = tm_rc_bw.update(f_rc, 0.45, src_w, src_h)
+    tm_rc_bw.tracklets[tids_rc_bw[1]].is_impostor_confirmed = True
+    tm_rc_bw.tracklets[tids_rc_bw[1]].last_face_check_pts = 0.45
+    best_rc_bw, _, _, _, st_rc_bw, _ = tr_rc._score_candidates(
+        proxy_bgr=proxy_bgr,
+        proxy_dets=p_rc,
+        full_dets=f_rc,
+        det_tids=tids_rc_bw,
+        tracklets=tm_rc_bw.tracklets,
+        active_target_tid=None,
+        identity_bank=bank,
+        last_confident_bbox=real_box,
+        last_confident_pts=0.4,
+        current_pts=0.10,
+        src_w=src_w,
+        src_h=src_h,
+        body_feats=[bystander_body, target_body],
+        force_face_check=True,
+        geom_baseline=gb_face,
+        has_causal_lock=True,
+    )
+    assert best_rc_bw == 1 and st_rc_bw == "locked_face"
+    assert not tm_rc_bw.tracklets[tids_rc_bw[1]].is_impostor_confirmed
+
+    # 9b) Healthy active target protected from was_impostor hijack (unlocks when active is vetoed)
+    from core.tracker import _bbox_iou
+    imp_led_box = (480.0, 680.0, 620.0, 960.0)  # overlaps real_box (IoU > 0.15)
+    assert _bbox_iou(real_box, imp_led_box) > 0.15
+    p_hj, f_hj = _make_det_pair([real_box, imp_led_box])
+    tm_hj = _TrackletManager(max_age_sec=1.0)
+    tids_hj = tm_hj.update(f_hj, 0.5, src_w, src_h)
+    tm_hj.tracklets[tids_hj[0]].is_target_confirmed = True
+    tm_hj.tracklets[tids_hj[1]].is_impostor_confirmed = True
+
+    def _make_hj_face(active_sim: float):
+        def _fn(pbox):
+            cx = 0.5 * (pbox[0] + pbox[2]) * sx
+            fbox = (pbox[0] + 10.0 / sx, pbox[1] + 10.0 / sy, pbox[0] + 50.0 / sx, pbox[1] + 60.0 / sy)
+            sim = active_sim if cx < 500.0 else 0.58
+            orth = math.sqrt(max(0.0, 1.0 - sim * sim))
+            return (sim * target_face + orth * _unit(7, 64), fbox, True)
+        return _fn
+
+    tr_hj_safe = _new_tracker(_make_hj_face(0.34))
+    best_hj_safe, *_ = tr_hj_safe._score_candidates(
+        proxy_bgr=proxy_bgr,
+        proxy_dets=p_hj,
+        full_dets=f_hj,
+        det_tids=tids_hj,
+        tracklets=tm_hj.tracklets,
+        active_target_tid=tids_hj[0],
+        identity_bank=bank,
+        last_confident_bbox=real_box,
+        last_confident_pts=0.4,
+        current_pts=0.5,
+        src_w=src_w,
+        src_h=src_h,
+        body_feats=[target_body, target_body],
+        force_face_check=True,
+        geom_baseline=gb_face,
+        has_causal_lock=True,
+    )
+    assert best_hj_safe == 0, f"Healthy active target hijacked by was_impostor tracklet: got {best_hj_safe}"
+    assert tm_hj.tracklets[tids_hj[1]].is_impostor_confirmed
+
+    # When active target receives a frontal low face (vetoed), impostor tracklet is allowed to override
+    tr_hj_veto = _new_tracker(_make_hj_face(0.15))
+    best_hj_veto, _, _, _, st_hj_veto, _ = tr_hj_veto._score_candidates(
+        proxy_bgr=proxy_bgr,
+        proxy_dets=p_hj,
+        full_dets=f_hj,
+        det_tids=tids_hj,
+        tracklets=tm_hj.tracklets,
+        active_target_tid=tids_hj[0],
+        identity_bank=bank,
+        last_confident_bbox=real_box,
+        last_confident_pts=0.4,
+        current_pts=0.57,
+        src_w=src_w,
+        src_h=src_h,
+        body_feats=[target_body, target_body],
+        force_face_check=True,
+        geom_baseline=gb_face,
+        has_causal_lock=True,
+    )
+    assert best_hj_veto == 1 and st_hj_veto == "locked_face"
+
+    # 9b2) Non-impostor nearby disjoint LED box cannot steal from healthy confirmed active target
+    disjoint_led_box = (660.0, 680.0, 800.0, 960.0)  # inside gate, IoU=0.0 < 0.25
+    assert _bbox_iou(real_box, disjoint_led_box) == 0.0
+    p_dl, f_dl = _make_det_pair([real_box, disjoint_led_box])
+    tm_dl = _TrackletManager(max_age_sec=1.0)
+    tids_dl = tm_dl.update(f_dl, 0.5, src_w, src_h)
+    tm_dl.tracklets[tids_dl[0]].is_target_confirmed = True
+    tm_dl.tracklets[tids_dl[1]].is_impostor_confirmed = False
+
+    tr_dl_safe = _new_tracker(_make_hj_face(0.34))
+    best_dl_safe, *_ = tr_dl_safe._score_candidates(
+        proxy_bgr=proxy_bgr,
+        proxy_dets=p_dl,
+        full_dets=f_dl,
+        det_tids=tids_dl,
+        tracklets=tm_dl.tracklets,
+        active_target_tid=tids_dl[0],
+        identity_bank=bank,
+        last_confident_bbox=real_box,
+        last_confident_pts=0.4,
+        current_pts=0.5,
+        src_w=src_w,
+        src_h=src_h,
+        body_feats=[target_body, target_body],
+        force_face_check=True,
+        geom_baseline=gb_face,
+        has_causal_lock=True,
+    )
+    assert best_dl_safe == 0, f"Healthy active target stolen by non-impostor disjoint box: got {best_dl_safe}"
+    assert not tm_dl.tracklets[tids_dl[1]].is_target_confirmed
+
+    tr_dl_veto = _new_tracker(_make_hj_face(0.15))
+    best_dl_veto, _, _, _, st_dl_veto, _ = tr_dl_veto._score_candidates(
+        proxy_bgr=proxy_bgr,
+        proxy_dets=p_dl,
+        full_dets=f_dl,
+        det_tids=tids_dl,
+        tracklets=tm_dl.tracklets,
+        active_target_tid=tids_dl[0],
+        identity_bank=bank,
+        last_confident_bbox=real_box,
+        last_confident_pts=0.4,
+        current_pts=0.57,
+        src_w=src_w,
+        src_h=src_h,
+        body_feats=[target_body, target_body],
+        force_face_check=True,
+        geom_baseline=gb_face,
+        has_causal_lock=True,
+    )
+    assert best_dl_veto == 1 and st_dl_veto == "locked_face"
+
+    # 9c) Stateful Guard A2 LED quarantine (zoom-out + backward-pass abs(dt) + expiry)
+    q_led_box = (660.0, 680.0, 800.0, 960.0)  # dist=260px inside gate, IoU=0.0 < 0.35
+    p_ql, f_ql = _make_det_pair([q_led_box])
+    tm_ql = _TrackletManager(max_age_sec=5.0)
+    tids_ql = tm_ql.update(f_ql, 1.00, src_w, src_h)
+
+    tr_ql_giant = _new_tracker(_make_sim_face(0.90, giant=True))
+    best_ql1, *_ = tr_ql_giant._score_candidates(
+        proxy_bgr=proxy_bgr,
+        proxy_dets=p_ql,
+        full_dets=f_ql,
+        det_tids=tids_ql,
+        tracklets=tm_ql.tracklets,
+        active_target_tid=None,
+        identity_bank=bank,
+        last_confident_bbox=real_box,
+        last_confident_pts=0.4,
+        current_pts=1.00,
+        src_w=src_w,
+        src_h=src_h,
+        body_feats=[target_body],
+        force_face_check=True,
+        geom_baseline=gb_face,
+        has_causal_lock=True,
+    )
+    tr_q_obj = tm_ql.tracklets[tids_ql[0]]
+    assert best_ql1 is None and tr_q_obj.led_veto_hits >= 1 and abs(tr_q_obj.led_last_veto_pts - 1.00) < 1e-6
+
+    # Frame 2 (forward zoom-out to 1.0x face, t=1.10): must remain quarantined
+    tr_ql_norm = _new_tracker(_make_sim_face(0.60, giant=False))
+    best_ql2, *_ = tr_ql_norm._score_candidates(
+        proxy_bgr=proxy_bgr,
+        proxy_dets=p_ql,
+        full_dets=f_ql,
+        det_tids=tids_ql,
+        tracklets=tm_ql.tracklets,
+        active_target_tid=None,
+        identity_bank=bank,
+        last_confident_bbox=real_box,
+        last_confident_pts=0.4,
+        current_pts=1.10,
+        src_w=src_w,
+        src_h=src_h,
+        body_feats=[target_body],
+        force_face_check=True,
+        geom_baseline=gb_face,
+        has_causal_lock=True,
+    )
+    assert best_ql2 is None and not tr_q_obj.is_target_confirmed
+
+    # Frame 2b (backward-pass t=0.90, abs(dt)=0.10 <= 2.5s): must remain quarantined
+    best_ql2b, *_ = tr_ql_norm._score_candidates(
+        proxy_bgr=proxy_bgr,
+        proxy_dets=p_ql,
+        full_dets=f_ql,
+        det_tids=tids_ql,
+        tracklets=tm_ql.tracklets,
+        active_target_tid=None,
+        identity_bank=bank,
+        last_confident_bbox=real_box,
+        last_confident_pts=0.4,
+        current_pts=0.90,
+        src_w=src_w,
+        src_h=src_h,
+        body_feats=[target_body],
+        force_face_check=True,
+        geom_baseline=gb_face,
+        has_causal_lock=True,
+    )
+    assert best_ql2b is None and not tr_q_obj.is_target_confirmed
+
+    # Frame 3 (t=4.00, abs(dt)=3.0s > 2.5s): quarantine expired -> locks normally
+    best_ql3, _, _, _, st_ql3, _ = tr_ql_norm._score_candidates(
+        proxy_bgr=proxy_bgr,
+        proxy_dets=p_ql,
+        full_dets=f_ql,
+        det_tids=tids_ql,
+        tracklets=tm_ql.tracklets,
+        active_target_tid=None,
+        identity_bank=bank,
+        last_confident_bbox=real_box,
+        last_confident_pts=0.4,
+        current_pts=4.00,
+        src_w=src_w,
+        src_h=src_h,
+        body_feats=[target_body],
+        force_face_check=True,
+        geom_baseline=gb_face,
+        has_causal_lock=True,
+    )
+    assert best_ql3 == 0 and st_ql3 == "locked_face"
+
+    # Ordering regression: Guard A2 must still quarantine a giant LED face even while active target is healthy
+    # IoU(real_box, ord_led_box) = 0.231: > 0.15 (triggers Case B face check) and < 0.25 (blocked by continuity guard)
+    ord_led_box = (475.0, 720.0, 595.0, 960.0)
+    ord_iou = _bbox_iou(real_box, ord_led_box)
+    assert 0.15 < ord_iou < 0.25, f"Expected 0.15 < IoU < 0.25, got {ord_iou:.3f}"
+    p_ord, f_ord = _make_det_pair([real_box, ord_led_box])
+    tm_ord = _TrackletManager(max_age_sec=5.0)
+    tids_ord = tm_ord.update(f_ord, 1.00, src_w, src_h)
+    tm_ord.tracklets[tids_ord[0]].is_target_confirmed = True
+
+    def _face_healthy_and_giant(pbox):
+        cx = 0.5 * (pbox[0] + pbox[2]) * sx
+        if cx < 500.0:
+            fbox = (pbox[0] + 10.0 / sx, pbox[1] + 10.0 / sy, pbox[0] + 50.0 / sx, pbox[1] + 60.0 / sy)
+            sim = 0.34
+            orth = math.sqrt(max(0.0, 1.0 - sim * sim))
+            return (sim * target_face + orth * _unit(7, 64), fbox, True)
+        return _make_sim_face(0.90, giant=True)(pbox)
+
+    tr_ord = _new_tracker(_face_healthy_and_giant)
+    best_ord1, *_ = tr_ord._score_candidates(
+        proxy_bgr=proxy_bgr,
+        proxy_dets=p_ord,
+        full_dets=f_ord,
+        det_tids=tids_ord,
+        tracklets=tm_ord.tracklets,
+        active_target_tid=tids_ord[0],
+        identity_bank=bank,
+        last_confident_bbox=real_box,
+        last_confident_pts=0.93,
+        current_pts=1.00,
+        src_w=src_w,
+        src_h=src_h,
+        body_feats=[target_body, target_body],
+        force_face_check=True,
+        geom_baseline=gb_face,
+        has_causal_lock=True,
+    )
+    assert best_ord1 == 0
+    tr_ord_led = tm_ord.tracklets[tids_ord[1]]
+    assert tr_ord_led.led_veto_hits >= 1 and abs(tr_ord_led.led_last_veto_pts - 1.00) < 1e-6
+
+    # Frame 2 (t=1.10): real_box disappears and ord_led_box zooms out to 1.0x face -> must STAY quarantined
+    p_ord2, f_ord2 = _make_det_pair([ord_led_box])
+    tids_ord2 = tm_ord.update(f_ord2, 1.10, src_w, src_h)
+    best_ord2, *_ = tr_ql_norm._score_candidates(
+        proxy_bgr=proxy_bgr,
+        proxy_dets=p_ord2,
+        full_dets=f_ord2,
+        det_tids=tids_ord2,
+        tracklets=tm_ord.tracklets,
+        active_target_tid=None,
+        identity_bank=bank,
+        last_confident_bbox=real_box,
+        last_confident_pts=1.00,
+        current_pts=1.10,
+        src_w=src_w,
+        src_h=src_h,
+        body_feats=[target_body],
+        force_face_check=True,
+        geom_baseline=gb_face,
+        has_causal_lock=True,
+    )
+    assert best_ord2 is None and not tr_ord_led.is_target_confirmed
+    print("    OK: Layer 4 (Impostor cooldown recheck, healthy hijack guard, stateful LED quarantine + ordering + backward pass) passed.")
+
     # ------------------------------------------------------------------
     # B. Real-Time Preview Transitions & Watermark Isolation
     # ------------------------------------------------------------------
@@ -6087,6 +6517,256 @@ def run_timeline_pro_tests() -> None:
             app.processEvents()
 
 
+def run_v35_tests() -> None:
+    """Verify v3.5 upgrades: 2K default resolution, bit-depth Smart Auto, Social 2K preset & Spotlight Tour."""
+    print(
+        "\n[v3.5] Verifying 2K default, bit-depth Smart Auto, Social 2K preset & Spotlight Tour...",
+        flush=True,
+    )
+    import os
+
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication
+    from core.exporter import recommend_export_profile
+    from ui.i18n import LANG_EN, LANG_ZH_TW, get_language, set_language
+    from ui.main_window import MainWindow
+    from ui.tutorial_overlay import (
+        TUTORIAL_SEEN_KEY,
+        get_tutorial_settings,
+        is_tutorial_seen,
+        set_tutorial_seen,
+        should_suppress_auto_tutorial,
+    )
+
+    def _mk_meta(
+        w: int, h: int, fps: float, pix_fmt: str, bps: int, codec: str
+    ) -> VideoMetadata:
+        return VideoMetadata(
+            path="sample.mp4",
+            width=w,
+            height=h,
+            coded_width=w,
+            coded_height=h,
+            rotation=0,
+            fps=fps,
+            duration=60.0,
+            frame_count_estimate=int(round(60.0 * fps)),
+            time_base=1.0 / fps,
+            pix_fmt=pix_fmt,
+            video_codec=codec,
+            video_bitrate_bps=bps,
+        )
+
+    nvenc_caps = {
+        "h264_nvenc": True,
+        "hevc_nvenc": True,
+        "hevc_nvenc_10bit": True,
+        "av1_nvenc": False,
+    }
+    cpu_caps = {
+        "h264_nvenc": False,
+        "hevc_nvenc": False,
+        "hevc_nvenc_10bit": False,
+        "av1_nvenc": False,
+    }
+
+    # 1) Smart Auto Export rules: 4K 9:16 -> 1440x2560, 8-bit -> H.264 (CQ 19), 10-bit -> HEVC 10-bit (CQ 16)
+    rec_4k_8bit = recommend_export_profile(
+        _mk_meta(3840, 2160, 60.0, "yuv420p", 60_000_000, "h264"), "9:16", nvenc_caps
+    )
+    assert (rec_4k_8bit.output_width, rec_4k_8bit.output_height) == (1440, 2560)
+    assert rec_4k_8bit.codec == ExportCodec.H264_8BIT
+    assert rec_4k_8bit.encoder_backend == "h264_nvenc"
+    assert rec_4k_8bit.codec_reason_key == "codec_h264_nvenc"
+    assert rec_4k_8bit.cq_value == 19
+
+    rec_4k_8bit_cpu = recommend_export_profile(
+        _mk_meta(3840, 2160, 60.0, "yuv420p", 60_000_000, "h264"), "9:16", cpu_caps
+    )
+    assert (rec_4k_8bit_cpu.output_width, rec_4k_8bit_cpu.output_height) == (1440, 2560)
+    assert rec_4k_8bit_cpu.codec == ExportCodec.H264_8BIT
+    assert rec_4k_8bit_cpu.encoder_backend == "libx264"
+    assert rec_4k_8bit_cpu.codec_reason_key == "codec_h264_cpu"
+    assert rec_4k_8bit_cpu.cq_value == 19
+
+    rec_4k_10bit = recommend_export_profile(
+        _mk_meta(3840, 2160, 59.94, "yuv420p10le", 120_000_000, "hevc"), "9:16", nvenc_caps
+    )
+    assert (rec_4k_10bit.output_width, rec_4k_10bit.output_height) == (1440, 2560)
+    assert rec_4k_10bit.codec == ExportCodec.HEVC_10BIT
+    assert rec_4k_10bit.encoder_backend == "hevc_nvenc"
+    assert rec_4k_10bit.codec_reason_key == "codec_hevc10_nvenc"
+    assert rec_4k_10bit.cq_value == 16
+
+    rec_4k_10bit_cpu = recommend_export_profile(
+        _mk_meta(3840, 2160, 59.94, "p010le", 120_000_000, "hevc"), "9:16", cpu_caps
+    )
+    assert rec_4k_10bit_cpu.codec == ExportCodec.HEVC_10BIT
+    assert rec_4k_10bit_cpu.encoder_backend == "libx265"
+    assert rec_4k_10bit_cpu.codec_reason_key == "codec_hevc10_cpu"
+    assert rec_4k_10bit_cpu.cq_value == 16
+
+    # 2) Quick Export Presets: Social 2K (CQ 19) + all 3 legacy presets preserved
+    assert "social_2k" in QUICK_EXPORT_PRESETS
+    s2k = QUICK_EXPORT_PRESETS["social_2k"]
+    assert s2k.target_aspect == "9:16"
+    assert s2k.target_resolution == (1440, 2560)
+    assert s2k.codec == ExportCodec.H264_8BIT
+    assert s2k.rate_control == RateControlMode.CONSTANT_QUALITY
+    assert s2k.cq_value == 19
+    for k in ("youtube_4k60_master", "social_media", "editing_mezzanine"):
+        assert k in QUICK_EXPORT_PRESETS
+
+    # 2b) Pure-text Tour button across all 4 languages (no '?' prefix)
+    from ui.i18n import LANG_JA, LANG_KO, STRINGS
+
+    assert STRINGS[LANG_ZH_TW]["top.tutorial"] == "教學"
+    assert STRINGS[LANG_EN]["top.tutorial"] == "Tour"
+    assert STRINGS[LANG_JA]["top.tutorial"] == "ガイド"
+    assert STRINGS[LANG_KO]["top.tutorial"] == "가이드"
+
+    # 3) Auto-suppression guard in headless / smoke-test environments
+    assert should_suppress_auto_tutorial(argv=["--smoke-test"]) is True
+    assert should_suppress_auto_tutorial(argv=["--test-v35"]) is True
+    assert should_suppress_auto_tutorial(argv=[]) is True  # QT_QPA_PLATFORM=offscreen
+
+    # 4) Offscreen UI & TutorialOverlay lifecycle (with safe QSettings backup/restore)
+    st = get_tutorial_settings()
+    had_prev_key = st.contains(TUTORIAL_SEEN_KEY)
+    prev_val = st.value(TUTORIAL_SEEN_KEY) if had_prev_key else None
+    orig_lang = get_language()
+
+    from PySide6.QtGui import QImage
+    from PySide6.QtWidgets import QSpinBox
+    from ui.theme import apply_dark_theme
+
+    app = QApplication.instance() or QApplication([])
+    apply_dark_theme(app)
+
+    # 3b) Pixel-level check: SpinBox up/down arrows render bright silver-white on dark surface
+    sb_test = QSpinBox()
+    sb_test.resize(90, 28)
+    sb_test.setValue(19)
+    sb_test.show()
+    app.processEvents()
+    sb_img = sb_test.grab().toImage().convertToFormat(QImage.Format.Format_RGBA8888)
+    sb_arr = np.frombuffer(
+        sb_img.constBits(), dtype=np.uint8
+    ).reshape((sb_img.height(), sb_img.width(), 4))
+    arrow_strip = sb_arr[:, sb_img.width() - 18 :, :3]
+    assert int(arrow_strip.max()) >= 160, (
+        f"SpinBox arrows not visible on dark theme (max RGB={int(arrow_strip.max())})"
+    )
+    sb_test.close()
+
+    win = MainWindow()
+    try:
+        # 4a) Startup 9:16 default resolution = 1440x2560 while keeping 1216x2160 option
+        assert win.get_output_resolution() == (1440, 2560)
+        res_items = [win.combo_res.itemData(i) for i in range(win.combo_res.count())]
+        assert (1440, 2560) in res_items
+        assert (1216, 2160) in res_items
+
+        # 4b) One-click Social 2K preset button + rate-control modes intact
+        assert set(win.inspector._quick_preset_buttons.keys()) == {
+            "social_2k",
+            "youtube_4k60_master",
+            "social_media",
+            "editing_mezzanine",
+        }
+        win.inspector.apply_quick_export_preset("social_2k")
+        assert win.get_output_resolution() == (1440, 2560)
+        cfg = win.inspector.get_export_config()
+        assert cfg.effective_codec() == ExportCodec.H264_8BIT
+        assert cfg.rate_control == RateControlMode.CONSTANT_QUALITY
+        assert cfg.effective_cq() == 19
+        rc_values = {
+            win.inspector.combo_rate_control.itemData(i)
+            for i in range(win.inspector.combo_rate_control.count())
+        }
+        assert rc_values == {
+            RateControlMode.AUTO_MATCH_SOURCE.value,
+            RateControlMode.CUSTOM_VBR.value,
+            RateControlMode.CONSTANT_QUALITY.value,
+        }
+
+        # 4c) Offscreen show() MUST NOT auto-launch tutorial
+        set_tutorial_seen(False, settings=st)
+        win.show()
+        app.processEvents()
+        assert win._tutorial_overlay.is_active is False
+
+        # 4d) Manual launch, 6-step navigation, tab auto-switch, i18n refresh, and tab restore on finish
+        win.inspector.tabs.setCurrentIndex(3)  # Start on Watermark tab
+        win.start_tutorial(manual=True, persist_on_close=True)
+        app.processEvents()
+        ov = win._tutorial_overlay
+        assert ov.is_active is True
+        assert ov.total_steps == 6
+        assert ov.current_step_index == 0
+        assert ov.btn_prev.isHidden()
+
+        ov.next_step()  # Step 2: Timeline
+        assert ov.current_step_index == 1 and not ov.btn_prev.isHidden()
+        ov.next_step()  # Step 3: Pick Target
+        assert ov.current_step_index == 2
+        ov.next_step()  # Step 4: Framing (tab 1)
+        assert ov.current_step_index == 3 and win.inspector.tabs.currentIndex() == 1
+        ov.next_step()  # Step 5: Color & Watermark (tab 2)
+        assert ov.current_step_index == 4 and win.inspector.tabs.currentIndex() == 2
+        ov.next_step()  # Step 6: Smart Export (tab 4)
+        assert ov.current_step_index == 5 and win.inspector.tabs.currentIndex() == 4
+
+        # Live language switch updates overlay card text & paint renders cleanly
+        win.set_language_code(LANG_EN, persist=False)
+        en_done = ov.btn_next.text()
+        win.set_language_code(LANG_ZH_TW, persist=False)
+        zh_done = ov.btn_next.text()
+        assert en_done != zh_done and en_done == "Done" and zh_done == "完成"
+        pm = ov.grab()
+        assert not pm.isNull() and pm.width() > 0 and pm.height() > 0
+
+        # Back button returns to Step 5 (Color tab 2), then advance & finish restores tab 3
+        ov.prev_step()
+        assert ov.current_step_index == 4 and win.inspector.tabs.currentIndex() == 2
+        ov.next_step()
+        assert ov.current_step_index == 5 and win.inspector.tabs.currentIndex() == 4
+        ov.next_step()  # Finish on last step
+        app.processEvents()
+        assert ov.is_active is False and ov.isHidden()
+        assert win.inspector.tabs.currentIndex() == 3, "Did not restore original tab after Finish"
+        assert is_tutorial_seen(settings=st) is True
+
+        # 4e) Skip also restores original tab and marks tutorial_seen
+        set_tutorial_seen(False, settings=st)
+        win.inspector.tabs.setCurrentIndex(0)  # Trim tab
+        win.start_tutorial(manual=True, persist_on_close=True)
+        ov.go_to_step(5)  # Export tab
+        assert win.inspector.tabs.currentIndex() == 4
+        ov.skip()
+        app.processEvents()
+        assert ov.is_active is False and ov.isHidden()
+        assert win.inspector.tabs.currentIndex() == 0, "Did not restore original tab after Skip"
+        assert is_tutorial_seen(settings=st) is True
+    finally:
+        if win._probe_worker is not None:
+            win._probe_worker.wait(5000)
+        set_language(orig_lang, persist=False)
+        if had_prev_key:
+            st.setValue(TUTORIAL_SEEN_KEY, prev_val)
+        else:
+            st.remove(TUTORIAL_SEEN_KEY)
+        st.sync()
+        win.close()
+        app.processEvents()
+
+    print(
+        "    OK [v3.5]: 2K default (1440x2560), bit-depth Smart Auto, Social 2K preset & "
+        "6-step Spotlight Tour (with tab restore & QSettings cleanup) passed.",
+        flush=True,
+    )
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="AutoFancam Studio Phase 1 Pipeline CLI")
     p.add_argument("--self-test", action="store_true", help="Run full automated self-test suite")
@@ -6159,6 +6839,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--test-timeline-pro",
         action="store_true",
         help="Run v3.0.0 Timeline Pro tests (boundary fine-tune, audio waveform, 1x-20x zoom/pan & UI)",
+    )
+    p.add_argument(
+        "--test-v35",
+        action="store_true",
+        help="Run v3.5 tests (2K default, bit-depth Smart Auto, Social 2K preset & Spotlight Tour)",
     )
     p.add_argument("--video", type=str, help="Input video path")
     p.add_argument("--output", type=str, help="Output video path")
@@ -6263,6 +6948,10 @@ def main() -> int:
     if args.test_timeline_pro:
         run_timeline_pro_tests()
         print("\nTIMELINE PRO TESTS PASSED.")
+        return 0
+    if args.test_v35:
+        run_v35_tests()
+        print("\nV3.5 TESTS PASSED.")
         return 0
     if args.self_test:
         return run_self_test()

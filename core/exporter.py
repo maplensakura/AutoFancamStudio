@@ -462,7 +462,7 @@ def recommend_export_profile(
             if eff_h >= 3200 and eff_w >= 1800:
                 out_w, out_h, res_reason_key = 2160, 3840, "res_4k_vertical"
             elif eff_h >= 2000 and eff_w >= 1150:
-                out_w, out_h, res_reason_key = 1216, 2160, "res_4k_crop"
+                out_w, out_h, res_reason_key = 1440, 2560, "res_4k_crop"
             elif min(src_w, src_h) <= 740:
                 out_w, out_h, res_reason_key = 720, 1280, "res_720p"
             else:
@@ -485,11 +485,12 @@ def recommend_export_profile(
         codec = ExportCodec.HEVC_10BIT
         nvenc_ok = True if encoder_caps is None else bool(encoder_caps.get("hevc_nvenc_10bit", False))
         codec_reason_key = "codec_hevc10_nvenc" if nvenc_ok else "codec_hevc10_cpu"
+        encoder_backend = "hevc_nvenc" if nvenc_ok else "libx265"
     else:
-        codec = ExportCodec.HEVC_8BIT
-        nvenc_ok = True if encoder_caps is None else bool(encoder_caps.get("hevc_nvenc", False))
-        codec_reason_key = "codec_hevc8_nvenc" if nvenc_ok else "codec_hevc8_cpu"
-    encoder_backend = "hevc_nvenc" if nvenc_ok else "libx265"
+        codec = ExportCodec.H264_8BIT
+        nvenc_ok = True if encoder_caps is None else bool(encoder_caps.get("h264_nvenc", False))
+        codec_reason_key = "codec_h264_nvenc" if nvenc_ok else "codec_h264_cpu"
+        encoder_backend = "h264_nvenc" if nvenc_ok else "libx264"
 
     fps = float(meta.fps) if meta.fps and meta.fps > 1e-3 else 30.0
     floor_mbps = min_bitrate_floor_mbps(out_w, out_h, fps)
@@ -499,7 +500,10 @@ def recommend_export_profile(
         else None
     )
 
-    if src_mbps is not None and src_mbps >= floor_mbps * 2.0:
+    if codec == ExportCodec.H264_8BIT:
+        cand_cq = 19
+        cand_tier = CQTier.CUSTOM
+    elif src_mbps is not None and src_mbps >= floor_mbps * 2.0:
         cand_cq = 16
         cand_tier = CQTier.CUSTOM
     else:
@@ -586,6 +590,17 @@ class QuickExportPreset:
 
 
 QUICK_EXPORT_PRESETS: dict[str, QuickExportPreset] = {
+    "social_2k": QuickExportPreset(
+        key="social_2k",
+        label="Social 2K Universal (X / IG / YouTube · H.264 1440p)",
+        description="H.264 8-bit · 1440×2560 (9:16 2K QHD) · CQ 19 · Universal SNS",
+        codec=ExportCodec.H264_8BIT,
+        rate_control=RateControlMode.CONSTANT_QUALITY,
+        cq_tier=CQTier.CUSTOM,
+        cq_value=19,
+        target_aspect="9:16",
+        target_resolution=(1440, 2560),
+    ),
     "youtube_4k60_master": QuickExportPreset(
         key="youtube_4k60_master",
         label="YouTube 4K60 Master",

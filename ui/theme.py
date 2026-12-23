@@ -1,5 +1,11 @@
 """Pro Dark Studio QSS theme with 3-tier surface hierarchy (#0E1015 / #151820 / #1C202B)."""
 
+from __future__ import annotations
+
+from PySide6.QtCore import QPointF, Qt
+from PySide6.QtGui import QColor, QPainter, QPolygonF
+from PySide6.QtWidgets import QApplication, QProxyStyle, QStyle, QStyleFactory
+
 DARK_STUDIO_QSS = """
 QWidget {
     background-color: #0E1015;
@@ -379,3 +385,84 @@ QToolTip {
     max-width: 360px;
 }
 """
+
+
+class DarkStudioProxyStyle(QProxyStyle):
+    """Lightweight Fusion proxy style rendering crisp silver-white SpinBox arrows."""
+
+    def __init__(self, base_style: str = "Fusion") -> None:
+        style = QStyleFactory.create(base_style)
+        super().__init__(style if style is not None else base_style)
+
+    def drawPrimitive(self, element, option, painter: QPainter, widget=None) -> None:
+        if element in (
+            QStyle.PrimitiveElement.PE_IndicatorSpinUp,
+            QStyle.PrimitiveElement.PE_IndicatorSpinDown,
+        ):
+            self._draw_spin_arrow(
+                painter,
+                option,
+                is_up=(element == QStyle.PrimitiveElement.PE_IndicatorSpinUp),
+            )
+            return
+        super().drawPrimitive(element, option, painter, widget)
+
+    @staticmethod
+    def _draw_spin_arrow(painter: QPainter, option, is_up: bool) -> None:
+        rect = option.rect
+        if rect.width() <= 0 or rect.height() <= 0:
+            return
+        enabled = bool(option.state & QStyle.StateFlag.State_Enabled)
+        hovered = bool(option.state & QStyle.StateFlag.State_MouseOver)
+        pressed = bool(option.state & QStyle.StateFlag.State_Sunken)
+
+        if not enabled:
+            bg_color = QColor("#13161E")
+            arrow_color = QColor("#4B5568")
+        elif pressed:
+            bg_color = QColor(59, 130, 246, 92)
+            arrow_color = QColor("#FFFFFF")
+        elif hovered:
+            bg_color = QColor("#2B3448")
+            arrow_color = QColor("#FFFFFF")
+        else:
+            bg_color = QColor("#1A202D")
+            arrow_color = QColor("#CBD5E1")
+
+        cx = rect.x() + rect.width() * 0.5
+        cy = rect.y() + rect.height() * 0.5
+        half_w = min(3.4, max(2.2, rect.width() * 0.24))
+        half_h = min(2.1, max(1.5, rect.height() * 0.22))
+
+        if is_up:
+            poly = QPolygonF(
+                [
+                    QPointF(cx, cy - half_h),
+                    QPointF(cx + half_w, cy + half_h),
+                    QPointF(cx - half_w, cy + half_h),
+                ]
+            )
+        else:
+            poly = QPolygonF(
+                [
+                    QPointF(cx - half_w, cy - half_h),
+                    QPointF(cx + half_w, cy - half_h),
+                    QPointF(cx, cy + half_h),
+                ]
+            )
+
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(bg_color)
+        painter.drawRoundedRect(rect.adjusted(1, 0, -1, 0), 2.5, 2.5)
+        painter.setBrush(arrow_color)
+        painter.drawPolygon(poly)
+        painter.restore()
+
+
+def apply_dark_theme(app: QApplication) -> None:
+    """Apply DarkStudioProxyStyle (Fusion) and Pro Dark Studio QSS app-wide."""
+    app.setStyle(DarkStudioProxyStyle("Fusion"))
+    app.setStyleSheet(DARK_STUDIO_QSS)
+

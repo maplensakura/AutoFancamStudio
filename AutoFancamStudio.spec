@@ -40,6 +40,7 @@ hiddenimports = [
     "ui.preview_canvas",
     "ui.inspector_panel",
     "ui.timeline_bar",
+    "ui.tutorial_overlay",
     "ui.target_picker_dialog",
     "ui.relock_dialog",
     "ui.workers",

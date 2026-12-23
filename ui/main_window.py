@@ -103,6 +103,12 @@ from ui.preview_canvas import (
 from ui.relock_dialog import ReLockDialog
 from ui.target_picker_dialog import TargetPickerDialog
 from ui.timeline_bar import TimelineBar
+from ui.tutorial_overlay import (
+    TutorialOverlay,
+    TutorialStep,
+    is_tutorial_seen,
+    should_suppress_auto_tutorial,
+)
 from ui.undo_manager import StudioUndoManager
 from ui.workers import (
     AudioWaveformWorker,
@@ -114,12 +120,20 @@ from ui.workers import (
 )
 
 _VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".avi", ".webm", ".m4v", ".ts", ".mts"}
+_UI_DEFAULT_RES_BY_ASPECT: dict[str, tuple[int, int]] = {
+    "9:16": (1440, 2560),
+}
 
 
 class MainWindow(QMainWindow):
     """AutoFancam Studio PySide6 Desktop Window."""
 
-    def __init__(self, initial_video: str | None = None, parent=None) -> None:
+    def __init__(
+        self,
+        initial_video: str | None = None,
+        parent=None,
+        suppress_tutorial: bool = False,
+    ) -> None:
         super().__init__(parent)
         load_saved_language()
         self.setWindowTitle(f"{APP_NAME} v{APP_VERSION}")
@@ -185,7 +199,11 @@ class MainWindow(QMainWindow):
         self._traj_timer.setSingleShot(True)
         self._traj_timer.timeout.connect(self._flush_recompute_trajectory)
 
+        self._suppress_tutorial: bool = bool(suppress_tutorial)
+        self._tutorial_auto_checked: bool = False
+
         self._build_ui()
+        self._tutorial_overlay = self._build_tutorial_overlay()
         self._connect_signals()
         self._populate_resolutions("9:16")
         self.retranslate_ui()
@@ -282,12 +300,15 @@ class MainWindow(QMainWindow):
         self.btn_redo.setEnabled(False)
         self.btn_about = QPushButton()
         self.btn_about.setObjectName("GhostButton")
+        self.btn_tutorial = QPushButton()
+        self.btn_tutorial.setObjectName("GhostButton")
         tl.addWidget(self.btn_save_preset)
         tl.addWidget(self.btn_load_preset)
         tl.addWidget(self.btn_undo)
         tl.addWidget(self.btn_redo)
         tl.addWidget(self._make_topbar_divider())
         tl.addWidget(self.btn_about)
+        tl.addWidget(self.btn_tutorial)
 
         self.lbl_language = QLabel()
         tl.addWidget(self.lbl_language)
@@ -409,6 +430,7 @@ class MainWindow(QMainWindow):
         self.btn_undo.clicked.connect(self.undo)
         self.btn_redo.clicked.connect(self.redo)
         self.btn_about.clicked.connect(self._on_about_clicked)
+        self.btn_tutorial.clicked.connect(lambda: self.start_tutorial(manual=True))
         self.combo_language.currentIndexChanged.connect(self._on_language_changed)
         self.btn_export.clicked.connect(self._on_export_clicked)
         self.btn_cancel_export.clicked.connect(self._on_cancel_export)
@@ -563,6 +585,8 @@ class MainWindow(QMainWindow):
         self.btn_load_preset.setToolTip(tip("top.load_preset"))
         self._refresh_undo_buttons()
         self.btn_about.setText(tr("top.about"))
+        self.btn_tutorial.setText(tr("top.tutorial"))
+        self.btn_tutorial.setToolTip(tip("top.tutorial"))
 
         self.lbl_language.setText(tr("top.language"))
         self.lbl_language.setToolTip(tip("top.language"))
@@ -599,6 +623,84 @@ class MainWindow(QMainWindow):
         self.preview.retranslate_ui()
         self.inspector.retranslate_ui()
         self.timeline.retranslate_ui()
+        if hasattr(self, "_tutorial_overlay") and self._tutorial_overlay is not None:
+            self._tutorial_overlay.retranslate_ui()
+
+    def _build_tutorial_overlay(self) -> TutorialOverlay:
+        steps = [
+            TutorialStep(
+                title_key="tutorial.step1_title",
+                body_key="tutorial.step1_body",
+                target_getter=lambda: self.btn_open,
+                inspector_tab_idx=None,
+                padding=6,
+            ),
+            TutorialStep(
+                title_key="tutorial.step2_title",
+                body_key="tutorial.step2_body",
+                target_getter=lambda: self.timeline,
+                inspector_tab_idx=None,
+                padding=6,
+            ),
+            TutorialStep(
+                title_key="tutorial.step3_title",
+                body_key="tutorial.step3_body",
+                target_getter=lambda: self.btn_pick_target,
+                inspector_tab_idx=None,
+                padding=6,
+            ),
+            TutorialStep(
+                title_key="tutorial.step4_title",
+                body_key="tutorial.step4_body",
+                target_getter=lambda: self.inspector,
+                inspector_tab_idx=1,
+                padding=6,
+            ),
+            TutorialStep(
+                title_key="tutorial.step5_title",
+                body_key="tutorial.step5_body",
+                target_getter=lambda: self.inspector,
+                inspector_tab_idx=2,
+                padding=6,
+            ),
+            TutorialStep(
+                title_key="tutorial.step6_title",
+                body_key="tutorial.step6_body",
+                target_getter=lambda: self.inspector,
+                inspector_tab_idx=4,
+                padding=6,
+            ),
+        ]
+        return TutorialOverlay(
+            parent=self,
+            steps=steps,
+            tab_getter=self.inspector.tabs.currentIndex,
+            tab_setter=self.inspector.tabs.setCurrentIndex,
+        )
+
+    def start_tutorial(self, manual: bool = True, persist_on_close: bool = True) -> None:
+        """Start or replay the in-app spotlight guided tour."""
+        if self._tutorial_overlay is None:
+            return
+        self._tutorial_overlay.start(persist_on_close=persist_on_close)
+
+    def _should_auto_show_tutorial(self) -> bool:
+        if self._suppress_tutorial or should_suppress_auto_tutorial():
+            return False
+        return not is_tutorial_seen()
+
+    def _maybe_auto_start_tutorial(self) -> None:
+        if not self.isVisible():
+            return
+        if self._should_auto_show_tutorial():
+            self.start_tutorial(manual=False, persist_on_close=True)
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        if not self._tutorial_auto_checked:
+            self._tutorial_auto_checked = True
+            if self._should_auto_show_tutorial():
+                QTimer.singleShot(250, self._maybe_auto_start_tutorial)
 
     # ------------------------------------------------------------------
     # Drag-and-drop & File Opening
@@ -990,7 +1092,7 @@ class MainWindow(QMainWindow):
         self.combo_res.clear()
         is_custom_ar = aspect == "Custom"
         default_idx = 0
-        default_wh = ASPECT_PRESETS.get(aspect)
+        default_wh = _UI_DEFAULT_RES_BY_ASPECT.get(aspect, ASPECT_PRESETS.get(aspect))
         if not is_custom_ar and aspect in RESOLUTION_PRESETS:
             for idx, (label, w, h) in enumerate(RESOLUTION_PRESETS[aspect]):
                 self.combo_res.addItem(label, (w, h))
@@ -2477,6 +2579,9 @@ class MainWindow(QMainWindow):
         super().keyPressEvent(event)
 
     def closeEvent(self, event) -> None:
+        if getattr(self, "_tutorial_overlay", None) is not None and self._tutorial_overlay.is_active:
+            self.removeEventFilter(self._tutorial_overlay)
+            self._tutorial_overlay.hide()
         self._stop_playback()
         self._stop_waveform_worker()
         self._audio_player.stop()

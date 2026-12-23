@@ -1858,7 +1858,7 @@ class InspectorPanel(QFrame):
         self.gb_quick = QGroupBox()
         ql = QVBoxLayout(self.gb_quick)
         ql.setSpacing(5)
-        for key in ("youtube_4k60_master", "social_media", "editing_mezzanine"):
+        for key in ("social_2k", "youtube_4k60_master", "social_media", "editing_mezzanine"):
             btn = QPushButton()
             btn.clicked.connect(lambda _chk=False, k=key: self.apply_quick_export_preset(k))
             self._quick_preset_buttons[key] = btn
@@ -2820,6 +2820,7 @@ class InspectorPanel(QFrame):
             )
         )
         res_reason = tr(f"export.rec_reason_{rec.res_reason_key}")
+        codec_reason = tr(f"export.rec_reason_{rec.codec_reason_key}")
         rc_label = (
             f"Auto-Match {rec.target_bitrate_mbps:.1f} Mbps"
             if rec.rate_control == RateControlMode.AUTO_MATCH_SOURCE
@@ -2835,6 +2836,7 @@ class InspectorPanel(QFrame):
                 codec=codec_lbl,
                 rc=rc_label,
                 res_reason=res_reason,
+                codec_reason=codec_reason,
                 rc_reason=rc_reason,
             )
         )
