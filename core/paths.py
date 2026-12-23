@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any
 
 APP_NAME = "AutoFancam Studio"
-APP_VERSION = "3.0.0"
+APP_VERSION = "3.0.1"
 
 _CUDA_PROBE_RESULT: tuple[bool, str] | None = None
 _GPU_DRIVER_SIG: str | None = None
@@ -126,6 +126,8 @@ def get_gpu_driver_signature() -> str:
             ],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=3,
             check=False,
             **subprocess_no_window_kwargs(),

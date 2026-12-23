@@ -433,7 +433,7 @@ class PreviewVideoStream:
 
     def _candidate_modes(self) -> list[str]:
         pw, ph = self.proxy_size
-        if not self.use_hw_decode:
+        if not self.use_hw_decode or not self.meta.supports_cuda_hwdecode():
             return ["ffmpeg_cpu"]
         base = (
             ["cuda_gpu_scale", "cuda_cpu_scale", "ffmpeg_cpu"]

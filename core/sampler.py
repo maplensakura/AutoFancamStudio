@@ -513,6 +513,7 @@ class IdentityBank:
         frame_bgr: np.ndarray,
         bbox: Sequence[float],
         face_extractor: FaceEmbeddingExtractor | None,
+        pos_guard_threshold: float = 0.45,
     ) -> bool:
         """Extract and store a negative face embedding from a non-target person box."""
         if face_extractor is None:
@@ -522,7 +523,7 @@ class IdentityBank:
             return False
         normed = _l2_normalize(face_emb)
         # Guard against accidentally adding the target herself if boxes mis-aligned
-        if self.face_embeddings and self.match_face(normed, top_k=1) >= 0.45:
+        if self.face_embeddings and self.match_face(normed, top_k=1) >= float(pos_guard_threshold):
             return False
         self.negative_face_embeddings.append(normed)
         return True

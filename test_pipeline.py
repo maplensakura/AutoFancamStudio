@@ -2661,6 +2661,8 @@ def run_v32b_tests() -> None:
         ],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         check=False,
     )
     assert chk.returncode == 0, f"core.scopes imported PySide6: {chk.stderr}"
@@ -6239,6 +6241,8 @@ def run_timeline_pro_tests() -> None:
         ],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         check=False,
     )
     assert chk.returncode == 0, f"core.waveform imported PySide6: {chk.stderr}"
@@ -6338,7 +6342,15 @@ def run_timeline_pro_tests() -> None:
             "-shortest",
             str(av_mp4),
         ]
-        r1 = _sp.run(cmd_av, capture_output=True, text=True, check=False, **subprocess_no_window_kwargs())
+        r1 = _sp.run(
+            cmd_av,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+            **subprocess_no_window_kwargs(),
+        )
         assert r1.returncode == 0, f"FFmpeg synth audio clip failed: {r1.stderr}"
 
         cmd_noa = [
@@ -6359,7 +6371,15 @@ def run_timeline_pro_tests() -> None:
             "yuv420p",
             str(no_audio_mp4),
         ]
-        r2 = _sp.run(cmd_noa, capture_output=True, text=True, check=False, **subprocess_no_window_kwargs())
+        r2 = _sp.run(
+            cmd_noa,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+            **subprocess_no_window_kwargs(),
+        )
         assert r2.returncode == 0, f"FFmpeg synth no-audio clip failed: {r2.stderr}"
 
         wf = extract_audio_waveform(av_mp4, duration_sec=3.0, target_bins=DEFAULT_WAVEFORM_BINS, ffmpeg_path=ff)
@@ -7044,6 +7064,430 @@ def run_release_prep_tests() -> None:
     )
 
 
+def run_v301_tests() -> None:
+    """Offline regression suite for v3.0.1 tracking, Re-Lock, UTF-8 cp950, and 4:2:2 decode fixes."""
+    import io
+    import json
+    import re
+    import subprocess as _sp
+    from unittest.mock import patch
+
+    from core.paths import APP_VERSION
+    from core.preview_player import PreviewVideoStream
+    from core.reid import BodyFeature, _l2_normalize
+    from core.sampler import IdentityBank, PersonDetection
+    from core.tracker import (
+        DualLockTracker,
+        FaceEmbeddingExtractor,
+        TrackFrame,
+        TrackResult,
+        TrackerConfig,
+        _TargetGeometryBaseline,
+        _Tracklet,
+    )
+    from core.video_io import (
+        ColorMetadata,
+        FFmpegProxyReader,
+        VideoMetadata,
+        probe_media_with_ffprobe,
+    )
+
+    print(
+        "\n[v3.0.1] Verifying close-up Guard C2 cap, multi-face LED ranking, "
+        "LED impostor-hit immunity, neighbor-face theft guard, Re-Lock hard-neg + bridge, "
+        "cp950 UTF-8 subprocess safety & 10-bit 4:2:2 CUDA bypass/timeout...",
+        flush=True,
+    )
+
+    assert APP_VERSION == "3.0.1", f"Expected APP_VERSION '3.0.1', got {APP_VERSION!r}"
+
+    # Shared synthetic unit-vector embeddings
+    def _unit(seed: int, dim: int = 16) -> np.ndarray:
+        rng = np.random.default_rng(seed)
+        return _l2_normalize(rng.normal(size=dim).astype(np.float32))
+
+    target_emb = _unit(101)
+    # Build a lookalike teammate embedding with exact cosine similarity ~0.55 to target_emb
+    ortho = _unit(202)
+    ortho = _l2_normalize(ortho - float(np.dot(ortho, target_emb)) * target_emb)
+    lookalike_emb = _l2_normalize(0.55 * target_emb + math.sqrt(1.0 - 0.55**2) * ortho)
+    led_other_emb = _l2_normalize(0.05 * target_emb + math.sqrt(1.0 - 0.05**2) * ortho)
+    body_vec = _unit(303, dim=32)
+    col_vec = _unit(404, dim=16)
+
+    class _DummyReID:
+        device_summary = "cpu"
+
+        def extract(self, frame_bgr, boxes):
+            return [BodyFeature(deep_embedding=body_vec.copy(), color_descriptor=col_vec.copy()) for _ in boxes]
+
+        def extract_batch(self, frames, boxes_per_frame):
+            return [self.extract(f, bs) for f, bs in zip(frames, boxes_per_frame)]
+
+    class _DummyDet:
+        device_summary = "cpu"
+
+        def detect(self, frame_bgr, conf=None, scale_to=None):
+            return []
+
+        def detect_batch(self, frames, conf=None, scale_to=None):
+            return [[] for _ in frames]
+
+    # 1) Close-up Guard C2 cap at 0.35 * src_w (prevents 1-frame teleport in 4K close-ups)
+    bank1 = IdentityBank()
+    bank1.face_embeddings = [target_emb.copy()]
+    bank1.body_embeddings = [body_vec.copy()]
+    bank1.color_descriptors = [col_vec.copy()]
+
+    class _StaticFaceExt:
+        def __init__(self, face_map):
+            self._face_map = face_map
+
+        def extract_in_person_crops_batch(self, frame_bgr, person_bboxes, **_kwargs):
+            return [self._face_map.get(tuple(round(x, 1) for x in pb)) for pb in person_bboxes]
+
+    src_w, src_h = 3840, 2160
+    proxy_bgr = np.zeros((404, 720, 3), dtype=np.uint8)
+    sx, sy = src_w / 720.0, src_h / 404.0
+    # Target was at x=[1806..2757], h=1791 (close-up). Next frame (dt=0.067s), target occluded;
+    # lookalike at far left x=[3..932] (dist=1818px = 47.3% src_w < 1.5*1791=2687px, but > 0.35*3840=1344px).
+    left_full = (3.0, 411.0, 932.0, 2142.0)
+    left_proxy = (left_full[0] / sx, left_full[1] / sy, left_full[2] / sx, left_full[3] / sy)
+    left_fbox_p = (40.0, 90.0, 90.0, 160.0)
+    face_ext1 = _StaticFaceExt(
+        {tuple(round(x, 1) for x in left_proxy): (lookalike_emb, left_fbox_p, True)}
+    )
+    tracker1 = DualLockTracker(
+        config=TrackerConfig(verbose=False),
+        detector=_DummyDet(),
+        reid_extractor=_DummyReID(),
+        face_extractor=face_ext1,
+        enable_face=True,
+    )
+    gb1 = _TargetGeometryBaseline()
+    gb1.seed_from_boxes([(1806.0, 350.0, 2757.0, 2141.0)], src_w, src_h)
+    gb1.seed_from_face_boxes([(2100.0, 650.0, 2380.0, 1040.0)], src_w, src_h)
+    tr_left = _Tracklet(track_id=2, bbox=left_full, vx=0.0, vy=0.0, last_pts=138.605)
+    best_idx, _, _, _, status1, _ = tracker1._score_candidates(
+        proxy_bgr=proxy_bgr,
+        proxy_dets=[PersonDetection(det_id=0, bbox=left_proxy, confidence=0.92, area=1000.0)],
+        full_dets=[PersonDetection(det_id=0, bbox=left_full, confidence=0.92, area=1.6e6)],
+        det_tids=[2],
+        tracklets={2: tr_left},
+        active_target_tid=1,
+        identity_bank=bank1,
+        last_confident_bbox=(1806.0, 648.0, 2757.0, 2143.0),
+        last_confident_pts=138.538,
+        current_pts=138.605,
+        src_w=src_w,
+        src_h=src_h,
+        force_face_check=True,
+        geom_baseline=gb1,
+        has_causal_lock=True,
+    )
+    assert best_idx is None and status1 == "impostor_veto", (
+        f"Close-up Guard C2 failed to block 1818px cross-frame teleport: idx={best_idx}, status={status1}"
+    )
+
+    # 2) Scale-normalized multi-face geometric ranking beats oversized background LED faces
+    # Case 2a: 156.16s (foreground sharp face vs larger off-center LED face)
+    pbox_156 = (144.6, 47.0, 586.7, 401.3)
+    s_fg_156, ov_fg_156 = FaceEmbeddingExtractor._score_face_candidate_geom(
+        (298.1, 85.3, 355.5, 162.5), pbox_156, det_score=0.80, ref_face_size=(54.0, 74.0)
+    )
+    s_led_156, ov_led_156 = FaceEmbeddingExtractor._score_face_candidate_geom(
+        (197.0, 98.3, 254.6, 197.4), pbox_156, det_score=0.66, ref_face_size=(54.0, 74.0)
+    )
+    assert not ov_fg_156 and s_fg_156 > s_led_156, (
+        f"Foreground face lost to background LED face at 156s: fg={s_fg_156:.3f} vs led={s_led_156:.3f}"
+    )
+    # Case 2b: 183.18s (foreground face vs giant LED face protruding above frame top y1=-42)
+    pbox_183 = (130.9, 17.2, 500.1, 401.1)
+    s_fg_183, ov_fg_183 = FaceEmbeddingExtractor._score_face_candidate_geom(
+        (309.1, 48.6, 368.2, 123.2), pbox_183, det_score=0.84, ref_face_size=(64.0, 83.0)
+    )
+    s_led_183, ov_led_183 = FaceEmbeddingExtractor._score_face_candidate_geom(
+        (186.9, -42.0, 322.1, 171.7), pbox_183, det_score=0.68, ref_face_size=(64.0, 83.0)
+    )
+    assert not ov_fg_183 and ov_led_183 and s_fg_183 > s_led_183 + 2.0, (
+        f"Giant LED face was not heavily penalized: fg={s_fg_183:.3f} vs led={s_led_183:.3f}, ov={ov_led_183}"
+    )
+
+    # 3) disallow_face_lock_led MUST NOT increment impostor_hits or revoke confirmed target
+    tgt_full = (1000.0, 200.0, 2500.0, 2135.0)
+    tgt_proxy = (tgt_full[0] / sx, tgt_full[1] / sy, tgt_full[2] / sx, tgt_full[3] / sy)
+    # Giant LED face inside target box (> 1.8x ref face size) with low similarity 0.05
+    giant_fbox_p = (220.0, 40.0, 330.0, 200.0)
+    face_ext3 = _StaticFaceExt(
+        {tuple(round(x, 1) for x in tgt_proxy): (led_other_emb, giant_fbox_p, True)}
+    )
+    tracker3 = DualLockTracker(
+        config=TrackerConfig(verbose=False),
+        detector=_DummyDet(),
+        reid_extractor=_DummyReID(),
+        face_extractor=face_ext3,
+        enable_face=True,
+    )
+    tr_act = _Tracklet(
+        track_id=10,
+        bbox=tgt_full,
+        vx=0.0,
+        vy=0.0,
+        last_pts=182.45,
+        face_hits=50,
+        is_target_confirmed=True,
+        is_impostor_confirmed=False,
+    )
+    gb3 = _TargetGeometryBaseline()
+    gb3.seed_from_boxes([tgt_full], src_w, src_h)
+    gb3.seed_from_face_boxes([(1500.0, 300.0, 1800.0, 700.0)], src_w, src_h)
+    for step_i in range(4):
+        bi3, _, _, _, st3, _ = tracker3._score_candidates(
+            proxy_bgr=proxy_bgr,
+            proxy_dets=[PersonDetection(det_id=0, bbox=tgt_proxy, confidence=0.88, area=2e5)],
+            full_dets=[PersonDetection(det_id=0, bbox=tgt_full, confidence=0.88, area=2.8e6)],
+            det_tids=[10],
+            tracklets={10: tr_act},
+            active_target_tid=10,
+            identity_bank=bank1,
+            last_confident_bbox=tgt_full,
+            last_confident_pts=182.45 + step_i * 0.067,
+            current_pts=182.45 + (step_i + 1) * 0.067,
+            src_w=src_w,
+            src_h=src_h,
+            force_face_check=True,
+            geom_baseline=gb3,
+            has_causal_lock=True,
+        )
+        assert bi3 == 0 and st3 == "locked_body", f"Expected safe locked_body fallback, got idx={bi3}, st={st3}"
+        assert tr_act.consecutive_impostor_hits == 0 and tr_act.is_target_confirmed and not tr_act.is_impostor_confirmed
+
+    # 4) Cross-box neighbor-face theft guard (back-facing box cannot steal quarantined/skipped neighbor's face)
+    d_back = PersonDetection(det_id=0, bbox=(0.0, 140.0, 127.0, 400.0), confidence=0.89, area=33020.0)
+    d_nbr = PersonDetection(det_id=1, bbox=(74.0, 98.0, 212.0, 398.0), confidence=0.83, area=41400.0)
+    # Face sits at x=[102..126] (right edge of d_back, squarely near d_nbr's head center x=143)
+    stolen_face = (lookalike_emb, (102.0, 128.0, 126.0, 168.0), True)
+    deduped = DualLockTracker._deduplicate_frame_faces([d_back, d_nbr], [stolen_face, None])
+    assert deduped[0] is None, "Back-facing box stole face from skipped/quarantined neighbor!"
+    # Normal centered face inside d_back must still be preserved
+    own_face = (target_emb, (48.0, 160.0, 82.0, 200.0), True)
+    deduped_ok = DualLockTracker._deduplicate_frame_faces([d_back, d_nbr], [own_face, None])
+    assert deduped_ok[0] is not None, "Legitimate centered face was wrongly dropped!"
+
+    # 5) Re-Lock: relaxed negative guard (0.65) for disjoint co-visible lookalike + backward wrong-jump bridge
+    bank5 = IdentityBank()
+    bank5.face_embeddings = [target_emb.copy()]
+    bank5.body_embeddings = [body_vec.copy()]
+    bank5.color_descriptors = [col_vec.copy()]
+
+    class _RelockFaceExt:
+        def extract_in_person_crop_with_box(self, frame_bgr, box):
+            cx = 0.5 * (box[0] + box[2])
+            if cx < 1000.0:
+                # Lookalike teammate (normal face size, cos=0.55)
+                return (lookalike_emb, (300.0, 500.0, 560.0, 880.0))
+            if cx > 2800.0:
+                # Giant LED close-up of target herself (1.7x face size, cos=0.60)
+                return (lookalike_emb, (3000.0, 100.0, 3480.0, 760.0))
+            return (target_emb, (2100.0, 650.0, 2360.0, 1030.0))
+
+        def extract_in_person_crop(self, frame_bgr, box):
+            res = self.extract_in_person_crop_with_box(frame_bgr, box)
+            return res[0] if res is not None else None
+
+        def extract_in_person_crops_batch(self, frame_bgr, person_bboxes, **_kwargs):
+            return [None for _ in person_bboxes]
+
+    relock_fext = _RelockFaceExt()
+    # Default 0.45 guard blocks lookalike (cos=0.55), while relaxed 0.65 accepts it
+    assert not bank5.add_negative_face(np.zeros((10, 10, 3), np.uint8), (10.0, 400.0, 900.0, 2100.0), relock_fext)
+    assert bank5.add_negative_face(
+        np.zeros((10, 10, 3), np.uint8), (10.0, 400.0, 900.0, 2100.0), relock_fext, pos_guard_threshold=0.65
+    )
+
+    # Full relock_and_retrack() test with mocked empty forward stream: verify both hard-neg harvesting
+    # (disjoint teammate captured, giant LED face skipped) AND backward wrong-jump gap bridging!
+    bank5b = IdentityBank()
+    bank5b.face_embeddings = [target_emb.copy()]
+    bank5b.body_embeddings = [body_vec.copy()]
+    bank5b.color_descriptors = [col_vec.copy()]
+    meta5 = VideoMetadata(
+        path="synthetic.mov",
+        width=3840,
+        height=2160,
+        coded_width=3840,
+        coded_height=2160,
+        rotation=0,
+        fps=30.0,
+        duration=2.0,
+        frame_count_estimate=60,
+        time_base=1.0 / 30.0,
+        color=ColorMetadata("bt709", "bt709", "bt709", "tv"),
+    )
+    syn_frames: list[TrackFrame] = []
+    for fi in range(40):
+        # Frames 0..10: right-side protagonist (x=2300); 11..19: wrong jump to left (x=470); 20..39: right
+        if 11 <= fi <= 19:
+            rc = (470.0, 1140.0)
+            bx = (10.0, 410.0, 930.0, 2140.0)
+            st = "locked_body"
+        else:
+            rc = (2300.0, 1300.0)
+            bx = (1800.0, 640.0, 2800.0, 2140.0)
+            st = "locked_manual" if fi == 10 else "locked_face"
+        syn_frames.append(
+            TrackFrame(
+                frame_index=fi,
+                pts=fi / 30.0,
+                raw_center=rc,
+                smoothed_center=rc,
+                bbox=bx,
+                state=st,
+                confidence=0.9,
+                face_similarity=0.7,
+                body_similarity=0.8,
+            )
+        )
+    tr_res5 = TrackResult(video_meta=meta5, frames=syn_frames, warnings=[], config=TrackerConfig(verbose=False))
+
+    class _EmptyProxyReader:
+        def __init__(self, *args, **kwargs):
+            self.backend = "mock"
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def iter_frames(self, verbose=False):
+            return iter([])
+
+    tracker5 = DualLockTracker(
+        config=TrackerConfig(verbose=False),
+        detector=_DummyDet(),
+        reid_extractor=_DummyReID(),
+        face_extractor=relock_fext,
+        enable_face=True,
+    )
+    dets5 = [
+        PersonDetection(det_id=0, bbox=(10.0, 410.0, 930.0, 2140.0), confidence=0.90, area=1.5e6),
+        PersonDetection(det_id=1, bbox=(1800.0, 640.0, 2800.0, 2140.0), confidence=0.85, area=1.5e6),
+        PersonDetection(det_id=2, bbox=(2900.0, 50.0, 3800.0, 2100.0), confidence=0.80, area=1.8e6),
+    ]
+    with patch("core.tracker.FFmpegProxyReader", _EmptyProxyReader):
+        tr_res5, bank5b = tracker5.relock_and_retrack(
+            video_path="synthetic.mov",
+            track_result=tr_res5,
+            identity_bank=bank5b,
+            frame_index=20,
+            frame_bgr=np.zeros((2160, 3840, 3), dtype=np.uint8),
+            selected_center=(2300.0, 1300.0),
+            selected_bbox=(1800.0, 640.0, 2800.0, 2140.0),
+            frame_detections=dets5,
+            mode="local_warning",
+        )
+    # Disjoint normal-scale teammate (det 0) captured; giant LED face (det 2) rejected -> exact count = 1
+    assert len(bank5b.negative_face_embeddings) == 1, (
+        f"Expected exactly 1 hard-negative face (teammate only, not giant LED), got {len(bank5b.negative_face_embeddings)}"
+    )
+    # Wrong-person gap frames 11..19 must be smoothly bridged back to ~2300 (no residual x=470 jump!)
+    for fi in range(11, 20):
+        assert tr_res5.frames[fi].state == "bridged", f"Frame {fi} not bridged: {tr_res5.frames[fi].state}"
+        assert tr_res5.frames[fi].raw_center[0] > 2100.0, (
+            f"Frame {fi} still stuck on wrong left person: raw_center={tr_res5.frames[fi].raw_center}"
+        )
+
+    # 6) cp950 UTF-8 subprocess safety audit + non-ASCII ffprobe metadata test
+    root = Path(__file__).resolve().parent
+    for rel_file in ("core/env_check.py", "core/paths.py", "core/tracker.py", "core/video_io.py", "core/preview_player.py"):
+        src_txt = (root / rel_file).read_text(encoding="utf-8")
+        for m in re.finditer(r"subprocess\.(?:run|Popen)\((.*?)\)", src_txt, flags=re.S):
+            call_body = m.group(1)
+            if "text=True" in call_body:
+                assert 'encoding="utf-8"' in call_body and 'errors="replace"' in call_body, (
+                    f"Missing UTF-8 encoding/errors in {rel_file} text=True subprocess call"
+                )
+
+    utf8_json = json.dumps(
+        {"format": {"tags": {"title": "아이브 4K 직캠 🎬 日本語テスト"}}, "streams": []},
+        ensure_ascii=False,
+    )
+
+    def _fake_ffprobe_run(cmd, **kwargs):
+        assert kwargs.get("encoding") == "utf-8" and kwargs.get("errors") == "replace"
+        return _sp.CompletedProcess(cmd, 0, stdout=utf8_json, stderr="")
+
+    with patch("core.video_io.find_ffprobe", return_value="ffprobe"), patch(
+        "core.video_io.subprocess.run", side_effect=_fake_ffprobe_run
+    ):
+        probed = probe_media_with_ffprobe("아이브_테스트.MOV")
+        assert probed["format"]["tags"]["title"] == "아이브 4K 직캠 🎬 日本語テスト"
+
+    # 7) 10-bit 4:2:2 CUDA bypass + FFmpegProxyReader first-frame timeout fallback
+    def _mk_meta(pix_fmt: str | None, codec: str | None = "hevc") -> VideoMetadata:
+        return VideoMetadata(
+            path="clip.mov",
+            width=3840,
+            height=2160,
+            coded_width=3840,
+            coded_height=2160,
+            rotation=0,
+            fps=59.94,
+            duration=10.0,
+            frame_count_estimate=600,
+            time_base=1.0 / 60000.0,
+            pix_fmt=pix_fmt,
+            video_codec=codec,
+        )
+
+    assert _mk_meta("yuv420p10le", "hevc").supports_cuda_hwdecode() is True
+    assert _mk_meta("yuv420p", "h264").supports_cuda_hwdecode() is True
+    assert _mk_meta("yuv422p10le", "hevc").supports_cuda_hwdecode() is False
+    assert _mk_meta("yuv422p", "h264").supports_cuda_hwdecode() is False
+    assert _mk_meta("yuv444p10le", "hevc").supports_cuda_hwdecode() is False
+    assert _mk_meta("yuv422p10le", "prores").supports_cuda_hwdecode() is False
+
+    meta_422 = _mk_meta("yuv422p10le", "hevc")
+    with patch("core.video_io.VideoReader.probe", return_value=meta_422):
+        pr_422 = FFmpegProxyReader("DSC_0912.MOV", use_hw_decode=True, ffmpeg_path="ffmpeg")
+        assert pr_422._resolve_decode_modes(verbose=False) == ["cpu"], (
+            f"10-bit 4:2:2 should bypass CUDA decode, got {pr_422._resolve_decode_modes(verbose=False)}"
+        )
+    pvs_422 = PreviewVideoStream("DSC_0912.MOV", meta_422, use_hw_decode=True, ffmpeg_path="ffmpeg")
+    assert pvs_422._candidate_modes() == ["ffmpeg_cpu"], (
+        f"PreviewVideoStream should bypass CUDA for 4:2:2, got {pvs_422._candidate_modes()}"
+    )
+
+    # Timeout fallback test: spawn a hanging python subprocess that outputs nothing on stdout
+    meta_420 = _mk_meta("yuv420p10le", "hevc")
+    with patch("core.video_io.VideoReader.probe", return_value=meta_420):
+        pr_to = FFmpegProxyReader(
+            "hang.mov",
+            proxy_max_dim=64,
+            use_hw_decode=True,
+            ffmpeg_path=sys.executable,
+            first_frame_timeout=0.5,
+        )
+        t_to0 = time.perf_counter()
+        with patch.object(
+            pr_to,
+            "_build_ffmpeg_cmd",
+            return_value=[sys.executable, "-c", "import time; time.sleep(15)"],
+        ):
+            res_to = pr_to._start_ffmpeg(sys.executable, "cuda_gpu_scale", verbose=False)
+        elapsed_to = time.perf_counter() - t_to0
+        assert res_to is None, "Hanging decoder should fail and return None"
+        assert elapsed_to < 3.5, f"First-frame timeout took too long: {elapsed_to:.2f}s"
+
+    print(
+        "    OK [v3.0.1]: Close-up Guard C2 cap, multi-face LED ranking, LED impostor-hit immunity, "
+        "neighbor-face theft guard, Re-Lock hard-neg + bridge, cp950 UTF-8 subprocess safety & "
+        "10-bit 4:2:2 CUDA bypass/timeout all passed.",
+        flush=True,
+    )
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="AutoFancam Studio Phase 1 Pipeline CLI")
     p.add_argument("--self-test", action="store_true", help="Run full automated self-test suite")
@@ -7126,6 +7570,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--test-release-prep",
         action="store_true",
         help="Run v3.0.0 open-source release prep tests (locale detect, written zh_TW, model downloader & GitHub docs)",
+    )
+    p.add_argument(
+        "--test-v301",
+        action="store_true",
+        help="Run v3.0.1 regression tests (close-up Guard C2, multi-face LED guard, Re-Lock, cp950 UTF-8 & 4:2:2 decode)",
     )
     p.add_argument("--video", type=str, help="Input video path")
     p.add_argument("--output", type=str, help="Output video path")
@@ -7238,6 +7687,10 @@ def main() -> int:
     if args.test_release_prep:
         run_release_prep_tests()
         print("\nRELEASE PREP TESTS PASSED.")
+        return 0
+    if args.test_v301:
+        run_v301_tests()
+        print("\nV3.0.1 REGRESSION TESTS PASSED.")
         return 0
     if args.self_test:
         return run_self_test()

@@ -1,4 +1,4 @@
-"""Build portable offline Windows --onedir distribution for AutoFancam Studio v3.0.0."""
+"""Build portable offline Windows --onedir distribution for AutoFancam Studio v3.0.1."""
 
 from __future__ import annotations
 
@@ -31,7 +31,7 @@ README_TEXT = f"""==============================================================
    -> Click "More info" -> Click "Run anyway".
 
 ------------------------------------------------------------------------
-【核心流程與 v3.0.0 重點功能 / Workflow & v3.0.0 Highlights】
+【核心流程與 v{APP_VERSION} 重點功能 / Workflow & v{APP_VERSION} Highlights】
 ------------------------------------------------------------------------
 1. 開啟影片與起手分流 (Open Video: Trim First or Pick Target):
    點擊「開啟影片」或直接將舞台直拍／橫拍影片拖曳入視窗；載入後可選擇：

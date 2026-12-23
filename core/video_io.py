@@ -211,6 +211,40 @@ _HIGH_BIT_DEPTH_TOKENS: tuple[str, ...] = (
     "48be",
 )
 
+# Pixel formats and codecs unsupported by mainstream NVIDIA NVDEC (e.g. Turing/Ampere/Ada 10-bit 4:2:2)
+_CUDA_UNSUPPORTED_PIX_FMT_TOKENS: tuple[str, ...] = (
+    "422",
+    "444",
+    "p210",
+    "p410",
+    "p212",
+    "p412",
+    "p216",
+    "p416",
+    "gbr",
+    "rgb",
+    "bgr",
+    "rgba",
+    "bgra",
+    "xyz",
+    "12le",
+    "12be",
+    "16le",
+    "16be",
+)
+
+_CUDA_UNSUPPORTED_CODECS: tuple[str, ...] = (
+    "prores",
+    "dnxhd",
+    "dnxhr",
+    "cfhd",
+    "ffv1",
+    "utvideo",
+    "rawvideo",
+    "v210",
+    "r210",
+)
+
 
 @dataclass
 class VideoMetadata:
@@ -246,6 +280,16 @@ class VideoMetadata:
             return any(tok in pf for tok in _HIGH_BIT_DEPTH_TOKENS)
         return self.color.trc in ("smpte2084", "arib-std-b67", "bt2020-10", "bt2020-12")
 
+    def supports_cuda_hwdecode(self) -> bool:
+        """Return False for 4:2:2/4:4:4/ProRes/12-bit+ streams where NVDEC hangs or fails."""
+        pf = (self.pix_fmt or "").strip().lower()
+        if pf and any(tok in pf for tok in _CUDA_UNSUPPORTED_PIX_FMT_TOKENS):
+            return False
+        codec = (self.video_codec or "").strip().lower()
+        if codec and codec in _CUDA_UNSUPPORTED_CODECS:
+            return False
+        return True
+
 
 def _parse_positive_int(raw: Any) -> int | None:
     if raw is None:
@@ -278,6 +322,8 @@ def probe_media_with_ffprobe(
             ],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=10,
             check=False,
             **subprocess_no_window_kwargs(),
@@ -742,6 +788,7 @@ class FFmpegProxyReader:
         use_hw_decode: bool = True,
         ffmpeg_path: str | None = None,
         queue_size: int = 16,
+        first_frame_timeout: float = 10.0,
     ) -> None:
         self.path = str(Path(path))
         self.metadata = VideoReader.probe(self.path)
@@ -755,6 +802,7 @@ class FFmpegProxyReader:
         self.use_hw_decode = bool(use_hw_decode)
         self.ffmpeg_path = find_ffmpeg(ffmpeg_path)
         self.queue_size = max(2, int(queue_size))
+        self.first_frame_timeout = max(0.5, float(first_frame_timeout))
         self.backend: str = "uninitialized"
 
         self._proc: subprocess.Popen[bytes] | None = None
@@ -890,26 +938,43 @@ class FFmpegProxyReader:
         stderr_thread = threading.Thread(target=_drain_stderr, daemon=True)
         stderr_thread.start()
 
-        first_bytes = self._read_exact(proc.stdout, frame_bytes)
+        # Bounded first-frame wait prevents permanent hang when NVDEC stalls on unsupported formats
+        first_box: list[bytes | None] = [None]
+        first_done = threading.Event()
+
+        def _read_first() -> None:
+            first_box[0] = self._read_exact(proc.stdout, frame_bytes)
+            first_done.set()
+
+        first_thread = threading.Thread(target=_read_first, daemon=True)
+        first_thread.start()
+        timed_out = not first_done.wait(timeout=self.first_frame_timeout)
+        first_bytes = None if timed_out else first_box[0]
         if first_bytes is None:
+            if proc.poll() is None:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=1.5)
+                except Exception:
+                    try:
+                        proc.kill()
+                        proc.wait(timeout=1.5)
+                    except Exception:
+                        pass
             try:
                 proc.stdout.close()
             except Exception:
                 pass
-            if proc.poll() is None:
-                try:
-                    proc.terminate()
-                    proc.wait(timeout=2.0)
-                except Exception:
-                    try:
-                        proc.kill()
-                        proc.wait(timeout=2.0)
-                    except Exception:
-                        pass
+            first_thread.join(timeout=1.0)
             stderr_thread.join(timeout=1.5)
             err_msg = b"".join(self._stderr_chunks).decode("utf-8", errors="replace").strip()
             if verbose:
-                detail = f" ({err_msg})" if err_msg else ""
+                if timed_out:
+                    detail = f" (timed out after {self.first_frame_timeout:.1f}s" + (
+                        f"; {err_msg})" if err_msg else ")"
+                    )
+                else:
+                    detail = f" ({err_msg})" if err_msg else ""
                 print(
                     f"[Decoder] FFmpeg mode '{mode}' produced no frames{detail}; trying fallback...",
                     flush=True,
@@ -919,6 +984,25 @@ class FFmpegProxyReader:
         self._proc = proc
         self._stderr_thread = stderr_thread
         return proc, first_bytes
+
+    def _resolve_decode_modes(self, verbose: bool = True) -> list[str]:
+        """Select safe FFmpeg decode modes, bypassing CUDA for 4:2:2/4:4:4/unsupported formats."""
+        meta = self.metadata
+        if not self.use_hw_decode:
+            return ["cpu"]
+        if not meta.supports_cuda_hwdecode():
+            if verbose:
+                print(
+                    f"[Decoder] Source format (codec={meta.video_codec}, pix_fmt={meta.pix_fmt}) "
+                    "is unsupported by NVDEC; using FFmpeg CPU decoder directly.",
+                    flush=True,
+                )
+            return ["cpu"]
+        return (
+            ["cuda_gpu_scale", "cuda_cpu_scale", "cpu"]
+            if meta.rotation == 0
+            else ["cuda_cpu_scale", "cpu"]
+        )
 
     def iter_frames(self, verbose: bool = True) -> Iterator[VideoFrameData]:
         """Iterate proxy BGR frames on strided indices and None placeholders on skipped indices."""
@@ -941,14 +1025,7 @@ class FFmpegProxyReader:
 
         started: tuple[subprocess.Popen[bytes], bytes] | None = None
         if self.ffmpeg_path:
-            if self.use_hw_decode:
-                modes = (
-                    ["cuda_gpu_scale", "cuda_cpu_scale", "cpu"]
-                    if meta.rotation == 0
-                    else ["cuda_cpu_scale", "cpu"]
-                )
-            else:
-                modes = ["cpu"]
+            modes = self._resolve_decode_modes(verbose=verbose)
 
             for mode in modes:
                 started = self._start_ffmpeg(self.ffmpeg_path, mode, verbose=verbose)

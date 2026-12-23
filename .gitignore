@@ -30,6 +30,7 @@ weights/
 
 # Private test footage, temporary caches, outputs & diagnostic logs
 Test_diff/
+Test_video/
 test_outputs/
 output/
 temp/

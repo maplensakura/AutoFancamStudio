@@ -267,6 +267,8 @@ def _probe_ort_cuda_safe(
             cmd,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=effective_timeout,
             check=False,
             **subprocess_no_window_kwargs(),
@@ -434,8 +436,74 @@ class FaceEmbeddingExtractor:
             return next(iter(active))
         return ", ".join(f"{k}:{v[0]}" for k, v in self.module_providers.items() if v)
 
+    @staticmethod
+    def _score_face_candidate_geom(
+        face_box: Sequence[float],
+        person_bbox: Sequence[float],
+        det_score: float,
+        ref_face_size: tuple[float, float] | None = None,
+        led_face_scale_jump_ratio: float = 1.48,
+        led_face_area_jump_ratio: float = 2.15,
+    ) -> tuple[float, bool]:
+        """Scale-normalized geometric face ranking that resists giant background LED faces."""
+        x1, y1, x2, y2 = [float(v) for v in person_bbox[:4]]
+        bw = max(1.0, x2 - x1)
+        bh = max(1.0, y2 - y1)
+        fx1, fy1, fx2, fy2 = [float(v) for v in face_box[:4]]
+        fw = max(1.0, fx2 - fx1)
+        fh = max(1.0, fy2 - fy1)
+        fcx = 0.5 * (fx1 + fx2)
+        fcy = 0.5 * (fy1 + fy2)
+
+        person_cx = 0.5 * (x1 + x2)
+        expected_fy = y1 + 0.14 * bh
+        norm_dx = abs(fcx - person_cx) / bw
+        norm_dy = abs(fcy - expected_fy) / bh
+
+        det_term = max(0.0, min(1.0, float(det_score)))
+        pos_score = max(0.0, 1.0 - 1.6 * norm_dx - 1.2 * norm_dy)
+
+        is_oversized = False
+        if (
+            ref_face_size is not None
+            and ref_face_size[0] > 1.0
+            and ref_face_size[1] > 1.0
+        ):
+            rfw, rfh = float(ref_face_size[0]), float(ref_face_size[1])
+            fw_r = fw / rfw
+            fh_r = fh / rfh
+            fa_r = (fw * fh) / (rfw * rfh)
+            if (
+                fw_r >= led_face_scale_jump_ratio
+                or fh_r >= led_face_scale_jump_ratio
+                or fa_r >= led_face_area_jump_ratio
+            ):
+                is_oversized = True
+                size_term = -1.5
+            else:
+                avg_r = max(0.25, min(4.0, 0.5 * (fw_r + fh_r)))
+                size_term = max(0.0, 1.0 - 0.55 * abs(math.log(avg_r)))
+        else:
+            # Mild bounded preference for readable face width (never quadratic area dominance)
+            size_term = min(1.0, (fw / bw) / 0.28) * 0.35
+
+        top_penalty = 0.0
+        if fy1 < 0.0:
+            top_penalty += 0.80
+        if fy1 < (y1 - 0.04 * bh):
+            top_penalty += 0.60
+
+        score = 1.15 * det_term + 1.10 * pos_score + 0.55 * size_term - top_penalty
+        return float(score), is_oversized
+
     def extract_in_person_crops_batch(
-        self, frame_bgr: np.ndarray, person_bboxes: Sequence[Sequence[float]]
+        self,
+        frame_bgr: np.ndarray,
+        person_bboxes: Sequence[Sequence[float]],
+        ref_face_size: tuple[float, float] | None = None,
+        identity_bank: IdentityBank | None = None,
+        led_face_scale_jump_ratio: float = 1.48,
+        led_face_area_jump_ratio: float = 2.15,
     ) -> list[tuple[np.ndarray, tuple[float, float, float, float], bool] | None]:
         """Detect best face in each person crop, then run a SINGLE batched ArcFace get_feat() call."""
         n = len(person_bboxes)
@@ -446,7 +514,16 @@ class FaceEmbeddingExtractor:
         rec_model = getattr(self, "_rec_model", None)
         face_align_mod = getattr(self, "_face_align", None)
         if det_model is None or rec_model is None or face_align_mod is None:
-            return [self._extract_single_fallback(frame_bgr, pb) for pb in person_bboxes]
+            return [
+                self._extract_single_fallback(
+                    frame_bgr,
+                    pb,
+                    ref_face_size=ref_face_size,
+                    led_face_scale_jump_ratio=led_face_scale_jump_ratio,
+                    led_face_area_jump_ratio=led_face_area_jump_ratio,
+                )
+                for pb in person_bboxes
+            ]
 
         h_img, w_img = frame_bgr.shape[:2]
         img_size = int(rec_model.input_size[0])
@@ -454,7 +531,10 @@ class FaceEmbeddingExtractor:
             None
         ] * n
         aligned_imgs: list[np.ndarray] = []
-        pending_meta: list[tuple[int, tuple[float, float, float, float], bool]] = []
+        # Each entry: (person_idx, geom_score, is_oversized, face_box, is_frontal)
+        pending_meta: list[
+            tuple[int, float, bool, tuple[float, float, float, float], bool]
+        ] = []
 
         for idx, person_bbox in enumerate(person_bboxes):
             x1, y1, x2, y2 = [float(v) for v in person_bbox[:4]]
@@ -480,12 +560,10 @@ class FaceEmbeddingExtractor:
             if bboxes is None or bboxes.shape[0] == 0:
                 continue
 
-            # Select best geometrically valid face BEFORE running ArcFace (eliminates wasted rec calls!)
-            person_cx = 0.5 * (x1 + x2)
-            expected_fy = y1 + 0.14 * bh
-            best_i = -1
-            best_box: tuple[float, float, float, float] | None = None
-            best_score = -1e9
+            # Rank geometrically valid faces (scale-normalized so background LED faces cannot dominate)
+            valid_faces: list[
+                tuple[float, bool, int, tuple[float, float, float, float], float]
+            ] = []
 
             for fi in range(bboxes.shape[0]):
                 lfx1, lfy1, lfx2, lfy2 = (
@@ -506,62 +584,115 @@ class FaceEmbeddingExtractor:
                 if width_ratio < 0.08 or width_ratio > 0.85:
                     continue
 
-                area = fw * fh
-                center_penalty = abs(fcx - person_cx) * 2.0 + abs(fcy - expected_fy) * 1.0
-                score = area - center_penalty
-                if score > best_score:
-                    best_score = score
-                    best_i = fi
-                    best_box = (fx1, fy1, fx2, fy2)
+                det_score = float(bboxes[fi, 4])
+                fbox = (fx1, fy1, fx2, fy2)
+                gscore, is_over = self._score_face_candidate_geom(
+                    fbox,
+                    person_bbox,
+                    det_score,
+                    ref_face_size=ref_face_size,
+                    led_face_scale_jump_ratio=led_face_scale_jump_ratio,
+                    led_face_area_jump_ratio=led_face_area_jump_ratio,
+                )
+                valid_faces.append((gscore, is_over, fi, fbox, det_score))
 
-            if best_i < 0 or best_box is None:
+            if not valid_faces:
                 continue
 
-            kps = kpss[best_i] if kpss is not None else None
-            if kps is None:
-                continue
+            valid_faces.sort(key=lambda item: item[0], reverse=True)
+            # Keep Top-2 faces when multiple exist so batched ArcFace can disambiguate foreground vs background
+            for gscore, is_over, fi, fbox, det_score in valid_faces[:2]:
+                kps = kpss[fi] if kpss is not None else None
+                if kps is None:
+                    continue
+                try:
+                    aimg = face_align_mod.norm_crop(crop, landmark=kps, image_size=img_size)
+                except Exception:
+                    continue
 
-            try:
-                aimg = face_align_mod.norm_crop(crop, landmark=kps, image_size=img_size)
-            except Exception:
-                continue
+                fw = max(1.0, fbox[2] - fbox[0])
+                if len(kps) >= 3:
+                    eye_dist = abs(float(kps[1][0]) - float(kps[0][0]))
+                    eye_ratio = eye_dist / fw
+                    min_ex = min(float(kps[0][0]), float(kps[1][0]))
+                    max_ex = max(float(kps[0][0]), float(kps[1][0]))
+                    nose_x = float(kps[2][0])
+                    nose_ok = (min_ex - 0.15 * fw) <= nose_x <= (max_ex + 0.15 * fw)
+                    is_frontal_reliable = (det_score >= 0.60) and (eye_ratio >= 0.22) and nose_ok
+                else:
+                    is_frontal_reliable = det_score >= 0.65
 
-            det_score = float(bboxes[best_i, 4])
-            fw = max(1.0, best_box[2] - best_box[0])
-            if len(kps) >= 3:
-                eye_dist = abs(float(kps[1][0]) - float(kps[0][0]))
-                eye_ratio = eye_dist / fw
-                min_ex = min(float(kps[0][0]), float(kps[1][0]))
-                max_ex = max(float(kps[0][0]), float(kps[1][0]))
-                nose_x = float(kps[2][0])
-                nose_ok = (min_ex - 0.15 * fw) <= nose_x <= (max_ex + 0.15 * fw)
-                is_frontal_reliable = (det_score >= 0.60) and (eye_ratio >= 0.22) and nose_ok
-            else:
-                is_frontal_reliable = det_score >= 0.65
-
-            aligned_imgs.append(aimg)
-            pending_meta.append((idx, best_box, bool(is_frontal_reliable)))
+                aligned_imgs.append(aimg)
+                pending_meta.append((idx, gscore, is_over, fbox, bool(is_frontal_reliable)))
 
         if aligned_imgs:
+            per_person_cands: dict[
+                int,
+                list[tuple[float, bool, np.ndarray, tuple[float, float, float, float], bool]],
+            ] = {}
             try:
                 feats = rec_model.get_feat(aligned_imgs)
-                for pos, (idx, best_box, is_frontal) in enumerate(pending_meta):
+                for pos, (idx, gscore, is_over, fbox, is_frontal) in enumerate(pending_meta):
                     emb = _l2_normalize(np.asarray(feats[pos], dtype=np.float32).ravel())
-                    results[idx] = (emb, best_box, is_frontal)
+                    per_person_cands.setdefault(idx, []).append(
+                        (gscore, is_over, emb, fbox, is_frontal)
+                    )
             except Exception:
                 # Fallback to per-crop recognition if batched dynamic shape fails
-                for pos, (idx, best_box, is_frontal) in enumerate(pending_meta):
+                for pos, (idx, gscore, is_over, fbox, is_frontal) in enumerate(pending_meta):
                     try:
                         feat = rec_model.get_feat(aligned_imgs[pos])
                         emb = _l2_normalize(np.asarray(feat, dtype=np.float32).ravel())
-                        results[idx] = (emb, best_box, is_frontal)
+                        per_person_cands.setdefault(idx, []).append(
+                            (gscore, is_over, emb, fbox, is_frontal)
+                        )
                     except Exception:
                         continue
+
+            has_bank = bool(identity_bank is not None and identity_bank.face_embeddings)
+            for idx, cands in per_person_cands.items():
+                if len(cands) == 1:
+                    _, _, emb, fbox, is_frontal = cands[0]
+                    results[idx] = (emb, fbox, is_frontal)
+                    continue
+                # Prefer non-oversized foreground faces over oversized background LED faces
+                non_over = [c for c in cands if not c[1]]
+                pool = non_over if non_over else cands
+                if len(pool) == 1 or not has_bank:
+                    best = max(pool, key=lambda c: c[0])
+                    results[idx] = (best[2], best[3], best[4])
+                else:
+                    assert identity_bank is not None
+                    pool_sorted = sorted(pool, key=lambda c: c[0], reverse=True)
+                    c0, c1 = pool_sorted[0], pool_sorted[1]
+                    f0 = identity_bank.match_face(c0[2])
+                    f1 = identity_bank.match_face(c1[2])
+                    nf1 = identity_bank.match_negative_face(c1[2])
+                    c1_neg_beats = bool(
+                        identity_bank.negative_face_embeddings
+                        and nf1 >= 0.42
+                        and nf1 > (f1 + 0.08)
+                    )
+                    pick_second = (
+                        not c1_neg_beats
+                        and f1 >= 0.40
+                        and (
+                            f0 < 0.25
+                            or ((c0[0] - c1[0]) < 0.45 and f1 > (f0 + 0.15))
+                        )
+                    )
+                    chosen = c1 if pick_second else c0
+                    results[idx] = (chosen[2], chosen[3], chosen[4])
 
         return results
 
     def _extract_single_fallback(
-        self, frame_bgr: np.ndarray, person_bbox: Sequence[float]
+        self,
+        frame_bgr: np.ndarray,
+        person_bbox: Sequence[float],
+        ref_face_size: tuple[float, float] | None = None,
+        led_face_scale_jump_ratio: float = 1.48,
+        led_face_area_jump_ratio: float = 2.15,
     ) -> tuple[np.ndarray, tuple[float, float, float, float], bool] | None:
         """Fallback path using FaceAnalysis.get() when internal det/rec models are unavailable."""
         h_img, w_img = frame_bgr.shape[:2]
@@ -582,8 +713,6 @@ class FaceEmbeddingExtractor:
             return None
         if not faces:
             return None
-        person_cx = 0.5 * (x1 + x2)
-        expected_fy = y1 + 0.14 * bh
         best_face = None
         best_box: tuple[float, float, float, float] | None = None
         best_score = -1e9
@@ -604,13 +733,20 @@ class FaceEmbeddingExtractor:
             width_ratio = fw / bw
             if width_ratio < 0.08 or width_ratio > 0.85:
                 continue
-            area = fw * fh
-            center_penalty = abs(fcx - person_cx) * 2.0 + abs(fcy - expected_fy) * 1.0
-            score = area - center_penalty
+            det_score = float(getattr(face, "det_score", 1.0))
+            fbox = (fx1, fy1, fx2, fy2)
+            score, _ = self._score_face_candidate_geom(
+                fbox,
+                person_bbox,
+                det_score,
+                ref_face_size=ref_face_size,
+                led_face_scale_jump_ratio=led_face_scale_jump_ratio,
+                led_face_area_jump_ratio=led_face_area_jump_ratio,
+            )
             if score > best_score:
                 best_score = score
                 best_face = face
-                best_box = (fx1, fy1, fx2, fy2)
+                best_box = fbox
         if best_face is None or best_box is None:
             return None
         emb = getattr(best_face, "normed_embedding", None)
@@ -1402,6 +1538,42 @@ class DualLockTracker:
                     else:
                         kept[i] = None
                         break
+
+        # Cross-box neighbor-face theft guard (protects against faces stolen from skipped/quarantined neighbors)
+        for i in range(n):
+            if kept[i] is None:
+                continue
+            fbox = kept[i][1]  # type: ignore[index]
+            fcx, fcy = _bbox_center(fbox)
+            fw = max(1.0, float(fbox[2]) - float(fbox[0]))
+            bi = proxy_dets[i].bbox
+            bw_i = max(1.0, float(bi[2]) - float(bi[0]))
+            bh_i = max(1.0, float(bi[3]) - float(bi[1]))
+            # Only inspect faces near the left/right edge of person box i
+            if (bi[0] + 0.22 * bw_i) <= fcx <= (bi[2] - 0.22 * bw_i):
+                continue
+            hi = (0.5 * (bi[0] + bi[2]), bi[1] + 0.14 * bh_i)
+            di = math.hypot(fcx - hi[0], fcy - hi[1])
+            for j in range(n):
+                if j == i or proxy_dets[j].confidence < 0.35:
+                    continue
+                bj = proxy_dets[j].bbox
+                if _bbox_iou(bi, bj) >= 0.55:
+                    continue
+                bw_j = max(1.0, float(bj[2]) - float(bj[0]))
+                bh_j = max(1.0, float(bj[3]) - float(bj[1]))
+                if not (
+                    bj[0] <= fcx <= bj[2]
+                    and (bj[1] - 0.05 * bh_j) <= fcy <= (bj[1] + 0.45 * bh_j)
+                    and (fw / bw_j) >= 0.08
+                ):
+                    continue
+                hj = (0.5 * (bj[0] + bj[2]), bj[1] + 0.14 * bh_j)
+                dj = math.hypot(fcx - hj[0], fcy - hj[1])
+                if dj < 0.75 * di:
+                    kept[i] = None
+                    break
+
         return kept
 
     def _score_candidates(
@@ -1515,6 +1687,18 @@ class DualLockTracker:
                 return (res_w[0], res_w[1], True)
 
             has_batch_face = hasattr(face_ext, "extract_in_person_crops_batch")
+            ref_face_proxy: tuple[float, float] | None = None
+            if (
+                geom_baseline is not None
+                and geom_baseline.ref_face_w is not None
+                and geom_baseline.ref_face_h is not None
+                and sx > 1e-6
+                and sy > 1e-6
+            ):
+                ref_face_proxy = (
+                    float(geom_baseline.ref_face_w) / sx,
+                    float(geom_baseline.ref_face_h) / sy,
+                )
 
             def _run_face_on(indices: Sequence[int], count_frame: bool) -> None:
                 run_list = [idx for idx in indices if idx not in checked_face_indices]
@@ -1527,9 +1711,20 @@ class DualLockTracker:
                     checked_face_indices.add(idx)
                     tracklets[det_tids[idx]].last_face_check_pts = current_pts
                 if has_batch_face:
-                    batch_res = face_ext.extract_in_person_crops_batch(
-                        proxy_bgr, [proxy_dets[idx].bbox for idx in run_list]
-                    )
+                    crops_boxes = [proxy_dets[idx].bbox for idx in run_list]
+                    try:
+                        batch_res = face_ext.extract_in_person_crops_batch(
+                            proxy_bgr,
+                            crops_boxes,
+                            ref_face_size=ref_face_proxy,
+                            identity_bank=identity_bank,
+                            led_face_scale_jump_ratio=cfg.led_face_scale_jump_ratio,
+                            led_face_area_jump_ratio=cfg.led_face_area_jump_ratio,
+                        )
+                    except TypeError:
+                        batch_res = face_ext.extract_in_person_crops_batch(
+                            proxy_bgr, crops_boxes
+                        )
                     for idx, fres in zip(run_list, batch_res):
                         raw_faces[idx] = fres
                 else:
@@ -1586,6 +1781,7 @@ class DualLockTracker:
             elif isolated_confident_active and force_face_check and active_det_idx is not None:
                 # Case A: Periodic single-crop verify on isolated confirmed target
                 _run_face_on([active_det_idx], count_frame=True)
+                raw_faces = self._deduplicate_frame_faces(proxy_dets, raw_faces)  # type: ignore[assignment]
                 has_det, fsim_chk, neg_chk, is_frontal_chk = _eval_face_entry(active_det_idx)
                 if has_det and (neg_chk or (is_frontal_chk and fsim_chk < cfg.face_reject_threshold)):
                     rem = [
@@ -1635,7 +1831,7 @@ class DualLockTracker:
                             candidate_indices.append(j)
 
                 _run_face_on(candidate_indices, count_frame=True)
-                if len(checked_face_indices) > 1:
+                if checked_face_indices:
                     raw_faces = self._deduplicate_frame_faces(proxy_dets, raw_faces)  # type: ignore[assignment]
 
                 has_act, fsim_act, neg_act, is_frontal_act = _eval_face_entry(active_det_idx)
@@ -1681,7 +1877,7 @@ class DualLockTracker:
                         i for i in range(len(proxy_dets)) if not _is_led_quarantined(i)
                     ] or list(range(len(proxy_dets)))
                 _run_face_on(indices, count_frame=True)
-                if len(indices) > 1:
+                if indices:
                     raw_faces = self._deduplicate_frame_faces(proxy_dets, raw_faces)  # type: ignore[assignment]
 
         candidates: list[dict[str, Any]] = []
@@ -1922,7 +2118,13 @@ class DualLockTracker:
                 is_big_spatial_jump = (
                     (not within_gate)
                     and (iou_with_last < 0.20)
-                    and (dist_from_last > max(1.35 * ref_h, cfg.led_spatial_jump_width_ratio * src_w))
+                    and (
+                        dist_from_last
+                        > min(
+                            0.35 * src_w,
+                            max(1.35 * ref_h, cfg.led_spatial_jump_width_ratio * src_w),
+                        )
+                    )
                 )
                 if is_elevated and is_big_spatial_jump and (
                     dt_gap_signed <= cfg.led_occlusion_hold_sec
@@ -1933,13 +2135,16 @@ class DualLockTracker:
                     continue
 
             # Guard C2: Unconditional short-term anti-teleport (catches floor-level LED screens
-            # regardless of floor_lift when the local target was not explicitly vetoed).
+            # and cross-stage lookalike teleports in close-ups by capping threshold at 0.35 * src_w).
             is_cross_frame_distant = bool(
                 last_confident_bbox is not None
                 and ref_h is not None
                 and (not within_gate)
                 and (iou_with_last < 0.15)
-                and (dist_from_last > max(1.5 * ref_h, 0.25 * src_w))
+                and (
+                    dist_from_last
+                    > min(0.35 * src_w, max(1.2 * ref_h, 0.25 * src_w))
+                )
             )
             if (
                 cfg.led_guard_enabled
@@ -2080,7 +2285,9 @@ class DualLockTracker:
                     tr.impostor_hits = max(0, tr.impostor_hits - 1)
                     tr.is_impostor_confirmed = False
                     tr.is_target_confirmed = True
-                elif neg_beats_pos or (is_frontal_reliable and face_sim < cfg.face_reject_threshold):
+                elif (not disallow_face_lock_led) and (
+                    neg_beats_pos or (is_frontal_reliable and face_sim < cfg.face_reject_threshold)
+                ):
                     tr.impostor_hits += 1
                     tr.consecutive_impostor_hits += 1
                     if tr.is_target_confirmed:
@@ -2105,15 +2312,15 @@ class DualLockTracker:
                         tr.is_target_confirmed = False
                         tr.is_impostor_confirmed = True
                 else:
-                    # Unreliable profile or mid-range face score -> do not count as consecutive impostor hit
+                    # Unreliable profile, mid-range face score, or oversized background LED face -> do not count as consecutive impostor hit
                     tr.consecutive_impostor_hits = 0
 
             if blocked_by_healthy_active:
                 continue
 
-            # Hard Veto 1: profile-safe face mismatch / negative-face veto
-            neg_veto = bool(face_checked and neg_beats_pos)
-            if face_checked:
+            # Hard Veto 1: profile-safe face mismatch / negative-face veto (skip if face was already flagged as oversized background LED noise)
+            neg_veto = bool(face_checked and not disallow_face_lock_led and neg_beats_pos)
+            if face_checked and not disallow_face_lock_led:
                 hard_neg_veto = neg_veto and (
                     not tr.is_target_confirmed
                     or tid != active_target_tid
@@ -3478,11 +3685,45 @@ class DualLockTracker:
                 anchor_body_feat = None
 
         if frame_detections:
+            ref_relock_fw: float | None = None
+            ref_relock_fh: float | None = None
+            if rec_relock.face_bbox is not None:
+                ref_relock_fw = max(1.0, float(rec_relock.face_bbox[2] - rec_relock.face_bbox[0]))
+                ref_relock_fh = max(1.0, float(rec_relock.face_bbox[3] - rec_relock.face_bbox[1]))
+
             for other in frame_detections:
-                if _bbox_iou(seed_bbox_full, other.bbox) < 0.20:
+                ov_iou = _bbox_iou(seed_bbox_full, other.bbox)
+                if ov_iou < 0.20:
                     other_img_box = _to_img_box(other.bbox)
                     if face_ext is not None:
-                        bank.add_negative_face(frame_bgr, other_img_box, face_ext)
+                        # For spatially disjoint co-visible people (IoU < 0.05) on a user-confirmed
+                        # Re-Lock frame, relax pos_guard to 0.65 so lookalike teammates are captured
+                        # as hard negatives, while skipping giant LED screen close-ups of the target.
+                        neg_guard = 0.45
+                        if ov_iou < 0.05:
+                            is_giant_led_face = False
+                            if (
+                                ref_relock_fw is not None
+                                and ref_relock_fh is not None
+                                and hasattr(face_ext, "extract_in_person_crop_with_box")
+                            ):
+                                other_res = face_ext.extract_in_person_crop_with_box(
+                                    frame_bgr, other_img_box
+                                )
+                                if other_res is not None and fx_scale > 1e-6 and fy_scale > 1e-6:
+                                    ofb = other_res[1]
+                                    ofw = (float(ofb[2]) - float(ofb[0])) / fx_scale
+                                    ofh = (float(ofb[3]) - float(ofb[1])) / fy_scale
+                                    if ofw >= 1.40 * ref_relock_fw or ofh >= 1.40 * ref_relock_fh:
+                                        is_giant_led_face = True
+                            if not is_giant_led_face:
+                                neg_guard = 0.65
+                        bank.add_negative_face(
+                            frame_bgr,
+                            other_img_box,
+                            face_ext,
+                            pos_guard_threshold=neg_guard,
+                        )
                     if self.reid is not None:
                         bank.add_negative_body(frame_bgr, other_img_box, self.reid)
 
@@ -3514,6 +3755,29 @@ class DualLockTracker:
             ):
                 backward_start = probe_i
                 probe_i -= 1
+
+            # Also bridge brief wrong-person jump gaps between a prior aligned anchor and this Re-Lock
+            if backward_start == idx and max_lookback > 0 and idx > seg_lo:
+                prev_dist = math.hypot(
+                    frames[idx - 1].raw_center[0] - anchor_full[0],
+                    frames[idx - 1].raw_center[1] - anchor_full[1],
+                )
+                if prev_dist > 0.25 * src_w:
+                    scan_i = idx - 1
+                    found_aligned_left = False
+                    while scan_i >= seg_lo and (idx - scan_i) <= max_lookback:
+                        d_scan = math.hypot(
+                            frames[scan_i].raw_center[0] - anchor_full[0],
+                            frames[scan_i].raw_center[1] - anchor_full[1],
+                        )
+                        if d_scan <= 0.20 * src_w:
+                            found_aligned_left = True
+                            break
+                        if frames[scan_i].state == "locked_manual":
+                            break
+                        scan_i -= 1
+                    if found_aligned_left and (scan_i + 1) < idx:
+                        backward_start = scan_i + 1
 
         if mode == "local_warning":
             if matched_warn is not None:
