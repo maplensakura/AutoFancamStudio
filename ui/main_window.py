@@ -32,6 +32,7 @@ from PySide6.QtWidgets import (
 )
 
 from core.env_check import find_ffmpeg, find_ffprobe
+from core.model_downloader import check_missing_models, should_suppress_model_setup
 from core.exporter import (
     AutoMatchStrategy,
     BatchExportResult,
@@ -92,6 +93,7 @@ from ui.i18n import (
     tr,
 )
 from ui.inspector_panel import InspectorPanel
+from ui.model_setup_dialog import ModelSetupDialog
 from ui.preset_io import StudioPreset
 from ui.preview_canvas import (
     PreviewCanvas,
@@ -130,6 +132,7 @@ class MainWindow(QMainWindow):
         initial_video: str | None = None,
         parent=None,
         suppress_tutorial: bool = False,
+        suppress_model_setup: bool = False,
     ) -> None:
         super().__init__(parent)
         load_saved_language()
@@ -199,6 +202,8 @@ class MainWindow(QMainWindow):
 
         self._suppress_tutorial: bool = bool(suppress_tutorial)
         self._tutorial_auto_checked: bool = False
+        self._suppress_model_setup: bool = bool(suppress_model_setup)
+        self._model_setup_checked: bool = False
 
         self._build_ui()
         self._tutorial_overlay = self._build_tutorial_overlay()
@@ -693,12 +698,29 @@ class MainWindow(QMainWindow):
         if self._should_auto_show_tutorial():
             self.start_tutorial(manual=False, persist_on_close=True)
 
+    def _should_auto_show_model_setup(self) -> bool:
+        if self._suppress_model_setup or should_suppress_model_setup():
+            return False
+        return bool(check_missing_models())
+
+    def _run_first_launch_checks(self) -> None:
+        if not self.isVisible():
+            return
+        if not self._model_setup_checked:
+            self._model_setup_checked = True
+            if not self._suppress_model_setup and not should_suppress_model_setup():
+                missing = check_missing_models()
+                if missing:
+                    dlg = ModelSetupDialog(missing_specs=missing, parent=self)
+                    dlg.exec()
+        self._maybe_auto_start_tutorial()
+
     def showEvent(self, event) -> None:
         super().showEvent(event)
         if not self._tutorial_auto_checked:
             self._tutorial_auto_checked = True
-            if self._should_auto_show_tutorial():
-                QTimer.singleShot(250, self._maybe_auto_start_tutorial)
+            if self._should_auto_show_model_setup() or self._should_auto_show_tutorial():
+                QTimer.singleShot(250, self._run_first_launch_checks)
 
     # ------------------------------------------------------------------
     # Drag-and-drop & File Opening

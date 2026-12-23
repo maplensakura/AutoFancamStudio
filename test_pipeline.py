@@ -6767,6 +6767,283 @@ def run_v35_tests() -> None:
     )
 
 
+def run_release_prep_tests() -> None:
+    """Verify v3.0.0 open-source release prep: OS locale, written zh_TW, model downloader, About links & docs."""
+    import io
+    import os
+    import re
+    import tempfile
+    import zipfile
+
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+    from PySide6.QtCore import QSettings
+    from PySide6.QtWidgets import QApplication, QDialog
+
+    import build_v1_portable
+    from core.model_downloader import (
+        DownloadCancelledError,
+        check_missing_models,
+        download_model_spec,
+        extract_zip_members_safe,
+        get_required_model_specs,
+        should_suppress_model_setup,
+    )
+    from ui.i18n import (
+        LANG_EN,
+        LANG_JA,
+        LANG_KO,
+        LANG_ZH_TW,
+        STRINGS,
+        TOOLTIPS,
+        detect_system_language,
+        get_language,
+        load_saved_language,
+        set_language,
+    )
+    from ui.main_window import MainWindow
+    from ui.model_setup_dialog import ModelSetupDialog
+
+    print(
+        "\n[Release Prep] Verifying OS locale auto-detect, written zh_TW, AI model downloader, "
+        "About links & open-source compliance...",
+        flush=True,
+    )
+
+    # 1) OS locale auto-detection & isolated QSettings preference persistence
+    assert detect_system_language("zh_HK") == LANG_ZH_TW
+    assert detect_system_language("zh_TW") == LANG_ZH_TW
+    assert detect_system_language("zh_CN") == LANG_ZH_TW
+    assert detect_system_language("zh-Hant-HK") == LANG_ZH_TW
+    assert detect_system_language("ja_JP") == LANG_JA
+    assert detect_system_language("ko_KR") == LANG_KO
+    assert detect_system_language("en_US") == LANG_EN
+    assert detect_system_language("fr_FR") == LANG_EN
+    assert detect_system_language("") == LANG_EN
+
+    orig_lang = get_language()
+    try:
+        with tempfile.TemporaryDirectory(prefix="af_rel_prep_") as td:
+            td_path = Path(td)
+            ini_path = td_path / "isolated_settings.ini"
+            tmp_st = QSettings(str(ini_path), QSettings.Format.IniFormat)
+            tmp_st.clear()
+            tmp_st.sync()
+
+            # First launch (no saved key): auto-detect without polluting QSettings
+            assert load_saved_language(settings=tmp_st, system_locale="ja_JP") == LANG_JA
+            assert not tmp_st.contains("ui/language")
+            assert load_saved_language(settings=tmp_st, system_locale="en_GB") == LANG_EN
+            assert not tmp_st.contains("ui/language")
+
+            # Saved preference overrides OS locale
+            tmp_st.setValue("ui/language", LANG_KO)
+            tmp_st.sync()
+            assert load_saved_language(settings=tmp_st, system_locale="zh_HK") == LANG_KO
+
+            # 2) Full zh_TW written Traditional Chinese audit + 4-lang placeholder parity
+            cantonese_re = re.compile(
+                r"[嘅唔喺啲搵撳睇冇咗俾啱掣粒嗰仲慳]|呢個|跟住|塊面|行遠|行近|計出|廢幀|乜嘢|點樣|邊度"
+            )
+            placeholder_re = re.compile(r"\{[a-zA-Z0-9_]+(?::[^}]+)?\}")
+            base_keys = set(STRINGS[LANG_EN].keys())
+            for lang in (LANG_ZH_TW, LANG_EN, LANG_JA, LANG_KO):
+                assert set(STRINGS[lang].keys()) == base_keys
+                assert set(TOOLTIPS[lang].keys()) == set(TOOLTIPS[LANG_EN].keys())
+
+            for k, v in STRINGS[LANG_ZH_TW].items():
+                hits = cantonese_re.findall(v)
+                assert not hits, f"Cantonese colloquialism {hits} found in STRINGS[zh_TW][{k}]: {v!r}"
+                en_ph = sorted(placeholder_re.findall(STRINGS[LANG_EN][k]))
+                for lang in (LANG_ZH_TW, LANG_JA, LANG_KO):
+                    assert sorted(placeholder_re.findall(STRINGS[lang][k])) == en_ph, (
+                        f"Placeholder mismatch for key {k} in {lang}"
+                    )
+
+            for k, v in TOOLTIPS[LANG_ZH_TW].items():
+                hits = cantonese_re.findall(v)
+                assert not hits, f"Cantonese colloquialism {hits} found in TOOLTIPS[zh_TW][{k}]: {v!r}"
+
+            for pub_flag in (False, True):
+                readme_txt = build_v1_portable.build_readme_text(public_release=pub_flag)
+                hits = cantonese_re.findall(readme_txt)
+                assert not hits, f"Cantonese colloquialism {hits} found in portable README (public={pub_flag})"
+
+            # 3) About dialog open-source & sponsor links in all 4 languages
+            for lang in (LANG_ZH_TW, LANG_EN, LANG_JA, LANG_KO):
+                body = STRINGS[lang]["dialog.about_body"]
+                assert "https://x.com/maplensakura" in body
+                assert "https://github.com/maplensakura/AutoFancamStudio" in body
+                assert "https://buymeacoffee.com/maplensakura" in body
+
+            # 4) Offline AI Model Downloader checks
+            assert should_suppress_model_setup(argv=["--smoke-test"], environ={}) is True
+            assert should_suppress_model_setup(argv=["--test-release-prep"], environ={}) is True
+            assert should_suppress_model_setup(argv=[], environ={"QT_QPA_PLATFORM": "offscreen"}) is True
+            assert should_suppress_model_setup(argv=[], environ={"AUTOFANCAM_SKIP_MODEL_SETUP": "1"}) is True
+            assert should_suppress_model_setup(argv=[], environ={}) is False
+
+            fake_app_dir = td_path / "portable_app"
+            fake_app_dir.mkdir(parents=True, exist_ok=True)
+            missing = check_missing_models(app_dir=fake_app_dir, check_global_cache=False)
+            assert [s.key for s in missing] == ["yolo11n", "reid_mobilenet", "insightface_buffalo_l"]
+
+            # Prepare mock payloads (including realistic buffalo_l.zip with extra unused file)
+            zip_buf = io.BytesIO()
+            with zipfile.ZipFile(zip_buf, "w", compression=zipfile.ZIP_STORED) as zf:
+                zf.writestr("buffalo_l/det_10g.onnx", b"FAKE_DET_ONNX" * 64)
+                zf.writestr("buffalo_l/w600k_r50.onnx", b"FAKE_REC_ONNX" * 64)
+                zf.writestr("buffalo_l/genderage.onnx", b"UNUSED_ONNX" * 16)
+            buffalo_zip_bytes = zip_buf.getvalue()
+
+            payloads = {
+                "yolo11n.pt": b"FAKE_YOLO11N" * 64,
+                "mobilenet_v3_large-5c1a4163.pth": b"FAKE_MOBILENET" * 64,
+                "buffalo_l.zip": buffalo_zip_bytes,
+            }
+
+            class _FakeResp(io.BytesIO):
+                def __init__(self, data: bytes) -> None:
+                    super().__init__(data)
+                    self.headers = {"Content-Length": str(len(data))}
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *exc):
+                    self.close()
+                    return False
+
+            def _mock_urlopen(req, timeout=30.0):
+                url = getattr(req, "full_url", str(req))
+                for suffix, data in payloads.items():
+                    if url.endswith(suffix):
+                        return _FakeResp(data)
+                raise ValueError(f"Unexpected test URL: {url}")
+
+            # 4a) Zip-Slip attack rejection
+            evil_zip = td_path / "evil.zip"
+            with zipfile.ZipFile(evil_zip, "w") as zf:
+                zf.writestr("../escape.onnx", b"BAD")
+            zip_slip_blocked = False
+            try:
+                extract_zip_members_safe(evil_zip, td_path / "safe_out", ["escape.onnx"])
+            except ValueError:
+                zip_slip_blocked = True
+            assert zip_slip_blocked, "Zip-Slip path traversal was not rejected!"
+
+            # 4b) Cancel cleanup (no .part leftover)
+            cancel_dir = td_path / "cancel_models"
+            cancelled_ok = False
+            try:
+                download_model_spec(
+                    spec=get_required_model_specs()[0],
+                    models_dir=cancel_dir,
+                    cancel_check=lambda: True,
+                    urlopen_fn=_mock_urlopen,
+                )
+            except DownloadCancelledError:
+                cancelled_ok = True
+            assert cancelled_ok
+            assert not list(cancel_dir.rglob("*.part")) if cancel_dir.exists() else True
+
+            # 4c) Full offscreen ModelSetupDialog flow with mock urlopen
+            app = QApplication.instance() or QApplication([])
+            dlg = ModelSetupDialog(
+                missing_specs=missing,
+                models_dir=fake_app_dir / "models",
+                urlopen_fn=_mock_urlopen,
+            )
+            try:
+                # License checkbox must gate download when InsightFace is missing
+                assert dlg.chk_accept_license.isChecked() is False
+                assert dlg.btn_download.isEnabled() is False
+                dlg.chk_accept_license.setChecked(True)
+                assert dlg.btn_download.isEnabled() is True
+
+                dlg.btn_download.click()
+                deadline = time.monotonic() + 10.0
+                while dlg._worker is not None and time.monotonic() < deadline:
+                    app.processEvents()
+                    time.sleep(0.01)
+                app.processEvents()
+
+                assert dlg._state == "done", f"Expected dialog state 'done', got {dlg._state!r}"
+                assert dlg.result() == int(QDialog.DialogCode.Accepted)
+            finally:
+                dlg.close()
+                app.processEvents()
+
+            # Verify extracted files: ONLY det_10g.onnx and w600k_r50.onnx (not genderage.onnx)
+            ins_dir = fake_app_dir / "models" / "insightface" / "models" / "buffalo_l"
+            assert (ins_dir / "det_10g.onnx").is_file()
+            assert (ins_dir / "w600k_r50.onnx").is_file()
+            assert not (ins_dir / "genderage.onnx").exists()
+            assert check_missing_models(app_dir=fake_app_dir, check_global_cache=False) == []
+
+            # MainWindow silent skip in offscreen mode
+            win = MainWindow()
+            try:
+                assert win._should_auto_show_model_setup() is False
+            finally:
+                if win._probe_worker is not None:
+                    win._probe_worker.wait(5000)
+                win.close()
+                app.processEvents()
+
+            # 5) Build script flags, spec hiddenimports, and GitHub open-source compliance files
+            assert build_v1_portable._parse_args([]).public_release is False
+            assert build_v1_portable._parse_args(["--public-release"]).public_release is True
+            assert build_v1_portable._parse_args(["--no-models"]).public_release is True
+
+            root = Path(__file__).resolve().parent
+            spec_txt = (root / "AutoFancamStudio.spec").read_text(encoding="utf-8")
+            assert "core.model_downloader" in spec_txt
+            assert "ui.model_setup_dialog" in spec_txt
+
+            gitignore_txt = (root / ".gitignore").read_text(encoding="utf-8")
+            for rule in (
+                "Test_diff/",
+                "models/",
+                "dist/",
+                "build/",
+                "logs/",
+                ".venv/",
+                "*.mp4",
+                "*.mov",
+                "*.mkv",
+                "*.pt",
+                "*.onnx",
+                "*.pth",
+            ):
+                assert rule in gitignore_txt, f"Missing .gitignore rule: {rule}"
+
+            license_txt = (root / "LICENSE").read_text(encoding="utf-8")
+            assert "GNU AFFERO GENERAL PUBLIC LICENSE" in license_txt and "Version 3" in license_txt
+
+            tp_txt = (root / "THIRD_PARTY_LICENSES.md").read_text(encoding="utf-8")
+            for kw in ("Ultralytics", "FFmpeg", "PySide6", "PyTorch", "OpenCV", "PyAV", "InsightFace", "Non-Commercial"):
+                assert kw in tp_txt, f"Missing '{kw}' in THIRD_PARTY_LICENSES.md"
+
+            funding_txt = (root / ".github" / "FUNDING.yml").read_text(encoding="utf-8")
+            assert "buy_me_a_coffee: maplensakura" in funding_txt
+
+            readme_root = (root / "README.md").read_text(encoding="utf-8")
+            assert "https://github.com/maplensakura/AutoFancamStudio" in readme_root
+            assert "https://buymeacoffee.com/maplensakura" in readme_root
+            assert "@maplensakura" in readme_root
+            assert "繁體中文簡介" in readme_root
+    finally:
+        set_language(orig_lang, persist=False)
+
+    print(
+        f"    OK [Release Prep]: OS locale detect, {len(STRINGS[LANG_ZH_TW])} written zh_TW strings / "
+        f"{len(TOOLTIPS[LANG_ZH_TW])} tooltips, offline AI model downloader/dialog, About links & "
+        "GitHub open-source compliance passed.",
+        flush=True,
+    )
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="AutoFancam Studio Phase 1 Pipeline CLI")
     p.add_argument("--self-test", action="store_true", help="Run full automated self-test suite")
@@ -6844,6 +7121,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--test-v35",
         action="store_true",
         help="Run v3.5 tests (2K default, bit-depth Smart Auto, Social 2K preset & Spotlight Tour)",
+    )
+    p.add_argument(
+        "--test-release-prep",
+        action="store_true",
+        help="Run v3.0.0 open-source release prep tests (locale detect, written zh_TW, model downloader & GitHub docs)",
     )
     p.add_argument("--video", type=str, help="Input video path")
     p.add_argument("--output", type=str, help="Output video path")
@@ -6952,6 +7234,10 @@ def main() -> int:
     if args.test_v35:
         run_v35_tests()
         print("\nV3.5 TESTS PASSED.")
+        return 0
+    if args.test_release_prep:
+        run_release_prep_tests()
+        print("\nRELEASE PREP TESTS PASSED.")
         return 0
     if args.self_test:
         return run_self_test()

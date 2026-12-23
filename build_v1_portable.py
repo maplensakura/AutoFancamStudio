@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import shutil
 import subprocess
 import sys
@@ -13,6 +14,7 @@ from core.paths import APP_NAME, APP_VERSION
 ROOT = Path(__file__).resolve().parent
 SPEC_PATH = ROOT / "AutoFancamStudio.spec"
 DIST_DIR = ROOT / "dist" / f"AutoFancamStudio_v{APP_VERSION}"
+PUBLIC_DIST_DIR = ROOT / "dist" / f"AutoFancamStudio_v{APP_VERSION}_Public"
 
 README_TEXT = f"""========================================================================
   {APP_NAME} v{APP_VERSION} (Windows Portable 免安裝版)
@@ -39,7 +41,7 @@ README_TEXT = f"""==============================================================
 2. 多段專業時間軸剪輯 (Timeline Pro & Smart Cut):
    - 音訊聲浪圖覆蓋層（自動低採樣抽音，無音軌安全略過），方便對準靜音與講話起落點。
    - DaVinci 風格時間軸縮放與平移（1x–20x）：Ctrl+滾輪 / Ctrl+= / Ctrl+- 縮放、中鍵拖曳或 Shift+滾輪平移、Shift+Z 一鍵還原全覽、播放自動跟隨捲動。
-   - 段落邊界 Fine-Tune：直接拖拉啟用段左右邊緣（即時預覽邊界幀，放手計 1 步 Undo），或於 [剪輯] 分頁用 ±0.10s 微調掣與 SpinBox 精準設定起止時間。
+   - 段落邊界 Fine-Tune：直接拖拉啟用段左右邊緣（即時預覽邊界幀，放手計 1 步 Undo），或於 [剪輯] 分頁用 ±0.10s 微調按鈕與 SpinBox 精準設定起止時間。
    - 快捷鍵：I / O / S / Delete（停用段），具文字輸入框防誤觸保護。
    - 追蹤完成後提供 Smart Cut Advisor 智能剪輯建議（非破壞式預覽與套用）。
 
@@ -143,7 +145,51 @@ def _locate_mobilenet_weights() -> Path:
     return matches[0]
 
 
-def main() -> int:
+PUBLIC_MODELS_NOTE = """
+------------------------------------------------------------------------
+【首次啟動 AI 模型自動下載 / First-Launch AI Model Download】
+------------------------------------------------------------------------
+本公開發佈套件基於開源授權合規考量，未預先內含 AI 模型權重檔。
+首次啟動 AutoFancamStudio.exe 時，內建下載視窗會引導您直接從各官方上游來源下載必要模型至本機 models/ 資料夾：
+- Ultralytics YOLO11n (yolo11n.pt) — GNU AGPL-3.0
+- TorchVision MobileNetV3-Large (reid/mobilenet_v3_large-5c1a4163.pth) — BSD-3-Clause
+- InsightFace buffalo_l (det_10g.onnx, w600k_r50.onnx) — 僅限非商業研究用途
+
+This public release package does not pre-bundle AI model weights for license compliance.
+On first launch, AutoFancamStudio.exe will guide you to download required models directly
+from official upstream releases into the local models/ directory.
+"""
+
+
+def build_readme_text(public_release: bool = False) -> str:
+    """Return portable README text, appending first-launch model download notes for public builds."""
+    if public_release:
+        return README_TEXT.rstrip() + "\n" + PUBLIC_MODELS_NOTE.lstrip("\n")
+    return README_TEXT
+
+
+def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description=f"Build Windows Portable --onedir distribution for {APP_NAME} v{APP_VERSION}."
+    )
+    parser.add_argument(
+        "--public-release",
+        "--no-models",
+        action="store_true",
+        dest="public_release",
+        help=(
+            "Build a license-compliant public release without bundling models/ weights "
+            f"(outputs to dist/AutoFancamStudio_v{APP_VERSION}_Public/)."
+        ),
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _parse_args(argv)
+    public_release = bool(args.public_release)
+    target_dir = PUBLIC_DIST_DIR if public_release else DIST_DIR
+
     icon_path = ROOT / "assets" / "app_icon.ico"
     _ensure_icon(icon_path)
 
@@ -152,24 +198,33 @@ def main() -> int:
     if not ffmpeg_exe or not ffprobe_exe:
         raise FileNotFoundError(f"FFmpeg/FFprobe not found: ffmpeg={ffmpeg_exe}, ffprobe={ffprobe_exe}")
 
-    yolo_weights = ROOT / "yolo11n.pt"
-    if not yolo_weights.is_file():
-        raise FileNotFoundError(f"YOLO weights missing: {yolo_weights}")
+    yolo_weights: Path | None = None
+    det_onnx: Path | None = None
+    rec_onnx: Path | None = None
+    reid_weights: Path | None = None
 
-    buffalo_dir = Path.home() / ".insightface" / "models" / "buffalo_l"
-    det_onnx = buffalo_dir / "det_10g.onnx"
-    rec_onnx = buffalo_dir / "w600k_r50.onnx"
-    if not det_onnx.is_file() or not rec_onnx.is_file():
-        raise FileNotFoundError(
-            f"InsightFace buffalo_l models missing under {buffalo_dir} "
-            f"(det={det_onnx.is_file()}, rec={rec_onnx.is_file()})"
-        )
+    if not public_release:
+        yolo_weights = ROOT / "yolo11n.pt"
+        if not yolo_weights.is_file():
+            raise FileNotFoundError(f"YOLO weights missing: {yolo_weights}")
 
-    reid_weights = _locate_mobilenet_weights()
+        buffalo_dir = Path.home() / ".insightface" / "models" / "buffalo_l"
+        det_onnx = buffalo_dir / "det_10g.onnx"
+        rec_onnx = buffalo_dir / "w600k_r50.onnx"
+        if not det_onnx.is_file() or not rec_onnx.is_file():
+            raise FileNotFoundError(
+                f"InsightFace buffalo_l models missing under {buffalo_dir} "
+                f"(det={det_onnx.is_file()}, rec={rec_onnx.is_file()})"
+            )
+
+        reid_weights = _locate_mobilenet_weights()
 
     if DIST_DIR.exists():
-        print(f"[Build] Removing previous dist folder: {DIST_DIR}", flush=True)
+        print(f"[Build] Removing previous PyInstaller staging folder: {DIST_DIR}", flush=True)
         shutil.rmtree(DIST_DIR)
+    if public_release and target_dir.exists():
+        print(f"[Build] Removing previous public release folder: {target_dir}", flush=True)
+        shutil.rmtree(target_dir)
 
     print(f"[Build] Running PyInstaller on {SPEC_PATH}...", flush=True)
     proc = subprocess.run(
@@ -183,40 +238,51 @@ def main() -> int:
     if not (DIST_DIR / "AutoFancamStudio.exe").is_file():
         raise RuntimeError(f"Expected executable not found in {DIST_DIR}")
 
-    # Copy bundled binaries, assets, and offline AI models into portable folder
-    bin_dir = DIST_DIR / "bin"
+    if public_release:
+        shutil.move(str(DIST_DIR), str(target_dir))
+
+    # Copy bundled binaries and assets into portable folder
+    bin_dir = target_dir / "bin"
     bin_dir.mkdir(parents=True, exist_ok=True)
     shutil.copy2(ffmpeg_exe, bin_dir / "ffmpeg.exe")
     shutil.copy2(ffprobe_exe, bin_dir / "ffprobe.exe")
 
-    assets_dir = DIST_DIR / "assets"
+    assets_dir = target_dir / "assets"
     assets_dir.mkdir(parents=True, exist_ok=True)
     shutil.copy2(icon_path, assets_dir / "app_icon.ico")
 
-    models_dir = DIST_DIR / "models"
+    models_dir = target_dir / "models"
     models_dir.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(yolo_weights, models_dir / yolo_weights.name)
+    if not public_release:
+        assert yolo_weights is not None and det_onnx is not None and rec_onnx is not None and reid_weights is not None
+        shutil.copy2(yolo_weights, models_dir / yolo_weights.name)
 
-    ins_out = models_dir / "insightface" / "models" / "buffalo_l"
-    ins_out.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(det_onnx, ins_out / det_onnx.name)
-    shutil.copy2(rec_onnx, ins_out / rec_onnx.name)
+        ins_out = models_dir / "insightface" / "models" / "buffalo_l"
+        ins_out.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(det_onnx, ins_out / det_onnx.name)
+        shutil.copy2(rec_onnx, ins_out / rec_onnx.name)
 
-    reid_out = models_dir / "reid"
-    reid_out.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(reid_weights, reid_out / reid_weights.name)
+        reid_out = models_dir / "reid"
+        reid_out.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(reid_weights, reid_out / reid_weights.name)
 
-    (DIST_DIR / "presets" / "color").mkdir(parents=True, exist_ok=True)
-    (DIST_DIR / "fonts").mkdir(parents=True, exist_ok=True)
-    (DIST_DIR / "logs").mkdir(parents=True, exist_ok=True)
+    for doc_name in ("LICENSE", "THIRD_PARTY_LICENSES.md"):
+        doc_src = ROOT / doc_name
+        if doc_src.is_file():
+            shutil.copy2(doc_src, target_dir / doc_name)
 
-    readme_path = DIST_DIR / "使用說明_README.txt"
-    readme_path.write_text(README_TEXT, encoding="utf-8-sig")
+    (target_dir / "presets" / "color").mkdir(parents=True, exist_ok=True)
+    (target_dir / "fonts").mkdir(parents=True, exist_ok=True)
+    (target_dir / "logs").mkdir(parents=True, exist_ok=True)
 
-    all_files = [p for p in DIST_DIR.rglob("*") if p.is_file()]
+    readme_path = target_dir / "使用說明_README.txt"
+    readme_path.write_text(build_readme_text(public_release=public_release), encoding="utf-8-sig")
+
+    all_files = [p for p in target_dir.rglob("*") if p.is_file()]
     total_bytes = sum(p.stat().st_size for p in all_files)
+    mode_tag = "Public Release (no models)" if public_release else "Full Offline Backup (with models)"
     print(
-        f"[Build] Portable package ready: {DIST_DIR}\n"
+        f"[Build] Portable package ready [{mode_tag}]: {target_dir}\n"
         f"        Files: {len(all_files)} | Total size: {total_bytes / (1024**3):.2f} GB "
         f"({total_bytes / (1024**2):.1f} MB)",
         flush=True,

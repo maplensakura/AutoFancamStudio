@@ -45,6 +45,7 @@ def main() -> int:
         ("v3.0.0 Pre-Release Polish", ["--test-v30-polish"]),
         ("v3.0.0 Timeline Pro (Waveform, Zoom & Fine-Tune)", ["--test-timeline-pro"]),
         ("v3.5 2K Default, Smart Auto & Spotlight Tour", ["--test-v35"]),
+        ("v3.0.0 Open-Source Release Prep", ["--test-release-prep"]),
     ]
     if args.full:
         suites.append(("Full End-to-End Self-Test", ["--self-test"]))

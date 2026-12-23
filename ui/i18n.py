@@ -9,7 +9,7 @@ from __future__ import annotations
 import html
 from typing import Any
 
-from PySide6.QtCore import QSettings
+from PySide6.QtCore import QLocale, QSettings
 
 LANG_ZH_TW = "zh_TW"
 LANG_EN = "en"
@@ -42,16 +42,40 @@ def get_language() -> str:
     return _current_language
 
 
-def load_saved_language() -> str:
-    """Load persisted language preference from QSettings (defaults to zh_TW)."""
-    global _current_language
+def detect_system_language(locale_name: str | None = None) -> str:
+    """Map OS locale name to a supported UI language (zh->zh_TW, ja->ja, ko->ko, else en)."""
     try:
-        saved = str(_get_settings().value(_SETTINGS_KEY, DEFAULT_LANGUAGE) or DEFAULT_LANGUAGE)
+        raw = QLocale.system().name() if locale_name is None else str(locale_name)
     except Exception:
-        saved = DEFAULT_LANGUAGE
-    if saved not in _VALID_LANG_CODES:
-        saved = DEFAULT_LANGUAGE
-    _current_language = saved
+        raw = ""
+    norm = raw.strip().lower().replace("-", "_")
+    if norm == "zh" or norm.startswith("zh_"):
+        return LANG_ZH_TW
+    if norm == "ja" or norm.startswith("ja_"):
+        return LANG_JA
+    if norm == "ko" or norm.startswith("ko_"):
+        return LANG_KO
+    return LANG_EN
+
+
+def load_saved_language(
+    settings: QSettings | None = None,
+    system_locale: str | None = None,
+) -> str:
+    """Restore persisted language from QSettings, or auto-detect OS locale on first launch."""
+    global _current_language
+    chosen: str | None = None
+    try:
+        st = _get_settings() if settings is None else settings
+        if st.contains(_SETTINGS_KEY):
+            raw_saved = str(st.value(_SETTINGS_KEY, "") or "").strip()
+            if raw_saved in _VALID_LANG_CODES:
+                chosen = raw_saved
+    except Exception:
+        chosen = None
+    if chosen is None:
+        chosen = detect_system_language(system_locale)
+    _current_language = chosen
     return _current_language
 
 
@@ -128,7 +152,9 @@ STRINGS: dict[str, dict[str, str]] = {
         "dialog.about_body": (
             "<b>{app_name} v{version}</b><br><br>"
             "AI Dual-Lock Fancam Reframing, Color Grading &amp; Export Studio.<br><br>"
-            "<b>Creator:</b> X (Twitter) <a href=\"https://x.com/maplensakura\" style=\"color:#60A5FA;\">@maplensakura</a><br><br>"
+            "<b>Creator:</b> X (Twitter) <a href=\"https://x.com/maplensakura\" style=\"color:#60A5FA;\">@maplensakura</a><br>"
+            "<b>GitHub:</b> <a href=\"https://github.com/maplensakura/AutoFancamStudio\" style=\"color:#60A5FA;\">github.com/maplensakura/AutoFancamStudio</a><br>"
+            "<b>Support:</b> <a href=\"https://buymeacoffee.com/maplensakura\" style=\"color:#FBBF24;\">Buy Me a Coffee</a> &nbsp;·&nbsp; <b>License:</b> GNU AGPL-3.0<br><br>"
             "<b>Hardware Mode:</b> {mode}<br>"
             "<b>FFmpeg:</b> {ffmpeg}<br>"
             "<b>FFprobe:</b> {ffprobe}<br>"
@@ -561,6 +587,37 @@ STRINGS: dict[str, dict[str, str]] = {
             "Smart Auto picks 2K H.264 for 8-bit videos (100% X/IG/YouTube compatible) and H.265 10-bit for 10-bit footage. "
             "Use one-click Social 2K presets and export either a merged video with transitions or split clips."
         ),
+        # First-launch AI Model Downloader
+        "model_setup.window_title": "First-Launch AI Model Setup",
+        "model_setup.heading": "Download Required AI Models",
+        "model_setup.desc": (
+            "To keep the open-source release compliant and lightweight, {count} required AI model(s) "
+            "(~{size_mb:.0f} MB total) are downloaded directly from their official upstream releases into:\n{target}"
+        ),
+        "model_setup.license_title": "InsightFace Model License Notice (Non-Commercial Research Only)",
+        "model_setup.license_body": (
+            "The InsightFace buffalo_l face recognition models (det_10g.onnx, w600k_r50.onnx) are provided by "
+            "InsightFace strictly for non-commercial research purposes. They are not bundled with this app and are "
+            "downloaded directly from the official InsightFace release upon your confirmation."
+        ),
+        "model_setup.license_accept": "I understand and agree to use the InsightFace models strictly for non-commercial research/personal purposes.",
+        "model_setup.status_pending": "Pending",
+        "model_setup.status_downloading": "Downloading...",
+        "model_setup.status_done": "Installed",
+        "model_setup.status_failed": "Failed",
+        "model_setup.ready": "Ready to download from official upstream sources.",
+        "model_setup.downloading": "Downloading model {idx}/{total}: {name}...",
+        "model_setup.progress_mb": "Downloading {idx}/{total} · {dl_mb:.1f} / {tot_mb:.1f} MB ({pct}%)",
+        "model_setup.progress_unknown": "Downloading {idx}/{total} · {dl_mb:.1f} MB...",
+        "model_setup.cancelling": "Cancelling download...",
+        "model_setup.cancelled": "Download cancelled. Temporary files were cleaned up.",
+        "model_setup.failed": "Download failed. Check your connection and click Retry.",
+        "model_setup.done": "All required AI models are ready!",
+        "model_setup.btn_download": "Download Models",
+        "model_setup.btn_retry": "Retry Download",
+        "model_setup.btn_cancel": "Cancel",
+        "model_setup.btn_skip": "Skip for Now",
+        "model_setup.btn_close": "Continue",
     },
     LANG_ZH_TW: {
         # Main window & Top bar
@@ -603,7 +660,9 @@ STRINGS: dict[str, dict[str, str]] = {
         "dialog.about_body": (
             "<b>{app_name} v{version}</b><br><br>"
             "AI 雙鎖定直拍構圖、專業調色與高畫質匯出工作站。<br><br>"
-            "<b>創作人：</b> X（Twitter）<a href=\"https://x.com/maplensakura\" style=\"color:#60A5FA;\">@maplensakura</a><br><br>"
+            "<b>創作人：</b> X（Twitter）<a href=\"https://x.com/maplensakura\" style=\"color:#60A5FA;\">@maplensakura</a><br>"
+            "<b>GitHub：</b> <a href=\"https://github.com/maplensakura/AutoFancamStudio\" style=\"color:#60A5FA;\">github.com/maplensakura/AutoFancamStudio</a><br>"
+            "<b>贊助支持：</b> <a href=\"https://buymeacoffee.com/maplensakura\" style=\"color:#FBBF24;\">Buy Me a Coffee</a> &nbsp;·&nbsp; <b>授權：</b> GNU AGPL-3.0<br><br>"
             "<b>硬體加速模式：</b> {mode}<br>"
             "<b>FFmpeg：</b> {ffmpeg}<br>"
             "<b>FFprobe：</b> {ffprobe}<br>"
@@ -654,7 +713,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "trim.trans_dip_white": "閃白轉場（Dip to White / Flash）",
         "trim.trans_duration": "過渡時長",
         "trim.trans_single_hint": "保留 2 段以上時可設定「合併輸出」段落過渡效果。",
-        "trim.trans_multi_hint": "於預覽播放與合併輸出即時套用於相鄰啟用段之間（先調色後轉場，浮水印常駐唔閃爍）。",
+        "trim.trans_multi_hint": "於預覽播放與合併輸出即時套用於相鄰啟用段之間（先調色後轉場，浮水印常駐不閃爍）。",
         "trim.reset_full": "重設為完整影片",
         "trim.next_track": "下一步：選取目標並追蹤 →",
         "trim.smart_cut_group": "智能剪輯建議（Smart Cut）",
@@ -673,7 +732,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "dialog.relock_error_title": "重鎖追蹤失敗",
         "trim.retrack": "重新選取目標並追蹤",
         "picker.keep_ranges_only": "僅針對已啟用區段抽樣與追蹤（{n} 段，共 {dur:.1f}s）",
-        "toast.trim_mode_ready": "已進入剪輯模式：用 I / O / S / Del 剪好保留區段，再按「下一步」追蹤。",
+        "toast.trim_mode_ready": "已進入剪輯模式：使用 I / O / S / Del 設定保留區段後，再按「下一步」追蹤。",
         "toast.trim_keep_one": "至少需保留 1 個啟用區段。",
         "toast.trim_too_short": "播放頭距離段界線太近（最短需 0.10s）。",
         "tab.color": "調色",
@@ -694,7 +753,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "framing.rotation": "畫面旋轉 (Rotation)",
         "framing.headroom_y": "垂直偏移 / 頭部位置",
         "framing.vertical_dir_hint": "▼ 更多留白 (-%)  ｜  ▲ 拉高頭部 (+%)",
-        "framing.vertical_clamp_zoom1": "1.0x 時冇垂直移動空間，請略為加大 Zoom 以再拉高頭部。",
+        "framing.vertical_clamp_zoom1": "1.0x 時無垂直移動空間，請略為加大 Zoom 以再拉高頭部。",
         "framing.vertical_clamp_bottom": "已達原片底部邊界，請略為加大 Zoom 以再拉高頭部。",
         "framing.vertical_clamp_top": "已達原片頂部邊界，請略為加大 Zoom 以再壓低頭部。",
         "framing.headroom_x": "水平偏移",
@@ -810,13 +869,13 @@ STRINGS: dict[str, dict[str, str]] = {
         "export.rec_source_line": "原片：{w}×{h} @ {fps:.2f}fps · {bits} · {codec} · {br}（有效裁切 {crop_w}×{crop_h}）",
         "export.rec_summary_line": "推薦：{out_w}×{out_h} · {codec} · {rc}\n原因：{res_reason}；{codec_reason}；{rc_reason}",
         "export.rec_status_active": "● 套用智慧推薦中",
-        "export.rec_status_custom": "● 自訂設定中（唔會自動覆寫）",
+        "export.rec_status_custom": "● 自訂設定中（不會自動覆寫）",
         "export.rec_auto_apply": "載入影片時自動套用推薦方案",
         "export.rec_reapply": "重新套用推薦方案",
         "export.rec_reason_res_4k_vertical": "原生 4K 直片輸出最高畫質",
         "export.rec_reason_res_4k_crop": "2K QHD（1440×2560）避免 YouTube / Shorts 降檔 1080p，同時兼顧 IG 2K 清晰度",
         "export.rec_reason_res_1080p": "最適合 1080p/1440p 有效裁切區域",
-        "export.rec_reason_res_720p": "配合 ≤720p 原片避免無意義放大及爆檔案",
+        "export.rec_reason_res_720p": "配合 ≤720p 原片避免無意義放大及檔案膨脹",
         "export.rec_reason_res_matched": "按目標長寬比有效裁切匹配",
         "export.rec_reason_res_custom": "保留自訂偶數寬高（按像素量推薦碼率）",
         "export.rec_reason_codec_h264_nvenc": "8-bit 原片採用 H.264 NVENC，確保 X / IG / TikTok / YouTube 100% 順利上載",
@@ -1033,9 +1092,39 @@ STRINGS: dict[str, dict[str, str]] = {
         ),
         "tutorial.step6_title": "6. 智能匯出",
         "tutorial.step6_body": (
-            "智慧推薦會按原片位深自動揀選 2K H.264（8-bit 社群通用）或 H.265 10-bit。"
+            "智慧推薦會按原片位深自動選擇 2K H.264（8-bit 社群通用）或 H.265 10-bit。"
             "亦可一鍵套用「社群通用 2K」預設，並自由選擇合併轉場或分段獨立匯出。"
         ),
+        # First-launch AI Model Downloader
+        "model_setup.window_title": "首次啟動 AI 模型下載設定",
+        "model_setup.heading": "下載必要 AI 模型權重",
+        "model_setup.desc": (
+            "為符合開源授權規範並減輕安裝套件體積，程式將由各官方上游來源直接下載 {count} 組必要 AI 模型"
+            "（合計約 {size_mb:.0f} MB）並儲存至：\n{target}"
+        ),
+        "model_setup.license_title": "InsightFace 模型授權聲明（僅限非商業研究用途）",
+        "model_setup.license_body": (
+            "InsightFace buffalo_l 人臉辨識模型（det_10g.onnx、w600k_r50.onnx）由 InsightFace 官方提供，"
+            "僅限非商業研究用途。本發佈套件並不內含該模型權重，需經您確認後方會由官方發佈頁面直接下載。"
+        ),
+        "model_setup.license_accept": "我已了解並同意僅於非商業研究／個人學習用途下使用 InsightFace 模型。",
+        "model_setup.status_pending": "待下載",
+        "model_setup.status_downloading": "下載中...",
+        "model_setup.status_done": "已就緒",
+        "model_setup.status_failed": "下載失敗",
+        "model_setup.ready": "已準備就緒，將由官方上游來源安全下載。",
+        "model_setup.downloading": "正在下載第 {idx}/{total} 組模型：{name}...",
+        "model_setup.progress_mb": "下載進度 {idx}/{total} · {dl_mb:.1f} / {tot_mb:.1f} MB ({pct}%)",
+        "model_setup.progress_unknown": "下載進度 {idx}/{total} · 已接收 {dl_mb:.1f} MB...",
+        "model_setup.cancelling": "正在取消下載...",
+        "model_setup.cancelled": "已取消下載並清理暫存檔案。",
+        "model_setup.failed": "下載失敗，請檢查網路連線後點擊「重試下載」。",
+        "model_setup.done": "全部必要 AI 模型已下載並安裝完成！",
+        "model_setup.btn_download": "立即下載模型",
+        "model_setup.btn_retry": "重試下載",
+        "model_setup.btn_cancel": "取消",
+        "model_setup.btn_skip": "稍後再說",
+        "model_setup.btn_close": "開始使用",
     },
     LANG_JA: {
         # Main window & Top bar
@@ -1078,7 +1167,9 @@ STRINGS: dict[str, dict[str, str]] = {
         "dialog.about_body": (
             "<b>{app_name} v{version}</b><br><br>"
             "AI デュアルロック・チッケム構図追尾／カラーグレーディング／高画質書き出しスタジオ。<br><br>"
-            "<b>制作者：</b> X（Twitter）<a href=\"https://x.com/maplensakura\" style=\"color:#60A5FA;\">@maplensakura</a><br><br>"
+            "<b>制作者：</b> X（Twitter）<a href=\"https://x.com/maplensakura\" style=\"color:#60A5FA;\">@maplensakura</a><br>"
+            "<b>GitHub：</b> <a href=\"https://github.com/maplensakura/AutoFancamStudio\" style=\"color:#60A5FA;\">github.com/maplensakura/AutoFancamStudio</a><br>"
+            "<b>応援する：</b> <a href=\"https://buymeacoffee.com/maplensakura\" style=\"color:#FBBF24;\">Buy Me a Coffee</a> &nbsp;·&nbsp; <b>ライセンス：</b> GNU AGPL-3.0<br><br>"
             "<b>ハードウェアモード：</b> {mode}<br>"
             "<b>FFmpeg：</b> {ffmpeg}<br>"
             "<b>FFprobe：</b> {ffprobe}<br>"
@@ -1511,6 +1602,36 @@ STRINGS: dict[str, dict[str, str]] = {
             "8-bit 動画は SNS 互換性抜群の 2K H.264、10-bit 動画は H.265 10-bit を自動推奨。"
             "「SNS 汎用 2K」プリセットや結合／個別区間書き出しをワンクリックで選べます。"
         ),
+        # First-launch AI Model Downloader
+        "model_setup.window_title": "初回起動 AI モデルセットアップ",
+        "model_setup.heading": "必要な AI モデルをダウンロード",
+        "model_setup.desc": (
+            "オープンソース配布のライセンス遵守と軽量化のため、不足している {count} 個の AI モデル"
+            "（合計約 {size_mb:.0f} MB）を各公式リリースから直接ダウンロードします：\n{target}"
+        ),
+        "model_setup.license_title": "InsightFace モデル利用規約（非商用・研究目的限定）",
+        "model_setup.license_body": (
+            "InsightFace buffalo_l 顔認識モデル（det_10g.onnx、w600k_r50.onnx）は非商用研究目的限定で提供されています。"
+            "本配布物には同梱されず、ご同意いただいた後に公式リリースから直接ダウンロードされます。"
+        ),
+        "model_setup.license_accept": "InsightFace モデルを非商用・研究／個人利用の範囲でのみ使用することに同意します。",
+        "model_setup.status_pending": "待機中",
+        "model_setup.status_downloading": "ダウンロード中...",
+        "model_setup.status_done": "完了",
+        "model_setup.status_failed": "失敗",
+        "model_setup.ready": "公式ソースからダウンロードする準備が整いました。",
+        "model_setup.downloading": "モデル {idx}/{total} をダウンロード中：{name}...",
+        "model_setup.progress_mb": "ダウンロード中 {idx}/{total} · {dl_mb:.1f} / {tot_mb:.1f} MB ({pct}%)",
+        "model_setup.progress_unknown": "ダウンロード中 {idx}/{total} · {dl_mb:.1f} MB...",
+        "model_setup.cancelling": "キャンセル中...",
+        "model_setup.cancelled": "ダウンロードをキャンセルし、一時ファイルを削除しました。",
+        "model_setup.failed": "ダウンロードに失敗しました。通信環境を確認し「再試行」を押してください。",
+        "model_setup.done": "必要な AI モデルのセットアップが完了しました！",
+        "model_setup.btn_download": "モデルをダウンロード",
+        "model_setup.btn_retry": "再試行",
+        "model_setup.btn_cancel": "キャンセル",
+        "model_setup.btn_skip": "あとで",
+        "model_setup.btn_close": "続行",
     },
     LANG_KO: {
         # Main window & Top bar
@@ -1553,7 +1674,9 @@ STRINGS: dict[str, dict[str, str]] = {
         "dialog.about_body": (
             "<b>{app_name} v{version}</b><br><br>"
             "AI 듀얼 락 직캠 리프레이밍 · 색보정 · 고화질 내보내기 스튜디오.<br><br>"
-            "<b>제작자:</b> X(Twitter) <a href=\"https://x.com/maplensakura\" style=\"color:#60A5FA;\">@maplensakura</a><br><br>"
+            "<b>제작자:</b> X(Twitter) <a href=\"https://x.com/maplensakura\" style=\"color:#60A5FA;\">@maplensakura</a><br>"
+            "<b>GitHub:</b> <a href=\"https://github.com/maplensakura/AutoFancamStudio\" style=\"color:#60A5FA;\">github.com/maplensakura/AutoFancamStudio</a><br>"
+            "<b>후원하기:</b> <a href=\"https://buymeacoffee.com/maplensakura\" style=\"color:#FBBF24;\">Buy Me a Coffee</a> &nbsp;·&nbsp; <b>라이선스:</b> GNU AGPL-3.0<br><br>"
             "<b>하드웨어 모드:</b> {mode}<br>"
             "<b>FFmpeg:</b> {ffmpeg}<br>"
             "<b>FFprobe:</b> {ffprobe}<br>"
@@ -1986,6 +2109,36 @@ STRINGS: dict[str, dict[str, str]] = {
             "8-bit 원본은 SNS 호환성이 뛰어난 2K H.264, 10-bit 원본은 H.265 10-bit를 자동 추천합니다. "
             "'SNS 범용 2K' 원클릭 프리셋과 병합/분할 내보내기를 상황에 맞게 선택하세요."
         ),
+        # First-launch AI Model Downloader
+        "model_setup.window_title": "최초 실행 AI 모델 설정",
+        "model_setup.heading": "필수 AI 모델 다운로드",
+        "model_setup.desc": (
+            "오픈소스 라이선스 준수 및 경량 배포를 위해 누락된 {count}개의 AI 모델"
+            "(총 약 {size_mb:.0f} MB)을 공식 배포처에서 직접 다운로드합니다:\n{target}"
+        ),
+        "model_setup.license_title": "InsightFace 모델 라이선스 안내 (비상업적 연구 목적 전용)",
+        "model_setup.license_body": (
+            "InsightFace buffalo_l 얼굴 인식 모델(det_10g.onnx, w600k_r50.onnx)은 비상업적 연구 목적으로만 제공됩니다. "
+            "본 배포본에는 포함되지 않으며, 사용자 동의 후 공식 릴리스에서 직접 다운로드됩니다."
+        ),
+        "model_setup.license_accept": "InsightFace 모델을 비상업적 연구 및 개인 용도로만 사용하는 데 동의합니다.",
+        "model_setup.status_pending": "대기 중",
+        "model_setup.status_downloading": "다운로드 중...",
+        "model_setup.status_done": "설치 완료",
+        "model_setup.status_failed": "실패",
+        "model_setup.ready": "공식 배포처에서 다운로드할 준비가 되었습니다.",
+        "model_setup.downloading": "모델 {idx}/{total} 다운로드 중: {name}...",
+        "model_setup.progress_mb": "다운로드 중 {idx}/{total} · {dl_mb:.1f} / {tot_mb:.1f} MB ({pct}%)",
+        "model_setup.progress_unknown": "다운로드 중 {idx}/{total} · {dl_mb:.1f} MB...",
+        "model_setup.cancelling": "다운로드 취소 중...",
+        "model_setup.cancelled": "다운로드가 취소되었으며 임시 파일이 정리되었습니다.",
+        "model_setup.failed": "다운로드 실패. 네트워크를 확인한 뒤 '다시 시도'를 눌러 주세요.",
+        "model_setup.done": "필수 AI 모델 설치가 모두 완료되었습니다!",
+        "model_setup.btn_download": "모델 다운로드",
+        "model_setup.btn_retry": "다시 시도",
+        "model_setup.btn_cancel": "취소",
+        "model_setup.btn_skip": "나중에",
+        "model_setup.btn_close": "계속",
     },
 }
 
@@ -2308,9 +2461,9 @@ TOOLTIPS: dict[str, dict[str, str]] = {
             "調大可拉近特寫；程式會自動保護邊界，絕不出現黑邊。"
         ),
         "framing.custom_res": "自由輸入寬高（320–4320 px）。輸入單數會自動進位成偶數（mod-2），避免 FFmpeg / NVENC 編碼報錯。",
-        "framing.custom_apply_ratio": "依輸入嘅 W:H 比例（例如 4:3、5:7、21:9），自動從原片最大原生範圍計出合適嘅偶數解像度。",
-        "framing.custom_swap_wh": "一鍵對調寬度同高度，快速切換橫向與直向輸出。",
-        "framing.custom_match_source": "直接將自訂寬高對齊目前原片嘅原始解析度（自動偶數化）。",
+        "framing.custom_apply_ratio": "依輸入的 W:H 比例（例如 4:3、5:7、21:9），自動從原片最大原生範圍計算出合適的偶數解析度。",
+        "framing.custom_swap_wh": "一鍵對調寬度與高度，快速切換橫向與直向輸出。",
+        "framing.custom_match_source": "直接將自訂寬高對齊目前原片的原始解析度（自動偶數化）。",
         "framing.rotation": (
             "修正舞台拍攝歪斜角度（-15° 至 +15°）。\n"
             "系統會自動內縮裁切邊界，確保旋轉後完全沒有黑角。"
@@ -2366,60 +2519,60 @@ TOOLTIPS: dict[str, dict[str, str]] = {
         "color.shadows": "提亮暗部服裝與舞台陰影細節，或加深黑色層次。",
         "color.saturation": "均勻增減畫面所有色彩的濃淡。",
         "color.vibrance": "智慧提升較淡色彩的鮮豔度，同時保護膚色與高飽和區域不溢色。",
-        "color.histogram": "即時顯示目前預覽畫面（未疊加浮水印前）嘅 RGB 與亮度分佈。",
-        "color.compare": "切換 Before/After 檢視，快速比對調色前同調色後效果。",
-        "color.reset": "將基礎滑桿、7 向量分色同已載入嘅 3D LUT 全部重設回預設值。",
-        "color.whites": "微調畫面最光嘅白點邊緣，唔會大幅改變中間調亮度。",
-        "color.blacks": "微調畫面最暗嘅黑位，可壓實舞台暗部或救回死黑細節。",
-        "color.slice_panel": "仿 DaVinci Resolve Color Slice 嘅 7 向量分色微調，使用平滑 Raised-Cosine 權重窗自然過渡。",
-        "color.slice_skin": "獨立膚色向量（約 20°），附低飽和平滑門控保護純灰同純白背景唔受影響。",
-        "color.slice_hue": "微調所選色系嘅色相角度（-30° 至 +30°）。",
-        "color.slice_sat": "只增強或減淡所選色系嘅飽和度。",
-        "color.slice_lum": "調整所選色系嘅密度與亮度（數值拉低可令顏色更深沉紮實）。",
+        "color.histogram": "即時顯示目前預覽畫面（未疊加浮水印前）的 RGB 與亮度分佈。",
+        "color.compare": "切換 Before/After 檢視，快速比對調色前與調色後效果。",
+        "color.reset": "將基礎滑桿、7 向量分色與已載入的 3D LUT 全部重設回預設值。",
+        "color.whites": "微調畫面最亮的白色邊緣，不會大幅改變中間調亮度。",
+        "color.blacks": "微調畫面最暗的黑位，可壓實舞台暗部或還原死黑細節。",
+        "color.slice_panel": "仿 DaVinci Resolve Color Slice 的 7 向量分色微調，使用平滑 Raised-Cosine 權重窗自然過渡。",
+        "color.slice_skin": "獨立膚色向量（約 20°），附低飽和平滑門控，保護純灰與純白背景不受影響。",
+        "color.slice_hue": "微調所選色系的色相角度（-30° 至 +30°）。",
+        "color.slice_sat": "僅增強或減淡所選色系的飽和度。",
+        "color.slice_lum": "調整所選色系的密度與亮度（數值調低可令色彩更深沉紮實）。",
         "color.lut_panel": "載入標準 Adobe .cube 3D LUT，並與所有調色參數一併烘焙成單一 33³ 統一 LUT。",
         "color.lut_intensity": "控制 .cube 3D LUT 混合強度（0% 完全旁路，100% 全強度）。",
         "color.vectorscope": (
             "標準 Rec.709 YCbCr 矢量示波器（X=+Cb 向右、Y=+Cr 向上），顯示 75%/100% 飽和度參考圓、"
-            "6 主色目標點（R/Mg/B/Cy/G/Yl）同 123° 膚色基準線（I-Line），方便精準校正膚色。"
+            "6 主色目標點（R/Mg/B/Cy/G/Yl）與 123° 膚色基準線（I-Line），方便精準校正膚色。"
         ),
         "color.skin_roi": (
-            "開啟膚色局部檢視：喺預覽畫面拖拉細框或單擊（自動建立 8%×8% 方框）框住主角塊面，"
-            "示波器會只顯示該局部像素點；啟用時會自動關閉白平衡滴管。"
+            "開啟膚色局部檢視：於預覽畫面拖曳選框或單擊（自動建立 8%×8% 方框）框住主角臉部，"
+            "示波器將僅顯示該局部像素點；啟用時會自動關閉白平衡滴管。"
         ),
         "color.skin_roi_clear": "一鍵清除膚色局部框，返回全畫面矢量示波器。",
         "color.profile_select": (
-            "套用獨立調色預設集（只改動 Basic / 7 向量分色 / 3D LUT），"
-            "100% 唔會改動構圖、比例、Auto Zoom、浮水印或匯出設定，並支援 1 步復原。"
+            "套用獨立調色預設集（僅改動 Basic / 7 向量分色 / 3D LUT），"
+            "完全不會改動構圖、比例、Auto Zoom、浮水印或匯出設定，並支援 1 步復原。"
         ),
-        "color.profile_save": "將目前 Basic、Color Slice 同 3D LUT 參數獨立儲存至 presets/color/*.json。",
-        "color.profile_delete": "刪除目前所選嘅調色預設集 JSON 檔案。",
+        "color.profile_save": "將目前 Basic、Color Slice 與 3D LUT 參數獨立儲存至 presets/color/*.json。",
+        "color.profile_delete": "刪除目前所選的調色預設集 JSON 檔案。",
         "timeline.set_in": "將播放頭設為起點（前面會標灰停用，可隨時啟用或 Ctrl+Z 還原）。快捷鍵：I。",
         "timeline.zoom_out": "縮小時間軸檢視比例。快捷鍵：Ctrl + -。",
         "timeline.zoom_in": "放大時間軸檢視比例（最高 20x）。快捷鍵：Ctrl + = 或 Ctrl + 滾輪。",
         "timeline.zoom_reset": "還原時間軸為 100% 全覽（Fit to Window）。快捷鍵：Shift + Z。",
         "timeline.set_out": "將播放頭設為終點（後面會標灰停用，可隨時啟用或 Ctrl+Z 還原）。快捷鍵：O。",
-        "timeline.split": "喺播放頭位置將當前段落一分為二，唔會刪除任何畫面。快捷鍵：S。",
-        "timeline.toggle_seg": "切換播放頭所在段落嘅保留／停用（灰色跳過）狀態。快捷鍵：Delete。",
+        "timeline.split": "於播放頭位置將目前段落一分為二，不會刪除任何畫面。快捷鍵：S。",
+        "timeline.toggle_seg": "切換播放頭所在段落的保留／停用（灰色跳過）狀態。快捷鍵：Delete。",
         "trim.segment_toggle": "勾選即保留此段落參與預覽、追蹤與匯出；取消勾選會變灰跳過。",
         "trim.segment_jump": "將播放頭跳轉至此段落起點。",
         "trim.label_input": "選填短標籤，批次獨立輸出時會自動加到檔名尾端（自動清理非法字元）。",
-        "trim.seg_start": "精準微調此段落起點（In），自動夾限避免重疊撞穿相鄰啟用段。",
-        "trim.seg_end": "精準微調此段落終點（Out），自動夾限避免重疊撞穿相鄰啟用段。",
+        "trim.seg_start": "精準微調此段落起點（In），自動限制範圍以避免重疊覆蓋相鄰啟用段。",
+        "trim.seg_end": "精準微調此段落終點（Out），自動限制範圍以避免重疊覆蓋相鄰啟用段。",
         "trim.seg_nudge": "以 ±0.10 秒步長快速微調邊界，即時預覽並支援單步 Ctrl+Z 還原。",
         "trim.transition": "選擇相鄰啟用段落之間的過渡效果，於預覽播放與合併輸出同步即時套用。",
         "preview.status_pill": "追蹤狀態指示：綠燈 LOCKED = 穩定鎖定、藍燈 FOLLOWING = 平順跟隨、紅燈 LOST = 遮擋或橋接中。",
         "trim.trans_hard_cut": "直接硬切並自動加上 20ms 音訊 micro-fade，防止剪接點爆音。",
         "trim.trans_cross_dissolve": "兩段頭尾平滑 alpha 疊化，音訊同步 acrossfade。",
-        "trim.trans_dip_black": "對稱漸暗至純黑再漸亮（先套調色，浮水印常駐唔閃黑）。",
-        "trim.trans_dip_white": "飯拍常用閃白轉場（先套調色，浮水印常駐唔閃白）。",
-        "trim.trans_duration": "轉場時長（0.20s–1.00s，系統會自動夾限唔超過較短段落嘅 45%）。",
+        "trim.trans_dip_black": "對稱漸暗至純黑再漸亮（先套調色，浮水印常駐不閃黑）。",
+        "trim.trans_dip_white": "直拍常用閃白轉場（先套調色，浮水印常駐不閃白）。",
+        "trim.trans_duration": "轉場時長（0.20s–1.00s，系統會自動限制不超過較短段落的 45%）。",
         "trim.reset_full": "一鍵還原為單一完整啟用影片。",
         "trim.next_track": "開啟選角視窗，僅針對已啟用區段抽樣與 AI 追蹤。",
-        "trim.smart_cut_min_gap": "觸發分段建議所需的最短連續離場時間（4–30 秒），避免 2–3 秒短遮擋被亂切。",
+        "trim.smart_cut_min_gap": "觸發分段建議所需的最短連續離場時間（4–30 秒），避免 2–3 秒短遮擋被誤切。",
         "trim.smart_cut_min_clip": "最短有效片段長度（1–10 秒），自動忽略離場期間誤閃過的短雜訊。",
         "trim.smart_cut_padding": "在每個保留片段前後各多留的緩衝時間（0.0–2.0 秒），讓切入切出更自然。",
         "trim.smart_cut_apply": "無損套用建議至時間軸（將離場段設為灰色停用，支援 Ctrl+Z 還原與手動微調）。",
-        "picker.keep_ranges_only": "開啟後 12 張 Keyframe 同 AI 追蹤只會處理保留區段，慳時間又避開黑場／MC 廢幀。",
+        "picker.keep_ranges_only": "開啟後 12 張關鍵影格與 AI 追蹤僅會處理保留區段，節省時間並避開黑場／過場無效影格。",
         # Watermark
         "wm.enable": "開啟或關閉預覽與匯出影片上的 PNG Logo／文字浮水印。",
         "wm.logo": "載入去背 PNG Logo（支援半透明 Alpha 通道）疊加於直拍畫面。",
@@ -2478,7 +2631,7 @@ TOOLTIPS: dict[str, dict[str, str]] = {
             "避免過度放大低清影片或令低碼率影片檔案暴漲。"
         ),
         "export.rec_auto_apply": "勾選後，每次載入新影片都會自動套用推薦方案；手動改動任何參數後會自動切換為自訂設定中。",
-        "export.rec_reapply": "一鍵重新套用目前影片嘅智慧推薦解析度、編碼器同碼率設定。",
+        "export.rec_reapply": "一鍵重新套用目前影片的智慧推薦解析度、編碼器與碼率設定。",
         # Export Rate Control
         "export.rate_control": (
             "決定影片碼率與畫質的分配策略：\n"
@@ -2515,8 +2668,8 @@ TOOLTIPS: dict[str, dict[str, str]] = {
         ),
         "export.mode": "選擇將保留段落合併成單一影片，或逐段獨立輸出為多個檔案。",
         "export.mode_merge": "按順序將所有啟用段落合併為單一影片，並套用所選轉場效果（硬切、疊化、黑場／閃白）。",
-        "export.mode_batch": "逐個啟用段落獨立匯出至指定資料夾，並自動以清理後嘅段落標籤命名。",
-        "export.filename_preview": "依原片檔名、段落序號、標籤同容器格式即時預覽最終輸出檔名。",
+        "export.mode_batch": "將每個啟用段落獨立匯出至指定資料夾，並自動以清理後的段落標籤命名。",
+        "export.filename_preview": "依原片檔名、段落序號、標籤與容器格式即時預覽最終輸出檔名。",
         # Timeline & Re-Lock & Picker
         "timeline.scrubber": "拖曳定位時間點；移至啟用段邊緣可拖拉微調起止時間。背景為音訊聲浪圖。Ctrl+滾輪縮放（1x–20x），中鍵拖曳／Shift+滾輪平移，Shift+Z 還原全覽。紅帶為遮擋警示；綠線為手動重鎖。",
         "timeline.issues": "追蹤過程中出現嚴重遮擋或信心度偏低的區段數量。",
@@ -2544,14 +2697,14 @@ TOOLTIPS: dict[str, dict[str, str]] = {
         "preview.audio_mute": "切換預覽聲音靜音／開啟。",
         "preview.audio_volume": "調整預覽播放音量（不影響最終匯出影片音量）。",
         "preview.audio_none": "原始影片沒有音軌。",
-        "preview.proxy": "建立暫存 720p 8-bit H.264 代理預覽檔以達致絲滑 60fps 播放（專為 RTX 3060 無硬解嘅 Nikon Z8 10-bit 4:2:2 等素材設計）。暫停放大、白平衡吸色與最終匯出依然 100% 使用原片。",
+        "preview.proxy": "建立暫存 720p 8-bit H.264 代理預覽檔以達致流暢 60fps 播放（特別適用於無硬體解碼之 10-bit 4:2:2 高碼率素材）。暫停放大、白平衡吸色與最終匯出依然 100% 使用原片。",
         "wm.font": "選擇系統內建字型或已匯入的自訂字型套用至文字浮水印。",
         "wm.import_font": "匯入自訂 .ttf / .otf / .ttc 字型（會安全複製至 Portable fonts/ 資料夾）。",
         "wm.align_center_x": "將浮水印一鍵水平置中（X = 50%）。",
         "wm.align_bottom_center": "將浮水印對齊底部正中（X = 50%, Y = 90%）。",
-        "framing.auto_zoom": "主角持續行遠時自動平滑拉近，行近時緩緩拉遠。採用大窗口中位數、防呼吸死區與重阻尼濾波，避免舉手或跳躍時拉風箱。",
+        "framing.auto_zoom": "主角持續遠離時自動平滑拉近，靠近時緩緩拉遠。採用大窗口中位數、防呼吸死區與重阻尼濾波，避免舉手或跳躍時畫面反覆伸縮。",
         "framing.auto_zoom_target": "目標人物框高度佔輸出畫面高度的理想百分比（50%–85%）。",
-        "framing.auto_zoom_max": "限制最大自動放大倍率，避免主角太遠時硬拉變糊。",
+        "framing.auto_zoom_max": "限制最大自動放大倍率，避免主角距離過遠時過度裁切導致畫質模糊。",
         "framing.auto_zoom_deadzone": "忽略此百分比內（±%）的短暫高度起伏，防止主角舉手、蹲低或跳躍造成呼吸縮放。",
         "framing.auto_zoom_damping": "控制自動縮放反應速度與阻尼柔順度，數值越大越沉穩平滑。",
         "relock.mode": "選擇從目前影格向後重追蹤至該段結尾（建議），或僅修補當前脫鎖警告區段。",

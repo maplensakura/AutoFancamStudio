@@ -1,83 +1,150 @@
-# AutoFancam Studio (v1.0.0)
+# AutoFancam Studio v3.0.0
 
-本機端 Windows 桌面 AI 自動直拍（Fancam）製作工具：將橫向影片（如 16:9）自動執行目標鎖定追蹤、抗遮擋修復、平滑構圖裁切、專業調色與浮水印合成，輸出高畫質直式或自訂比例影片（9:16、4:5、1:1、3:4）。
+[![Version](https://img.shields.io/badge/version-v3.0.0-3B82F6?style=flat-square)](https://github.com/maplensakura/AutoFancamStudio/releases)
+[![License: AGPL-3.0](https://img.shields.io/badge/license-GNU%20AGPL--3.0-10B981?style=flat-square)](LICENSE)
+[![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-6366F1?style=flat-square)](#system-requirements)
+[![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-Support-FFDD00?style=flat-square&logo=buy-me-a-coffee&logoColor=000000)](https://buymeacoffee.com/maplensakura)
+[![Creator X](https://img.shields.io/badge/X-@maplensakura-000000?style=flat-square&logo=x&logoColor=white)](https://x.com/maplensakura)
 
-## 主要技術棧
+**AI-powered local Windows desktop studio for concert & stage fancam production** — turning wide horizontal footage (4K60 / 10-bit / VFR) into rock-steady vertical or custom-aspect fancams with Dual-Lock AI tracking, Anti-LED Jumbotron protection, multi-segment waveform trimming, DaVinci-style color scopes & 33³ LUT grading, and ultra-fast GPU export.
 
-- **執行環境**：Python 3.14.2（Windows 10/11 x64，已驗證 CUDA 13.0 + NVIDIA RTX 3060）
-- **桌面 GUI**：PySide6 (`>=6.8.0`，深色 Studio 主題與 `QThread` 非同步背景運算)
-- **AI 偵測與追蹤**：Ultralytics YOLO (`>=8.3.0`)、InsightFace ArcFace (`>=0.7.3`)、PyTorch + torchvision (`>=2.9.0`，OSNet / MobileNetV3-Large Re-ID)、ONNXRuntime-GPU (`>=1.24.0`)
-- **影像與轉碼**：PyAV (`av>=14.0.0`)、OpenCV (`>=4.10.0`)、NumPy / SciPy / Pillow、FFmpeg（`hevc_nvenc` / `libx265` / `prores_ks`，含 `imageio-ffmpeg` 後備）
-- **打包發佈**：PyInstaller (`--onedir --windowed`，透過 `AutoFancamStudio.spec` 與 `build_v1_portable.py`)
-
----
-
-## 核心檔案地圖
-
-### 根目錄與設定檔
-- `main.py`：桌面 GUI 主入口，處理啟動參數、日誌初始化、CUDA 探測與啟動 `MainWindow`。
-- `test_pipeline.py`：CLI 端對端驗證與 `--self-test` 合成影片自動測試腳本。
-- `build_v1_portable.py`：一鍵建置離線可攜版（呼叫 PyInstaller 並複製 `bin/`、`assets/`、`models/` 與說明檔）。
-- `AutoFancamStudio.spec`：PyInstaller `--onedir --windowed` 打包設定，定義隱藏匯入、動態庫收集與排除清單。
-- `requirements.txt`：專案核心 Python 套件相依清單與 CUDA / ONNXRuntime-GPU 安裝註記。
-
-### 核心引擎 (`core/`)
-- `core/paths.py`：可攜版/開發版路徑解析、硬體模式回退、日誌與崩潰回報管理。
-- `core/env_check.py`：偵測 FFmpeg/FFprobe、NVENC 硬體編碼能力、PyTorch CUDA 與 ONNXRuntime 執行後端。
-- `core/video_io.py`：基於 PyAV 的 VFR 安全解碼器，提取精確浮點 PTS、旋轉資訊與色彩中繼資料。
-- `core/sampler.py`：等距抽取關鍵影格、執行 YOLO 人物偵測並建立多角度 `IdentityBank` 與聯絡表。
-- `core/reid.py`：外觀重辨識模組，整合 OSNet / MobileNetV3-Large 深度特徵與三段式服裝色彩直方圖。
-- `core/tracker.py`：雙鎖定抗遮擋追蹤引擎，融合人臉/人體/Re-ID、遮擋插值橋接、警示標記、死區與 One-Euro 平滑濾波。
-- `core/transform.py`：單次亞像素仿射變換（縮放、旋轉、留白偏移）與無黑角動態邊界裁切保護。
-- `core/color_grade.py`：預覽與匯出共用的 `float32` 調色引擎（CPU/CUDA）及保亮度白平衡滴管（含過曝警示）。
-- `core/watermark.py`：PNG 透明 Logo 與 TrueType 文字浮水印合成器，支援位置對齊與 JSON 預設存取。
-- `core/exporter.py`：GPU 加速渲染與 FFmpeg 管線匯出（H.265 NVENC/x265、ProRes 422）、無損音訊複製與 VFR 轉 CFR 對齊。
-
-### 使用者介面 (`ui/`)
-- `ui/main_window.py`：主視窗框架，串聯頂部工具列、拖放載入、比例/解析度設定、預設存取、匯出進度與快捷鍵。
-- `ui/target_picker_dialog.py`：步驟導引式多影格目標選取對話框，點選目標並自動挖掘負樣本人臉。
-- `ui/preview_canvas.py`：即時代理預覽畫布，支援三分線/安全框、白平衡滴管取樣、按住對比前後與拖曳浮水印。
-- `ui/inspector_panel.py`：右側分頁屬性面板，控制構圖（縮放/旋轉/留白/平滑）、調色參數與浮水印樣式。
-- `ui/timeline_bar.py`：可拖曳時間軸，顯示紅色遮擋警示標記、逐格微調與快速重鎖入口。
-- `ui/relock_dialog.py`：局部修復對話框，於原始影格點選人物或手動標點以重鎖該段追蹤軌跡。
-- `ui/preset_io.py`：構圖、調色、浮水印與輸出設定的 `StudioPreset` JSON 序列化/反序列化。
-- `ui/workers.py`：`QThread` 背景工作執行緒，封裝關鍵影格抽取、AI 追蹤、單格偵測與影片匯出。
-- `ui/theme.py`：類 DaVinci Resolve / CapCut 風格的深色 QSS 介面樣式表。
+> 🇹🇼/🇭🇰 [跳至繁體中文簡介（標準書面語）](#繁體中文簡介)
 
 ---
 
-## 常用指令
+## Preview / Screenshots
 
-### 1. 本地開發啟動
+<!-- Replace the placeholders below with actual screenshots in docs/screenshots/ -->
+| Main Studio Workspace & Timeline Pro | DaVinci Color Scopes & 33³ LUT Grading |
+| :---: | :---: |
+| *Screenshot Placeholder — Main Workspace (`docs/screenshots/workspace.png`)* | *Screenshot Placeholder — Vectorscope & Color Slice (`docs/screenshots/color_scopes.png`)* |
+
+---
+
+## v3.0.0 Key Highlights
+
+- **⚡ 126 fps 2K60 GPU Export & Smart Auto Export**
+  - End-to-end CUDA rendering + NVENC hardware encoding (`H.264 8-bit`, `H.265 8-bit & 10-bit main10`, `ProRes 422 Proxy/LT/Standard`, `DNxHR SQ/HQ/HQX`, `AV1`).
+  - Smart Auto Export analyzes source resolution, bit depth, and bitrate: 8-bit footage defaults to **2K QHD (`1440×2560`) H.264** for 100% X / Instagram / YouTube Shorts compatibility; 10-bit footage automatically selects **H.265 10-bit** to prevent stage lighting banding.
+  - Preserves source color metadata (`Rec.709`, range, transfer) and uses lossless `-c:a copy` passthrough whenever compatible.
+
+- **🎯 3× Faster-than-Real-Time 4K60 Dual-Lock AI Tracking**
+  - Combines **YOLO11n**, **InsightFace ArcFace**, and **MobileNetV3-Large + clothing color Re-ID** with multi-angle positive selection and automatic negative-face mining.
+  - Adaptive detection stride, red occlusion warning markers, and true forward/local **Quick Re-Lock** re-tracking that enriches `IdentityBank` on the fly.
+
+- **🛡️ Built-in Anti-LED Jumbotron Guard**
+  - Automatically rejects false locks onto giant concert LED background screens via rolling geometry baselines (height/area jump rejection), same-frame dual-hit performer anchoring, and airborne elevation thresholds.
+
+- **✂️ Timeline Pro, Audio Waveform & Smart Cut Advisor**
+  - Background FFmpeg low-rate audio waveform overlay on the timeline for effortless beat/MC cut alignment.
+  - DaVinci-style **1×–20× zoom & pan** (`Ctrl+Wheel`, `Middle-Drag` / `Shift+Wheel`, `Shift+Z`), direct segment-edge drag fine-tuning, `±0.10s` nudge controls, and `[I] / [O] / [S] / [Del]` shortcuts.
+  - **Smart Cut Advisor** detects long target absences and suggests non-destructive splits.
+  - 4 live-previewed transitions (**Hard Cut** with 20 ms anti-click micro-fade, **Cross Dissolve**, **Dip to Black**, **Dip to White**) plus **Merge** or **Batch Split** export modes.
+
+- **🎨 DaVinci-Style Color Scopes, 7-Vector Color Slice & Unified 33³ LUT**
+  - Live **RGB/Luma Histogram** and **Rec.709 YCbCr Vectorscope** (75%/100% rings, 6 primary targets, 123° Skin Tone I-Line) with draggable **Face Skin Scope ROI**.
+  - Basic grading (with Whites/Blacks + 3×3/5×5 median WB eyedropper), **7-Vector Color Slice** (including neutral-guarded Skin Tone), `.cube` 3D LUT (`17³`/`33³`/`65³`) with intensity slider, and standalone **Color Profiles** (`presets/color/`).
+  - Unified `33³` float32 LUT baking guarantees visual parity across Preview (NumPy/CUDA), GPU Export, and CPU FFmpeg `lut3d` — always graded before watermark compositing.
+
+- **🎥 Tripod-Style Stabilization, Dynamic Auto Zoom & Fluid Playback**
+  - Offline lookahead **Stationary Lock** (Smart Core anti-arm-sway anchor) + **Vertical Lock** + anti-breathing **Dynamic Auto Zoom** with zero-black-corner protection.
+  - One-click **720p Smooth Preview Proxy** for heavy 4K 10-bit 4:2:2 footage (while paused zoom, WB picking, and final export always use the full-resolution source).
+  - **60-Step Global Undo/Redo** (`Ctrl+Z` / `Ctrl+Y`), PNG & custom font watermarks with ±1.5% center snap guides, **9:16 / 2:3 / 3:2 / 4:5 / 3:4 / 1:1 / 16:9 / Custom (Mod-2)** aspect ratios.
+
+- **🌍 6-Step Interactive Spotlight Tour & 4-Language UI**
+  - Built-in interactive onboarding walkthrough plus instant switching between **English**, **繁體中文**, **日本語**, and **한국어** with automatic OS locale detection on first launch.
+
+---
+
+## System Requirements
+
+| Requirement | Recommended | Minimum (CPU Fallback) |
+| :--- | :--- | :--- |
+| **OS** | Windows 10 / 11 (64-bit) | Windows 10 (64-bit) |
+| **GPU** | NVIDIA RTX GPU with ≥ 6 GB VRAM (CUDA + NVENC) | Any CPU (automatic safe CPU fallback) |
+| **RAM** | 16 GB or higher (for 4K60 footage) | 8 GB |
+| **Storage** | ~500 MB for AI models + workspace for exported videos | ~500 MB |
+
+---
+
+## Quick Start
+
+### Option A: Windows Portable Release (Recommended for Users)
+
+1. Download the latest `AutoFancamStudio_v3.0.0_Public.zip` from [GitHub Releases](https://github.com/maplensakura/AutoFancamStudio/releases).
+2. **Extract the entire ZIP folder** before running (do not launch inside the Windows ZIP preview).
+3. Double-click `AutoFancamStudio.exe`.
+   - If Windows Defender SmartScreen appears on first launch, click **More info** → **Run anyway**.
+4. **First-Launch AI Model Setup**: The built-in downloader automatically fetches required AI weights directly from their official upstream releases into the local `models/` folder (~310 MB total).
+
+### Option B: Run from Source (Developers)
+
 ```powershell
-# 啟動桌面 GUI
+# 1. Clone the repository
+git clone https://github.com/maplensakura/AutoFancamStudio.git
+cd AutoFancamStudio
+
+# 2. Create a Python virtual environment (Python 3.11–3.14 recommended)
+python -m venv .venv
+
+# 3. Install PyTorch with CUDA (adjust index URL for your CUDA version)
+.\.venv\Scripts\pip.exe install torch torchvision --index-url https://download.pytorch.org/whl/cu126
+
+# 4. Install dependencies
+.\.venv\Scripts\pip.exe install -r requirements.txt
+
+# 5. Launch AutoFancam Studio
 .\.venv\Scripts\python.exe main.py
-
-# 啟動時直接載入指定影片
-.\.venv\Scripts\python.exe main.py --video "path\to\input.mp4"
-
-# 執行端對端自動化核心自測（不需外部影片）
-.\.venv\Scripts\python.exe test_pipeline.py --self-test
 ```
 
-### 2. PyInstaller 打包指令
+#### Useful Developer Commands
 ```powershell
-# 完整建置 v1 離線可攜版（輸出至 dist\AutoFancamStudio_v1.0.0\）
-.\.venv\Scripts\python.exe build_v1_portable.py
+# Run offline verification suites
+.\.venv\Scripts\python.exe scripts/verify.py
 
-# 或僅單獨執行 PyInstaller spec 編譯
-.\.venv\Scripts\python.exe -m PyInstaller --noconfirm --clean AutoFancamStudio.spec
+# Run full end-to-end verification (including synthetic video & FFmpeg self-test)
+.\.venv\Scripts\python.exe scripts/verify.py --full
+
+# Build license-compliant public portable release (excludes models/)
+.\.venv\Scripts\python.exe build_v1_portable.py --public-release
+
+# Force CPU-only fallback mode
+.\.venv\Scripts\python.exe main.py --force-cpu
 ```
 
 ---
 
-## v1 核心功能驗證清單
+## AI Models & Licensing
 
-- [ ] **環境與啟動**：`main.py` 正常開啟深色 GUI，無缺檔或 CUDA/ONNXRuntime 初始化崩潰。
-- [ ] **影片匯入與解碼**：支援按鈕與拖放匯入橫向影片（含 VFR / 旋轉 metadata），時間軸與預覽可流暢拖曳與空白鍵播放。
-- [ ] **多影格目標鎖定**：`TargetPickerDialog` 可正常抽幀、框選人物建立 `IdentityBank` 並執行背景追蹤。
-- [ ] **抗遮擋追蹤與重鎖**：追蹤完成後時間軸正確標示紅色遮擋警示（`Prev/Next Issue`），並可透過 `Re-Lock` 修復區段。
-- [ ] **即時構圖與預覽輔助**：縮放、旋轉（-15°~+15°）、頭頂留白、One-Euro 平滑與死區無黑角，三分線/安全框/前後對比正常。
-- [ ] **調色與白平衡滴管**：白平衡滴管從未調色畫面正確取樣（過曝 >245 跳出提示），各調色滑桿與預覽/匯出結果一致。
-- [ ] **浮水印與 JSON 預設**：PNG Logo / 文字浮水印支援縮放、透明度、四角對齊與畫布拖曳；Save/Load Preset 正常還原全部參數。
-- [ ] **高畫質匯出與自測**：匯出（H.265 NVENC 或 libx265 後備 / ProRes）具進度與 ETA，保留原音軌與色彩資訊；`test_pipeline.py --self-test` 全數通過。
+- **Source Code**: Licensed under the **GNU Affero General Public License v3.0 (GNU AGPL-3.0)** — see [LICENSE](LICENSE).
+- **Third-Party Libraries & Models**: See [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) for complete notices covering Ultralytics YOLO (AGPL-3.0), FFmpeg (GPL), PySide6 (LGPL-3.0), PyTorch/TorchVision (BSD-3-Clause), OpenCV (Apache-2.0), PyAV (BSD-3-Clause), and ONNX Runtime (MIT).
+- **InsightFace `buffalo_l` Notice**: The pretrained InsightFace models (`det_10g.onnx`, `w600k_r50.onnx`) are licensed by InsightFace **strictly for non-commercial research purposes**. They are never stored in this repository or bundled in public release packages; end-users download them directly from official InsightFace releases after explicit confirmation in the first-launch setup dialog.
+
+---
+
+## Support the Project
+
+AutoFancam Studio is built and maintained independently by **[@maplensakura](https://x.com/maplensakura)**.  
+If this tool saves you hours editing concert fancams, consider supporting development:
+
+[![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-maplensakura-FFDD00?style=for-the-badge&logo=buy-me-a-coffee&logoColor=000000)](https://buymeacoffee.com/maplensakura)
+
+---
+
+## 繁體中文簡介
+
+**AutoFancam Studio v3.0.0** 是一款專為 Windows 打造的本機端 AI 自動直拍（Fancam）製作工作站，將 4K60／10-bit 橫向舞台錄影自動轉化為穩定流暢的直式或自訂比例影片，無需上傳雲端即可在本機完成剪輯、追蹤、調色、浮水印與高畫質匯出。
+
+### 核心亮點
+- **126 fps 2K60 GPU 極速匯出與智慧推薦**：支援 H.264 / H.265（8-bit 及 10-bit `main10`）、ProRes 422、DNxHR 與 AV1；自動依原片位深推薦 2K H.264（8-bit 社群通用）或 H.265 10-bit（防止舞台燈光色帶），保留色彩中繼資料並支援無損音訊直通（`-c:a copy`）。
+- **3× 超實時 4K60 雙鎖定 AI 追蹤與防 LED 誤鎖**：整合 YOLO11n、ArcFace 人臉辨識與 MobileNetV3 外觀 Re-ID，內建 **Anti-LED 大螢幕防誤鎖保護**，並支援單格重抽與真正前向重追蹤修復（Quick Re-Lock）。
+- **Timeline Pro 音訊聲浪剪輯與智能分段**：提供 1×–20× DaVinci 風格時間軸縮放平移、背景聲浪圖、段落邊界拖拉微調、Smart Cut 長離場剪輯建議、4 種實時轉場及合併／批次獨立匯出。
+- **DaVinci 等級調色示波器與統一 33³ 3D LUT**：具備 RGB 直方圖、Rec.709 矢量示波器、臉部局部 Skin ROI、7 向量分色、`.cube` 3D LUT 與獨立調色預設集，確保預覽與匯出色彩一致。
+- **6 步互動聚光燈教學與四語介面**：首次啟動自動偵測系統語系，支援繁體中文、English、日本語與 한국어即時切換；內建 720p 流暢預覽代理、60 步全域復原／重做、腳架式防震鎖定與動態 Auto Zoom。
+
+### 快速開始
+1. **免安裝公開版（推薦）**：前往 Releases 下載 `AutoFancamStudio_v3.0.0_Public.zip`，**完整解壓縮**後執行 `AutoFancamStudio.exe`。首次啟動時內建下載視窗將引導您從官方上游直接下載必要 AI 模型至 `models/` 資料夾。
+2. **源碼執行**：建立 Python 虛擬環境、安裝對應 CUDA 版本 PyTorch 與 `requirements.txt` 後，執行 `.\.venv\Scripts\python.exe main.py`。
+
+### 授權與聲明
+本專案採用 **GNU AGPL-3.0** 開源授權；InsightFace `buffalo_l` 預訓練模型僅限非商業研究用途，不隨公開版本打包。詳見 [LICENSE](LICENSE) 與 [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md)。
