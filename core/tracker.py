@@ -526,6 +526,9 @@ class TrackerConfig:
     led_face_scale_jump_ratio: float = 1.48
     led_face_area_jump_ratio: float = 2.15
     led_teleport_hold_sec: float = 1.2
+    impostor_recheck_sec: float = 0.25
+    impostor_recheck_max_sec: float = 0.60
+    led_tracklet_quarantine_sec: float = 2.5
     verbose: bool = True
 
 
@@ -901,6 +904,9 @@ class _Tracklet:
     is_target_confirmed: bool = False
     is_impostor_confirmed: bool = False
     distant_reacquire_streak: int = 0
+    last_face_check_pts: float = -1e9
+    led_veto_hits: int = 0
+    led_last_veto_pts: float = -1e9
 
 
 class _TrackletManager:
@@ -1350,12 +1356,39 @@ class DualLockTracker:
                 t_f = time.perf_counter()
                 for idx in run_list:
                     checked_face_indices.add(idx)
+                    tracklets[det_tids[idx]].last_face_check_pts = current_pts
                     raw_faces[idx] = _extract_face_detail(idx)
                 if timing is not None:
                     timing.face_sec += time.perf_counter() - t_f
                     timing.face_crops_run += len(run_list)
                     if count_frame:
                         timing.face_frames_run += 1
+
+            def _is_led_quarantined(idx: int) -> bool:
+                tr_q = tracklets[det_tids[idx]]
+                return bool(
+                    cfg.led_guard_enabled
+                    and det_tids[idx] != active_target_tid
+                    and tr_q.led_veto_hits > 0
+                    and abs(current_pts - tr_q.led_last_veto_pts)
+                    <= cfg.led_tracklet_quarantine_sec
+                )
+
+            def _impostor_due_for_recheck(
+                idx: int, immediate_if_plausible: bool = False
+            ) -> bool:
+                if _is_led_quarantined(idx):
+                    return False
+                plausible_body = body_sims[idx] >= (cfg.body_lock_threshold - 0.08)
+                if immediate_if_plausible and plausible_body:
+                    return True
+                dt_since = abs(current_pts - tracklets[det_tids[idx]].last_face_check_pts)
+                cooldown = (
+                    cfg.impostor_recheck_sec
+                    if plausible_body
+                    else cfg.impostor_recheck_max_sec
+                )
+                return dt_since >= cooldown
 
             def _eval_face_entry(idx: int) -> tuple[bool, float, bool, bool]:
                 entry = raw_faces[idx]
@@ -1381,7 +1414,12 @@ class DualLockTracker:
                     rem = [
                         j
                         for j in range(len(proxy_dets))
-                        if j != active_det_idx and not tracklets[det_tids[j]].is_impostor_confirmed
+                        if j != active_det_idx
+                        and not _is_led_quarantined(j)
+                        and (
+                            not tracklets[det_tids[j]].is_impostor_confirmed
+                            or _impostor_due_for_recheck(j, immediate_if_plausible=True)
+                        )
                     ]
                     if rem:
                         _run_face_on(rem, count_frame=False)
@@ -1411,7 +1449,10 @@ class DualLockTracker:
                         continue
                     if _bbox_iou(tbox, odet.bbox) > cfg.face_crowd_iou_threshold:
                         candidate_indices.append(j)
-                    elif not tracklets[det_tids[j]].is_impostor_confirmed:
+                    elif (
+                        not tracklets[det_tids[j]].is_impostor_confirmed
+                        and not _is_led_quarantined(j)
+                    ):
                         ocx, ocy = _bbox_center(odet.bbox)
                         if math.hypot(ocx - lcx, ocy - lcy) <= gate_px:
                             candidate_indices.append(j)
@@ -1435,19 +1476,33 @@ class DualLockTracker:
                         j
                         for j in range(len(proxy_dets))
                         if j not in checked_face_indices
-                        and not tracklets[det_tids[j]].is_impostor_confirmed
+                        and not _is_led_quarantined(j)
+                        and (
+                            not tracklets[det_tids[j]].is_impostor_confirmed
+                            or _impostor_due_for_recheck(j, immediate_if_plausible=True)
+                        )
                     ]
                     if rem:
                         _run_face_on(rem, count_frame=False)
                         raw_faces = self._deduplicate_frame_faces(proxy_dets, raw_faces)  # type: ignore[assignment]
             else:
-                # Case C: Target lost or unconfirmed -> check all non-impostor detections
-                non_imp = [
+                # Case C: Target lost or unconfirmed -> check non-impostor + cooldown-eligible impostors
+                indices = [
                     i
                     for i in range(len(proxy_dets))
-                    if not tracklets[det_tids[i]].is_impostor_confirmed
+                    if (
+                        not tracklets[det_tids[i]].is_impostor_confirmed
+                        and not _is_led_quarantined(i)
+                    )
+                    or (
+                        tracklets[det_tids[i]].is_impostor_confirmed
+                        and _impostor_due_for_recheck(i, immediate_if_plausible=False)
+                    )
                 ]
-                indices = non_imp if non_imp else list(range(len(proxy_dets)))
+                if not indices:
+                    indices = [
+                        i for i in range(len(proxy_dets)) if not _is_led_quarantined(i)
+                    ] or list(range(len(proxy_dets)))
                 _run_face_on(indices, count_frame=True)
                 if len(indices) > 1:
                     raw_faces = self._deduplicate_frame_faces(proxy_dets, raw_faces)  # type: ignore[assignment]
@@ -1535,6 +1590,66 @@ class DualLockTracker:
                 elif active_tr.is_impostor_confirmed:
                     local_impostor_vetoed = True
 
+        # Pre-compute whether the active confirmed target is currently healthy so confirmed
+        # impostor tracklets cannot hijack it via strong_override during brief head turns.
+        active_is_healthy = False
+        if (
+            active_det_idx is not None
+            and active_tr is not None
+            and active_tr.is_target_confirmed
+            and not active_tr.is_impostor_confirmed
+            and not local_impostor_vetoed
+            and last_confident_bbox is not None
+        ):
+            act_box_h = full_dets[active_det_idx].bbox
+            act_iou_h = _bbox_iou(act_box_h, last_confident_bbox)
+            act_bsim_h = body_sims[active_det_idx]
+            if online_body_gallery:
+                act_bf_h = body_feats[active_det_idx]
+                act_overlaps_h = any(
+                    j != active_det_idx
+                    and _bbox_iou(act_box_h, full_dets[j].bbox) > cfg.face_crowd_iou_threshold
+                    for j in range(len(full_dets))
+                )
+                act_osims_h = sorted(
+                    (
+                        AppearanceReIDExtractor.compute_similarity(act_bf_h, ref)
+                        for ref in online_body_gallery
+                        if ref.deep_embedding.shape == act_bf_h.deep_embedding.shape
+                    ),
+                    reverse=True,
+                )
+                if act_osims_h:
+                    k_on_h = min(3, len(act_osims_h))
+                    act_online_h = sum(act_osims_h[:k_on_h]) / float(k_on_h)
+                    if not act_overlaps_h:
+                        act_bsim_h = max(
+                            act_bsim_h, 0.85 * act_online_h + 0.15 * act_bsim_h
+                        )
+                    else:
+                        act_bsim_h = max(
+                            act_bsim_h, 0.65 * act_online_h + 0.35 * act_bsim_h
+                        )
+            act_face_vetoed_now = False
+            act_face_h = raw_faces[active_det_idx]
+            if act_face_h is not None:
+                femb_h, _, is_frontal_h = act_face_h
+                fsim_h = identity_bank.match_face(femb_h)
+                nsim_h = identity_bank.match_negative_face(femb_h)
+                neg_h = bool(
+                    identity_bank.negative_face_embeddings
+                    and nsim_h >= 0.42
+                    and nsim_h > (fsim_h + 0.08)
+                )
+                act_face_vetoed_now = neg_h or (
+                    is_frontal_h and fsim_h < cfg.face_reject_threshold
+                )
+            active_is_healthy = (
+                (not act_face_vetoed_now)
+                and (act_iou_h >= 0.35)
+                and (act_bsim_h >= cfg.body_lock_threshold)
+            )
+
         passed_distant_tids: set[int] = set()
         distant_pending_count = 0
 
@@ -1574,6 +1689,33 @@ class DualLockTracker:
                 gate_px = min(0.25 * src_w, max(1.1 * last_bw, 0.16 * src_w) * min(1.8, 1.0 + dt_gap))
                 within_gate = dist_from_last <= gate_px
 
+            dt_gap_abs = (
+                abs(current_pts - last_confident_pts)
+                if last_confident_pts is not None
+                else 0.0
+            )
+            # Stateful LED quarantine: remember non-active tracklets previously vetoed by Guard A/A2
+            if (
+                cfg.led_guard_enabled
+                and causal_spatial_valid
+                and tid != active_target_tid
+                and tr.led_veto_hits > 0
+                and abs(current_pts - tr.led_last_veto_pts) <= cfg.led_tracklet_quarantine_sec
+                and dt_gap_abs <= cfg.led_tracklet_quarantine_sec
+                and (iou_with_last < 0.35 or not within_gate)
+            ):
+                vetoed_count += 1
+                continue
+
+            # Healthy Active Continuity Guard: evaluated AFTER Guard A/A2 so giant LED boxes
+            # still get recorded in led_veto_hits / led_last_veto_pts while the active target is healthy.
+            blocked_by_healthy_active = bool(
+                cfg.led_guard_enabled
+                and active_is_healthy
+                and tid != active_target_tid
+                and iou_with_last < 0.25
+            )
+
             # Anti-LED Jumbotron Guard A & C (must run BEFORE confirming tracklet identity!)
             scale_jump_penalty = 0.0
             disallow_face_lock_led = False
@@ -1584,6 +1726,9 @@ class DualLockTracker:
                 )
                 if is_scale_jump:
                     if iou_with_last < 0.30:
+                        if tid != active_target_tid:
+                            tr.led_veto_hits += 1
+                            tr.led_last_veto_pts = current_pts
                         vetoed_count += 1
                         continue
                     disallow_face_lock_led = True
@@ -1710,10 +1855,16 @@ class DualLockTracker:
                     )
                     if is_face_scale_jump:
                         if (iou_with_last < 0.35) or (not within_gate):
+                            if tid != active_target_tid:
+                                tr.led_veto_hits += 1
+                                tr.led_last_veto_pts = current_pts
                             vetoed_count += 1
                             continue
                         disallow_face_lock_led = True
                         scale_jump_penalty = max(scale_jump_penalty, 2.0)
+
+                if blocked_by_healthy_active:
+                    continue
 
                 face_sim = identity_bank.match_face(femb)
                 neg_face_sim = identity_bank.match_negative_face(femb)
@@ -1724,8 +1875,10 @@ class DualLockTracker:
                     and neg_face_sim >= 0.42
                     and neg_face_sim > (face_sim + 0.08)
                 )
+                allow_impostor_override = not (active_is_healthy and tid != active_target_tid)
                 strong_override_cur = bool(
-                    face_sim >= (cfg.face_lock_threshold + 0.08)
+                    allow_impostor_override
+                    and face_sim >= (cfg.face_lock_threshold + 0.08)
                     and not neg_beats_pos
                     and not disallow_face_lock_led
                 )
@@ -1778,6 +1931,9 @@ class DualLockTracker:
                     # Unreliable profile or mid-range face score -> do not count as consecutive impostor hit
                     tr.consecutive_impostor_hits = 0
 
+            if blocked_by_healthy_active:
+                continue
+
             # Hard Veto 1: profile-safe face mismatch / negative-face veto
             neg_veto = bool(face_checked and neg_beats_pos)
             if face_checked:
@@ -1801,8 +1957,10 @@ class DualLockTracker:
                     continue
 
             # Hard Veto 2: remembered impostor tracklet (unless overridden by very strong face lock)
+            allow_impostor_override = not (active_is_healthy and tid != active_target_tid)
             strong_override = (
-                face_checked
+                allow_impostor_override
+                and face_checked
                 and face_sim >= (cfg.face_lock_threshold + 0.08)
                 and not neg_veto
                 and not disallow_face_lock_led
