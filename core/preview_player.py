@@ -18,9 +18,10 @@ from .env_check import find_ffmpeg
 from .paths import get_preview_proxy_dir, subprocess_no_window_kwargs
 from .video_io import VideoFrameData, VideoMetadata, VideoReader, compute_proxy_size
 
-# Cache the fastest working decode backend per (path, proxy_w, proxy_h)
+# Bounded LRU cache of the fastest working decode backend per (path, proxy_w, proxy_h)
 # so resume/replay skips re-probing (e.g. 10-bit HEVC unsupported by scale_cuda).
-_WORKING_DECODE_MODE: dict[tuple[str, int, int], str] = {}
+_MAX_DECODE_MODE_CACHE = 32
+_WORKING_DECODE_MODE: collections.OrderedDict[tuple[str, int, int], str] = collections.OrderedDict()
 _MODE_CACHE_LOCK = threading.Lock()
 
 
@@ -31,13 +32,21 @@ def clear_decode_mode_cache() -> None:
 
 
 def get_cached_decode_mode(path: str, pw: int, ph: int) -> str | None:
+    key = (str(path), int(pw), int(ph))
     with _MODE_CACHE_LOCK:
-        return _WORKING_DECODE_MODE.get((str(path), int(pw), int(ph)))
+        val = _WORKING_DECODE_MODE.get(key)
+        if val is not None:
+            _WORKING_DECODE_MODE.move_to_end(key)
+        return val
 
 
 def _set_cached_decode_mode(path: str, pw: int, ph: int, mode: str) -> None:
+    key = (str(path), int(pw), int(ph))
     with _MODE_CACHE_LOCK:
-        _WORKING_DECODE_MODE[(str(path), int(pw), int(ph))] = mode
+        _WORKING_DECODE_MODE[key] = mode
+        _WORKING_DECODE_MODE.move_to_end(key)
+        while len(_WORKING_DECODE_MODE) > _MAX_DECODE_MODE_CACHE:
+            _WORKING_DECODE_MODE.popitem(last=False)
 
 
 class PlaybackClock:

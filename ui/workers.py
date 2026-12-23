@@ -13,6 +13,7 @@ from PySide6.QtCore import QThread, Signal
 from core.color_grade import ColorGradeParams
 from core.env_check import probe_export_capabilities
 from core.exporter import BatchExportResult, ExportConfig, ExportResult, VideoExporter
+from core.paths import release_cuda_cache
 from core.preview_player import generate_preview_proxy
 from core.segments import ExportMode, SegmentPlan
 from core.reid import AppearanceReIDExtractor
@@ -103,6 +104,8 @@ class TrackingWorker(QThread):
         selections: Sequence[tuple[int, int]],  # (sample_index, det_id)
         tracker_config: TrackerConfig,
         detector: YOLOPersonDetector | None = None,
+        reid_extractor: AppearanceReIDExtractor | None = None,
+        face_extractor: FaceEmbeddingExtractor | None = None,
         enable_face: bool = True,
         keep_ranges: Sequence[tuple[float, float]] | None = None,
         parent=None,
@@ -113,6 +116,8 @@ class TrackingWorker(QThread):
         self.selections = list(selections)
         self.tracker_config = tracker_config
         self.detector = detector
+        self.reid_extractor = reid_extractor
+        self.face_extractor = face_extractor
         self.enable_face = enable_face
         self.keep_ranges = list(keep_ranges) if keep_ranges else None
         self._cancel_event = threading.Event()
@@ -122,19 +127,25 @@ class TrackingWorker(QThread):
 
     def run(self) -> None:
         try:
-            self.status.emit("Loading Appearance Re-ID model...")
-            reid = AppearanceReIDExtractor(
-                device=self.tracker_config.device,
-                use_fp16=self.tracker_config.use_fp16,
-            )
+            reid = self.reid_extractor
+            if reid is None:
+                self.status.emit("Loading Appearance Re-ID model...")
+                reid = AppearanceReIDExtractor(
+                    device=self.tracker_config.device,
+                    use_fp16=self.tracker_config.use_fp16,
+                )
+            self.reid_extractor = reid
 
             face_ext: FaceEmbeddingExtractor | None = None
             if self.enable_face:
-                self.status.emit("Loading InsightFace ArcFace model...")
-                face_ext = FaceEmbeddingExtractor(
-                    device=self.tracker_config.face_device,
-                    verbose=self.tracker_config.verbose,
-                )
+                face_ext = self.face_extractor
+                if face_ext is None:
+                    self.status.emit("Loading InsightFace ArcFace model...")
+                    face_ext = FaceEmbeddingExtractor(
+                        device=self.tracker_config.face_device,
+                        verbose=self.tracker_config.verbose,
+                    )
+                self.face_extractor = face_ext
 
             self.status.emit("Building multi-angle target IdentityBank...")
             bank = IdentityBank()
@@ -163,6 +174,7 @@ class TrackingWorker(QThread):
                 device=self.tracker_config.device,
                 use_fp16=self.tracker_config.use_fp16,
             )
+            self.detector = det
             tracker = DualLockTracker(
                 config=self.tracker_config,
                 detector=det,
@@ -201,6 +213,8 @@ class TrackingWorker(QThread):
             self.cancelled.emit()
         except Exception as exc:
             self.failed.emit(str(exc))
+        finally:
+            release_cuda_cache()
 
 
 class ExportWorker(QThread):
@@ -240,6 +254,7 @@ class ExportWorker(QThread):
 
     def run(self) -> None:
         try:
+            release_cuda_cache()
             exporter = VideoExporter(ffmpeg_path=self.export_config.ffmpeg_path)
             t0 = time.perf_counter()
             last_emit = t0
@@ -326,6 +341,8 @@ class ExportWorker(QThread):
             self.cancelled.emit()
         except Exception as exc:
             self.failed.emit(str(exc))
+        finally:
+            release_cuda_cache()
 
 
 class SingleFrameDetectWorker(QThread):
@@ -392,6 +409,8 @@ class RelockTrackWorker(QThread):
         frame_detections: Sequence[PersonDetection] | None = None,
         mode: str = "forward",
         detector: YOLOPersonDetector | None = None,
+        reid_extractor: AppearanceReIDExtractor | None = None,
+        face_extractor: FaceEmbeddingExtractor | None = None,
         enable_face: bool = True,
         parent=None,
     ) -> None:
@@ -408,6 +427,8 @@ class RelockTrackWorker(QThread):
         self.frame_detections = list(frame_detections) if frame_detections else None
         self.mode = str(mode or "forward")
         self.detector = detector
+        self.reid_extractor = reid_extractor
+        self.face_extractor = face_extractor
         self.enable_face = bool(enable_face)
         self._cancel_event = threading.Event()
 
@@ -417,24 +438,33 @@ class RelockTrackWorker(QThread):
     def run(self) -> None:
         try:
             cfg = self.track_result.config
-            self.status.emit("Loading Appearance Re-ID model...")
-            reid = AppearanceReIDExtractor(
-                device=cfg.device,
-                use_fp16=cfg.use_fp16,
-            )
+            reid = self.reid_extractor
+            if reid is None:
+                self.status.emit("Loading Appearance Re-ID model...")
+                reid = AppearanceReIDExtractor(
+                    device=cfg.device,
+                    use_fp16=cfg.use_fp16,
+                )
+            self.reid_extractor = reid
+
             face_ext: FaceEmbeddingExtractor | None = None
             if self.enable_face:
-                self.status.emit("Loading InsightFace ArcFace model...")
-                face_ext = FaceEmbeddingExtractor(
-                    device=cfg.face_device,
-                    verbose=cfg.verbose,
-                )
+                face_ext = self.face_extractor
+                if face_ext is None:
+                    self.status.emit("Loading InsightFace ArcFace model...")
+                    face_ext = FaceEmbeddingExtractor(
+                        device=cfg.face_device,
+                        verbose=cfg.verbose,
+                    )
+                self.face_extractor = face_ext
+
             det = self.detector or YOLOPersonDetector(
                 model_name=cfg.yolo_model,
                 conf=cfg.yolo_conf,
                 device=cfg.device,
                 use_fp16=cfg.use_fp16,
             )
+            self.detector = det
             tracker = DualLockTracker(
                 config=cfg,
                 detector=det,
@@ -475,6 +505,8 @@ class RelockTrackWorker(QThread):
             self.cancelled.emit()
         except Exception as exc:
             self.failed.emit(str(exc))
+        finally:
+            release_cuda_cache()
 
 
 class EncoderProbeWorker(QThread):

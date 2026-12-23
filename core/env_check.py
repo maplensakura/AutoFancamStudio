@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import glob
+import json
 import os
 import platform
 import shutil
@@ -11,7 +12,14 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
-from .paths import is_force_cpu, resolve_bundled_binary, subprocess_no_window_kwargs
+from .paths import (
+    get_gpu_driver_signature,
+    is_force_cpu,
+    read_hw_probe_cache,
+    resolve_bundled_binary,
+    subprocess_no_window_kwargs,
+    write_hw_probe_cache,
+)
 
 
 def _existing_file(path_str: str | os.PathLike[str] | None) -> str | None:
@@ -150,18 +158,6 @@ def _probe_nvenc_encoder_runtime(
         return False
 
 
-def _probe_nvenc_runtime(ffmpeg_path: str) -> bool:
-    return _probe_nvenc_encoder_runtime(ffmpeg_path, "hevc_nvenc")
-
-
-def _probe_h264_nvenc_runtime(ffmpeg_path: str) -> bool:
-    return _probe_nvenc_encoder_runtime(ffmpeg_path, "h264_nvenc")
-
-
-def _probe_av1_nvenc_runtime(ffmpeg_path: str) -> bool:
-    return _probe_nvenc_encoder_runtime(ffmpeg_path, "av1_nvenc")
-
-
 def ffmpeg_supports_encoder(
     ffmpeg_path: str | None,
     encoder_name: str,
@@ -189,24 +185,59 @@ def ffmpeg_supports_encoder(
     return True
 
 
+_CAPABILITY_KEYS: tuple[str, ...] = (
+    "h264_nvenc",
+    "libx264",
+    "hevc_nvenc",
+    "hevc_nvenc_10bit",
+    "libx265",
+    "libx265_10bit",
+    "prores_ks",
+    "dnxhd",
+    "av1_nvenc",
+    "libsvtav1",
+)
+_EXPORT_CAPS_MEM_CACHE: dict[str, dict[str, bool]] = {}
+
+
+def _export_caps_cache_key(exe: str, probe_hw: bool) -> str:
+    try:
+        st = Path(exe).stat()
+        exe_sig = f"{st.st_mtime_ns}:{st.st_size}"
+    except OSError:
+        exe_sig = "unknown"
+    payload = {
+        "v": 1,
+        "ffmpeg": str(Path(exe).resolve()),
+        "exe_sig": exe_sig,
+        "gpu_sig": get_gpu_driver_signature() if probe_hw else "no_hw",
+        "force_cpu": is_force_cpu(),
+        "probe_hw": bool(probe_hw),
+    }
+    return json.dumps(payload, sort_keys=True)
+
+
 def probe_export_capabilities(
     ffmpeg_path: str | None = None, probe_hw: bool = True
 ) -> dict[str, bool]:
     """Return cached runtime availability map for all Phase 2 export encoders."""
     exe = ffmpeg_path or find_ffmpeg()
     if not exe:
-        return {
-            "h264_nvenc": False,
-            "libx264": False,
-            "hevc_nvenc": False,
-            "hevc_nvenc_10bit": False,
-            "libx265": False,
-            "libx265_10bit": False,
-            "prores_ks": False,
-            "dnxhd": False,
-            "av1_nvenc": False,
-            "libsvtav1": False,
-        }
+        return {k: False for k in _CAPABILITY_KEYS}
+
+    cache_key = _export_caps_cache_key(exe, probe_hw=probe_hw)
+    mem_hit = _EXPORT_CAPS_MEM_CACHE.get(cache_key)
+    if mem_hit is not None:
+        return dict(mem_hit)
+
+    if probe_hw:
+        disk_hit = read_hw_probe_cache("export_capabilities", cache_key)
+        if isinstance(disk_hit, dict) and all(
+            isinstance(disk_hit.get(k), bool) for k in _CAPABILITY_KEYS
+        ):
+            caps_cached = {k: bool(disk_hit[k]) for k in _CAPABILITY_KEYS}
+            _EXPORT_CAPS_MEM_CACHE[cache_key] = caps_cached
+            return dict(caps_cached)
 
     hevc_nvenc_ok = ffmpeg_supports_encoder(exe, "hevc_nvenc", probe_hw=probe_hw)
     hevc_nvenc_10bit_ok = (
@@ -231,7 +262,7 @@ def probe_export_capabilities(
         else False
     )
 
-    return {
+    caps = {
         "h264_nvenc": ffmpeg_supports_encoder(exe, "h264_nvenc", probe_hw=probe_hw),
         "libx264": ffmpeg_supports_encoder(exe, "libx264", probe_hw=False),
         "hevc_nvenc": hevc_nvenc_ok,
@@ -243,6 +274,10 @@ def probe_export_capabilities(
         "av1_nvenc": ffmpeg_supports_encoder(exe, "av1_nvenc", probe_hw=probe_hw),
         "libsvtav1": ffmpeg_supports_encoder(exe, "libsvtav1", probe_hw=False),
     }
+    _EXPORT_CAPS_MEM_CACHE[cache_key] = caps
+    if probe_hw:
+        write_hw_probe_cache("export_capabilities", cache_key, caps)
+    return dict(caps)
 
 
 def _get_ffmpeg_version(ffmpeg_path: str | None) -> str | None:

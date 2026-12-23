@@ -687,19 +687,6 @@ class SegmentPlan:
                 return seg.start_sec
         return enabled[0].start_sec
 
-    def next_enabled_after(self, pts: float, eps: float = 0.02) -> VideoSegment | None:
-        """Return the next enabled segment following timestamp pts, or None at end."""
-        enabled = self.enabled_segments()
-        if not enabled:
-            return None
-        t = float(pts)
-        for i, seg in enumerate(enabled):
-            if seg.start_sec - eps <= t <= seg.end_sec + eps:
-                return enabled[i + 1] if (i + 1) < len(enabled) else None
-            if seg.start_sec > t + eps:
-                return seg
-        return None
-
     def resolve_playback_tick(
         self, pts: float, fps: float = 30.0
     ) -> tuple[str, float | None]:
@@ -731,13 +718,6 @@ class SegmentPlan:
                     return ("continue", None)
                 return ("jump", seg.start_sec)
         return ("stop", enabled[-1].end_sec)
-
-    def sample_timestamps_in_enabled(self, num_samples: int) -> list[float]:
-        """Distribute num_samples evenly across enabled segments."""
-        ranges = self.enabled_ranges()
-        if not ranges:
-            return sample_timestamps_in_ranges([(0.0, self.duration_sec)], num_samples)
-        return sample_timestamps_in_ranges(ranges, num_samples)
 
     # ------------------------------------------------------------------
     # Serialization (for 60-step Undo/Redo snapshots)

@@ -108,11 +108,6 @@ class StudioUndoManager:
             return copy.deepcopy(self._entries[self._index][0])
         return None
 
-    def current_label(self) -> str:
-        if 0 <= self._index < len(self._entries):
-            return self._entries[self._index][1]
-        return ""
-
     @staticmethod
     def needs_trajectory_recompute(
         prev_state: dict[str, Any] | None, next_state: dict[str, Any] | None

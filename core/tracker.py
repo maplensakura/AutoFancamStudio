@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import queue
 import subprocess
 import sys
 import threading
@@ -13,17 +14,19 @@ from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
-import cv2
 import numpy as np
 import onnxruntime as ort
 from scipy.ndimage import gaussian_filter1d, median_filter
 
 from .paths import (
+    get_gpu_driver_signature,
     is_force_cpu,
     is_frozen,
+    read_hw_probe_cache,
     resolve_insightface_model_dir,
     safe_cuda_available,
     subprocess_no_window_kwargs,
+    write_hw_probe_cache,
 )
 from .reid import AppearanceReIDExtractor, BodyFeature, _l2_normalize
 from .sampler import IdentityBank, PersonDetection, YOLOPersonDetector
@@ -175,6 +178,32 @@ def resolve_detect_stride(fps: float, detect_stride: int | None = None) -> int:
     return 1
 
 
+def _ort_probe_disk_key(model_arg: str, det_size: tuple[int, int]) -> str:
+    torch_mod = sys.modules.get("torch")
+    torch_ver = getattr(torch_mod, "__version__", "") if torch_mod is not None else ""
+    torch_cuda = getattr(getattr(torch_mod, "version", None), "cuda", "") if torch_mod is not None else ""
+    model_mtime = 0
+    try:
+        mp = Path(model_arg)
+        if mp.is_dir():
+            model_mtime = max((f.stat().st_mtime_ns for f in mp.glob("*.onnx")), default=0)
+    except OSError:
+        model_mtime = 0
+    payload = {
+        "v": 1,
+        "model": model_arg,
+        "model_mtime": model_mtime,
+        "det_size": [int(det_size[0]), int(det_size[1])],
+        "gpu_sig": get_gpu_driver_signature(),
+        "ort_ver": str(getattr(ort, "__version__", "")),
+        "torch_ver": str(torch_ver),
+        "torch_cuda": str(torch_cuda),
+        "py": sys.version.split()[0],
+        "frozen": is_frozen(),
+    }
+    return json.dumps(payload, sort_keys=True)
+
+
 def _probe_ort_cuda_safe(
     model_name: str = "buffalo_l",
     det_size: tuple[int, int] = (320, 320),
@@ -190,6 +219,17 @@ def _probe_ort_cuda_safe(
     cache_key = (model_arg, det_size)
     if cache_key in _CUDA_PROBE_CACHE:
         return _CUDA_PROBE_CACHE[cache_key]
+
+    disk_key = _ort_probe_disk_key(model_arg, det_size)
+    disk_hit = read_hw_probe_cache("ort_cuda_probe", disk_key)
+    if isinstance(disk_hit, bool):
+        _CUDA_PROBE_CACHE[cache_key] = disk_hit
+        if verbose:
+            print(
+                f"[Model] InsightFace CUDA probe loaded from disk cache (ok={disk_hit}).",
+                flush=True,
+            )
+        return disk_hit
 
     effective_timeout = float(timeout_sec) if timeout_sec is not None else (60.0 if is_frozen() else 30.0)
     t0 = time.perf_counter()
@@ -235,6 +275,7 @@ def _probe_ort_cuda_safe(
         ok = proc.returncode == 0
         if ok:
             _CUDA_PROBE_CACHE[cache_key] = True
+            write_hw_probe_cache("ort_cuda_probe", disk_key, True)
             if verbose:
                 print(
                     f"[Model] InsightFace CUDA probe passed in {elapsed:.2f}s.",
@@ -242,6 +283,7 @@ def _probe_ort_cuda_safe(
                 )
         else:
             _CUDA_PROBE_CACHE[cache_key] = False
+            write_hw_probe_cache("ort_cuda_probe", disk_key, False)
             err_tail = (proc.stderr or proc.stdout or "").strip().splitlines()
             snippet = f" ({err_tail[-1][:200]})" if err_tail else ""
             if verbose:
@@ -347,6 +389,14 @@ class FaceEmbeddingExtractor:
 
         self.module_providers = self._collect_module_providers()
         self.active_providers = session_provs
+        self._det_model = getattr(self._app, "det_model", None)
+        self._rec_model = getattr(self._app, "models", {}).get("recognition")
+        try:
+            from insightface.utils import face_align as _fa
+
+            self._face_align = _fa
+        except Exception:
+            self._face_align = None
         if verbose:
             print(
                 f"[Model] InsightFace ready ({self.device_summary}, modules={self.module_providers}).",
@@ -384,41 +434,159 @@ class FaceEmbeddingExtractor:
             return next(iter(active))
         return ", ".join(f"{k}:{v[0]}" for k, v in self.module_providers.items() if v)
 
-    def extract_in_person_crop_detailed(
+    def extract_in_person_crops_batch(
+        self, frame_bgr: np.ndarray, person_bboxes: Sequence[Sequence[float]]
+    ) -> list[tuple[np.ndarray, tuple[float, float, float, float], bool] | None]:
+        """Detect best face in each person crop, then run a SINGLE batched ArcFace get_feat() call."""
+        n = len(person_bboxes)
+        if n == 0:
+            return []
+
+        det_model = getattr(self, "_det_model", None)
+        rec_model = getattr(self, "_rec_model", None)
+        face_align_mod = getattr(self, "_face_align", None)
+        if det_model is None or rec_model is None or face_align_mod is None:
+            return [self._extract_single_fallback(frame_bgr, pb) for pb in person_bboxes]
+
+        h_img, w_img = frame_bgr.shape[:2]
+        img_size = int(rec_model.input_size[0])
+        results: list[tuple[np.ndarray, tuple[float, float, float, float], bool] | None] = [
+            None
+        ] * n
+        aligned_imgs: list[np.ndarray] = []
+        pending_meta: list[tuple[int, tuple[float, float, float, float], bool]] = []
+
+        for idx, person_bbox in enumerate(person_bboxes):
+            x1, y1, x2, y2 = [float(v) for v in person_bbox[:4]]
+            bw = max(1.0, x2 - x1)
+            bh = max(1.0, y2 - y1)
+
+            # Tight head/shoulder crop prevents stealing adjacent dancers' faces
+            pad_x = bw * 0.04
+            cx1 = max(0, int(math.floor(x1 - pad_x)))
+            cy1 = max(0, int(math.floor(y1 - bh * 0.05)))
+            cx2 = min(w_img, int(math.ceil(x2 + pad_x)))
+            cy2 = min(h_img, int(math.ceil(y1 + bh * 0.48)))
+
+            if cx2 - cx1 < 24 or cy2 - cy1 < 24:
+                continue
+
+            crop = frame_bgr[cy1:cy2, cx1:cx2]
+            try:
+                bboxes, kpss = det_model.detect(crop, max_num=0, metric="default")
+            except Exception:
+                continue
+
+            if bboxes is None or bboxes.shape[0] == 0:
+                continue
+
+            # Select best geometrically valid face BEFORE running ArcFace (eliminates wasted rec calls!)
+            person_cx = 0.5 * (x1 + x2)
+            expected_fy = y1 + 0.14 * bh
+            best_i = -1
+            best_box: tuple[float, float, float, float] | None = None
+            best_score = -1e9
+
+            for fi in range(bboxes.shape[0]):
+                lfx1, lfy1, lfx2, lfy2 = (
+                    float(bboxes[fi, 0]),
+                    float(bboxes[fi, 1]),
+                    float(bboxes[fi, 2]),
+                    float(bboxes[fi, 3]),
+                )
+                fx1, fy1, fx2, fy2 = lfx1 + cx1, lfy1 + cy1, lfx2 + cx1, lfy2 + cy1
+                fw = max(0.0, fx2 - fx1)
+                fh = max(0.0, fy2 - fy1)
+                fcx = 0.5 * (fx1 + fx2)
+                fcy = 0.5 * (fy1 + fy2)
+
+                if fcx < x1 or fcx > x2 or fcy < (y1 - 0.05 * bh) or fcy > (y1 + 0.48 * bh):
+                    continue
+                width_ratio = fw / bw
+                if width_ratio < 0.08 or width_ratio > 0.85:
+                    continue
+
+                area = fw * fh
+                center_penalty = abs(fcx - person_cx) * 2.0 + abs(fcy - expected_fy) * 1.0
+                score = area - center_penalty
+                if score > best_score:
+                    best_score = score
+                    best_i = fi
+                    best_box = (fx1, fy1, fx2, fy2)
+
+            if best_i < 0 or best_box is None:
+                continue
+
+            kps = kpss[best_i] if kpss is not None else None
+            if kps is None:
+                continue
+
+            try:
+                aimg = face_align_mod.norm_crop(crop, landmark=kps, image_size=img_size)
+            except Exception:
+                continue
+
+            det_score = float(bboxes[best_i, 4])
+            fw = max(1.0, best_box[2] - best_box[0])
+            if len(kps) >= 3:
+                eye_dist = abs(float(kps[1][0]) - float(kps[0][0]))
+                eye_ratio = eye_dist / fw
+                min_ex = min(float(kps[0][0]), float(kps[1][0]))
+                max_ex = max(float(kps[0][0]), float(kps[1][0]))
+                nose_x = float(kps[2][0])
+                nose_ok = (min_ex - 0.15 * fw) <= nose_x <= (max_ex + 0.15 * fw)
+                is_frontal_reliable = (det_score >= 0.60) and (eye_ratio >= 0.22) and nose_ok
+            else:
+                is_frontal_reliable = det_score >= 0.65
+
+            aligned_imgs.append(aimg)
+            pending_meta.append((idx, best_box, bool(is_frontal_reliable)))
+
+        if aligned_imgs:
+            try:
+                feats = rec_model.get_feat(aligned_imgs)
+                for pos, (idx, best_box, is_frontal) in enumerate(pending_meta):
+                    emb = _l2_normalize(np.asarray(feats[pos], dtype=np.float32).ravel())
+                    results[idx] = (emb, best_box, is_frontal)
+            except Exception:
+                # Fallback to per-crop recognition if batched dynamic shape fails
+                for pos, (idx, best_box, is_frontal) in enumerate(pending_meta):
+                    try:
+                        feat = rec_model.get_feat(aligned_imgs[pos])
+                        emb = _l2_normalize(np.asarray(feat, dtype=np.float32).ravel())
+                        results[idx] = (emb, best_box, is_frontal)
+                    except Exception:
+                        continue
+
+        return results
+
+    def _extract_single_fallback(
         self, frame_bgr: np.ndarray, person_bbox: Sequence[float]
     ) -> tuple[np.ndarray, tuple[float, float, float, float], bool] | None:
-        """Detect face in upper head/shoulders, returning (emb, face_bbox, is_frontal_reliable)."""
+        """Fallback path using FaceAnalysis.get() when internal det/rec models are unavailable."""
         h_img, w_img = frame_bgr.shape[:2]
         x1, y1, x2, y2 = [float(v) for v in person_bbox[:4]]
         bw = max(1.0, x2 - x1)
         bh = max(1.0, y2 - y1)
-
-        # Tight head/shoulder crop prevents stealing adjacent dancers' faces
         pad_x = bw * 0.04
         cx1 = max(0, int(math.floor(x1 - pad_x)))
         cy1 = max(0, int(math.floor(y1 - bh * 0.05)))
         cx2 = min(w_img, int(math.ceil(x2 + pad_x)))
         cy2 = min(h_img, int(math.ceil(y1 + bh * 0.48)))
-
         if cx2 - cx1 < 24 or cy2 - cy1 < 24:
             return None
-
         crop = frame_bgr[cy1:cy2, cx1:cx2]
         try:
             faces = self._app.get(crop)
         except Exception:
             return None
-
         if not faces:
             return None
-
-        # Choose largest/most centered face that legitimately belongs to this person
         person_cx = 0.5 * (x1 + x2)
         expected_fy = y1 + 0.14 * bh
         best_face = None
         best_box: tuple[float, float, float, float] | None = None
         best_score = -1e9
-
         for face in faces:
             if (
                 getattr(face, "normed_embedding", None) is None
@@ -431,14 +599,11 @@ class FaceEmbeddingExtractor:
             fh = max(0.0, fy2 - fy1)
             fcx = 0.5 * (fx1 + fx2)
             fcy = 0.5 * (fy1 + fy2)
-
-            # Reject faces outside person horizontal span or disproportionate size
             if fcx < x1 or fcx > x2 or fcy < (y1 - 0.05 * bh) or fcy > (y1 + 0.48 * bh):
                 continue
             width_ratio = fw / bw
             if width_ratio < 0.08 or width_ratio > 0.85:
                 continue
-
             area = fw * fh
             center_penalty = abs(fcx - person_cx) * 2.0 + abs(fcy - expected_fy) * 1.0
             score = area - center_penalty
@@ -446,16 +611,13 @@ class FaceEmbeddingExtractor:
                 best_score = score
                 best_face = face
                 best_box = (fx1, fy1, fx2, fy2)
-
         if best_face is None or best_box is None:
             return None
-
         emb = getattr(best_face, "normed_embedding", None)
         if emb is None:
             emb = getattr(best_face, "embedding", None)
         if emb is None:
             return None
-
         det_score = float(getattr(best_face, "det_score", 1.0))
         fw = max(1.0, best_box[2] - best_box[0])
         kps = getattr(best_face, "kps", None)
@@ -469,8 +631,13 @@ class FaceEmbeddingExtractor:
             is_frontal_reliable = (det_score >= 0.60) and (eye_ratio >= 0.22) and nose_ok
         else:
             is_frontal_reliable = det_score >= 0.65
-
         return _l2_normalize(np.asarray(emb, dtype=np.float32)), best_box, bool(is_frontal_reliable)
+
+    def extract_in_person_crop_detailed(
+        self, frame_bgr: np.ndarray, person_bbox: Sequence[float]
+    ) -> tuple[np.ndarray, tuple[float, float, float, float], bool] | None:
+        """Detect face in upper head/shoulders, returning (emb, face_bbox, is_frontal_reliable)."""
+        return self.extract_in_person_crops_batch(frame_bgr, [person_bbox])[0]
 
     def extract_in_person_crop_with_box(
         self, frame_bgr: np.ndarray, person_bbox: Sequence[float]
@@ -509,7 +676,7 @@ class TrackerConfig:
     face_device: str = "auto"
     use_hw_decode: bool = True
     use_fp16: bool = True
-    batch_size: int = 8
+    batch_size: int = 16
     face_check_interval: int = 18
     face_skip_body_threshold: float = 0.70
     face_skip_iou_threshold: float = 0.40
@@ -1347,6 +1514,8 @@ class DualLockTracker:
                     return None
                 return (res_w[0], res_w[1], True)
 
+            has_batch_face = hasattr(face_ext, "extract_in_person_crops_batch")
+
             def _run_face_on(indices: Sequence[int], count_frame: bool) -> None:
                 run_list = [idx for idx in indices if idx not in checked_face_indices]
                 if not run_list:
@@ -1357,7 +1526,15 @@ class DualLockTracker:
                 for idx in run_list:
                     checked_face_indices.add(idx)
                     tracklets[det_tids[idx]].last_face_check_pts = current_pts
-                    raw_faces[idx] = _extract_face_detail(idx)
+                if has_batch_face:
+                    batch_res = face_ext.extract_in_person_crops_batch(
+                        proxy_bgr, [proxy_dets[idx].bbox for idx in run_list]
+                    )
+                    for idx, fres in zip(run_list, batch_res):
+                        raw_faces[idx] = fres
+                else:
+                    for idx in run_list:
+                        raw_faces[idx] = _extract_face_detail(idx)
                 if timing is not None:
                     timing.face_sec += time.perf_counter() - t_f
                     timing.face_crops_run += len(run_list)
@@ -2272,6 +2449,144 @@ class DualLockTracker:
                         frames[k].state = "occluded"
                         occ_reasons[k] = occ_reasons[next_idx] or "occlusion"
 
+    def _iter_detected_batches(
+        self,
+        reader: FFmpegProxyReader,
+        batch_size: int,
+        yolo_conf: float,
+        timing: TrackingTiming,
+        cancel_event: threading.Event | None,
+        verbose: bool,
+        on_first_frame: Callable[[], None] | None = None,
+    ):
+        """Producer/consumer async queue overlapping Batch N+1 (Decode+YOLO+ReID) with Batch N scoring."""
+        batch_q: queue.Queue = queue.Queue(maxsize=2)
+        stop_ev = threading.Event()
+        prod_err: list[BaseException] = []
+
+        def _q_put(item: object) -> bool:
+            while not stop_ev.is_set():
+                if cancel_event is not None and cancel_event.is_set():
+                    stop_ev.set()
+                    return False
+                try:
+                    batch_q.put(item, timeout=0.1)
+                    return True
+                except queue.Full:
+                    continue
+            return False
+
+        def _run_det_reid(items: list[object]):
+            det_positions: list[int] = []
+            proxy_bgrs: list[np.ndarray] = []
+            for pos, fdata in enumerate(items):
+                if fdata.bgr is not None:  # type: ignore[attr-defined]
+                    det_positions.append(pos)
+                    proxy_bgrs.append(fdata.bgr)  # type: ignore[attr-defined]
+
+            batch_dets: list[list[PersonDetection]] = []
+            batch_body_feats: list[list[BodyFeature]] = []
+            if proxy_bgrs:
+                t_y0 = time.perf_counter()
+                if hasattr(self.detector, "detect_batch"):
+                    batch_dets = self.detector.detect_batch(
+                        proxy_bgrs, conf=yolo_conf, scale_to=None
+                    )
+                else:
+                    batch_dets = [
+                        self.detector.detect(pb, conf=yolo_conf, scale_to=None)
+                        for pb in proxy_bgrs
+                    ]
+                timing.yolo_sec += time.perf_counter() - t_y0
+
+                boxes_per_frame = [[d.bbox for d in dets] for dets in batch_dets]
+                t_r0 = time.perf_counter()
+                if hasattr(self.reid, "extract_batch"):
+                    batch_body_feats = self.reid.extract_batch(proxy_bgrs, boxes_per_frame)
+                else:
+                    batch_body_feats = [
+                        self.reid.extract(pb, boxes)
+                        for pb, boxes in zip(proxy_bgrs, boxes_per_frame)
+                    ]
+                timing.reid_sec += time.perf_counter() - t_r0
+            return (items, det_positions, proxy_bgrs, batch_dets, batch_body_feats)
+
+        def _producer() -> None:
+            try:
+                frame_iter = reader.iter_frames(verbose=verbose)
+                batch_items: list[object] = []
+                batch_detect_cnt = 0
+                first_logged = False
+                while not stop_ev.is_set():
+                    if cancel_event is not None and cancel_event.is_set():
+                        stop_ev.set()
+                        break
+                    t_dec0 = time.perf_counter()
+                    try:
+                        fdata = next(frame_iter)
+                    except StopIteration:
+                        timing.decode_sec += time.perf_counter() - t_dec0
+                        break
+                    timing.decode_sec += time.perf_counter() - t_dec0
+                    if not first_logged:
+                        first_logged = True
+                        if on_first_frame is not None:
+                            on_first_frame()
+                    batch_items.append(fdata)
+                    if fdata.bgr is not None:  # type: ignore[attr-defined]
+                        batch_detect_cnt += 1
+                        if batch_detect_cnt >= batch_size:
+                            payload = _run_det_reid(batch_items)
+                            batch_items = []
+                            batch_detect_cnt = 0
+                            if not _q_put(payload):
+                                break
+                if batch_items and not stop_ev.is_set():
+                    if cancel_event is None or not cancel_event.is_set():
+                        payload = _run_det_reid(batch_items)
+                        _q_put(payload)
+            except BaseException as exc:
+                prod_err.append(exc)
+                stop_ev.set()
+            finally:
+                while True:
+                    try:
+                        batch_q.put(None, timeout=0.1)
+                        break
+                    except queue.Full:
+                        if stop_ev.is_set():
+                            try:
+                                batch_q.get_nowait()
+                            except queue.Empty:
+                                pass
+
+        prod_thread = threading.Thread(target=_producer, daemon=True)
+        prod_thread.start()
+        try:
+            while True:
+                if cancel_event is not None and cancel_event.is_set():
+                    stop_ev.set()
+                    raise InterruptedError("Tracking cancelled by user")
+                try:
+                    payload = batch_q.get(timeout=0.1)
+                except queue.Empty:
+                    if prod_err:
+                        raise prod_err[0]
+                    continue
+                if payload is None:
+                    break
+                yield payload
+            if prod_err:
+                raise prod_err[0]
+        finally:
+            stop_ev.set()
+            while True:
+                try:
+                    batch_q.get_nowait()
+                except queue.Empty:
+                    break
+            prod_thread.join(timeout=5.0)
+
     def _track_keep_ranges(
         self,
         video_path: str | Path,
@@ -2343,44 +2658,50 @@ class DualLockTracker:
             )
             online_update_counter = 0
 
-            def _flush_seg_batch(batch_items: list[object]) -> None:
+            def _flush_seg_batch(
+                batch_items: list[object],
+                precomputed: tuple[list[int], list[np.ndarray], list[list[PersonDetection]], list[list[BodyFeature]]] | None = None,
+            ) -> None:
                 nonlocal active_target_tid, last_confident_bbox, last_confident_pts
                 nonlocal last_confident_center, has_causal_lock, frames_since_face, online_update_counter, done_keep
                 if not batch_items:
                     return
 
-                det_positions: list[int] = []
-                proxy_bgrs: list[np.ndarray] = []
-                for pos, fdata in enumerate(batch_items):
-                    if fdata.bgr is not None:  # type: ignore[attr-defined]
-                        det_positions.append(pos)
-                        proxy_bgrs.append(fdata.bgr)  # type: ignore[attr-defined]
+                if precomputed is not None:
+                    det_positions, proxy_bgrs, batch_dets, batch_body_feats = precomputed
+                else:
+                    det_positions = []
+                    proxy_bgrs = []
+                    for pos, fdata in enumerate(batch_items):
+                        if fdata.bgr is not None:  # type: ignore[attr-defined]
+                            det_positions.append(pos)
+                            proxy_bgrs.append(fdata.bgr)  # type: ignore[attr-defined]
 
-                batch_dets: list[list[PersonDetection]] = []
-                batch_body_feats: list[list[BodyFeature]] = []
-                if proxy_bgrs:
-                    t_y0 = time.perf_counter()
-                    if hasattr(self.detector, "detect_batch"):
-                        batch_dets = self.detector.detect_batch(
-                            proxy_bgrs, conf=cfg.yolo_conf, scale_to=None
-                        )
-                    else:
-                        batch_dets = [
-                            self.detector.detect(pb, conf=cfg.yolo_conf, scale_to=None)
-                            for pb in proxy_bgrs
-                        ]
-                    timing.yolo_sec += time.perf_counter() - t_y0
+                    batch_dets = []
+                    batch_body_feats = []
+                    if proxy_bgrs:
+                        t_y0 = time.perf_counter()
+                        if hasattr(self.detector, "detect_batch"):
+                            batch_dets = self.detector.detect_batch(
+                                proxy_bgrs, conf=cfg.yolo_conf, scale_to=None
+                            )
+                        else:
+                            batch_dets = [
+                                self.detector.detect(pb, conf=cfg.yolo_conf, scale_to=None)
+                                for pb in proxy_bgrs
+                            ]
+                        timing.yolo_sec += time.perf_counter() - t_y0
 
-                    boxes_per_frame = [[d.bbox for d in dets] for dets in batch_dets]
-                    t_r0 = time.perf_counter()
-                    if hasattr(self.reid, "extract_batch"):
-                        batch_body_feats = self.reid.extract_batch(proxy_bgrs, boxes_per_frame)
-                    else:
-                        batch_body_feats = [
-                            self.reid.extract(pb, boxes)
-                            for pb, boxes in zip(proxy_bgrs, boxes_per_frame)
-                        ]
-                    timing.reid_sec += time.perf_counter() - t_r0
+                        boxes_per_frame = [[d.bbox for d in dets] for dets in batch_dets]
+                        t_r0 = time.perf_counter()
+                        if hasattr(self.reid, "extract_batch"):
+                            batch_body_feats = self.reid.extract_batch(proxy_bgrs, boxes_per_frame)
+                        else:
+                            batch_body_feats = [
+                                self.reid.extract(pb, boxes)
+                                for pb, boxes in zip(proxy_bgrs, boxes_per_frame)
+                            ]
+                        timing.reid_sec += time.perf_counter() - t_r0
 
                 det_lookup = {pos: det_idx for det_idx, pos in enumerate(det_positions)}
 
@@ -2556,32 +2877,24 @@ class DualLockTracker:
                 end_time=seg_e,
                 use_hw_decode=effective_hw_decode,
             ) as reader:
-                frame_iter = reader.iter_frames(verbose=cfg.verbose)
-                batch_items: list[object] = []
-                batch_detect_cnt = 0
-
-                while True:
-                    if cancel_event is not None and cancel_event.is_set():
-                        raise InterruptedError("Tracking cancelled by user")
-                    t_dec0 = time.perf_counter()
-                    try:
-                        fdata = next(frame_iter)
-                    except StopIteration:
-                        timing.decode_sec += time.perf_counter() - t_dec0
-                        break
-                    timing.decode_sec += time.perf_counter() - t_dec0
-
-                    batch_items.append(fdata)
-                    if fdata.bgr is not None:
-                        batch_detect_cnt += 1
-                        if batch_detect_cnt >= batch_size:
-                            _flush_seg_batch(batch_items)
-                            batch_items.clear()
-                            batch_detect_cnt = 0
-
-                if batch_items:
-                    _flush_seg_batch(batch_items)
-                    batch_items.clear()
+                for (
+                    batch_items,
+                    det_positions,
+                    proxy_bgrs,
+                    batch_dets,
+                    batch_body_feats,
+                ) in self._iter_detected_batches(
+                    reader=reader,
+                    batch_size=batch_size,
+                    yolo_conf=cfg.yolo_conf,
+                    timing=timing,
+                    cancel_event=cancel_event,
+                    verbose=cfg.verbose,
+                ):
+                    _flush_seg_batch(
+                        batch_items,
+                        precomputed=(det_positions, proxy_bgrs, batch_dets, batch_body_feats),
+                    )
 
                 if not timing.decoder_backend:
                     timing.decoder_backend = reader.backend
@@ -2754,43 +3067,49 @@ class DualLockTracker:
         )
         online_update_counter = 0
 
-        def _flush_batch(batch_items: list[object]) -> None:
+        def _flush_batch(
+            batch_items: list[object],
+            precomputed: tuple[list[int], list[np.ndarray], list[list[PersonDetection]], list[list[BodyFeature]]] | None = None,
+        ) -> None:
             nonlocal active_target_tid, last_confident_bbox, last_confident_pts, last_confident_center, has_causal_lock, frames_since_face, online_update_counter
             if not batch_items:
                 return
 
-            det_positions: list[int] = []
-            proxy_bgrs: list[np.ndarray] = []
-            for pos, fdata in enumerate(batch_items):
-                if fdata.bgr is not None:  # type: ignore[attr-defined]
-                    det_positions.append(pos)
-                    proxy_bgrs.append(fdata.bgr)  # type: ignore[attr-defined]
+            if precomputed is not None:
+                det_positions, proxy_bgrs, batch_dets, batch_body_feats = precomputed
+            else:
+                det_positions = []
+                proxy_bgrs = []
+                for pos, fdata in enumerate(batch_items):
+                    if fdata.bgr is not None:  # type: ignore[attr-defined]
+                        det_positions.append(pos)
+                        proxy_bgrs.append(fdata.bgr)  # type: ignore[attr-defined]
 
-            batch_dets: list[list[PersonDetection]] = []
-            batch_body_feats: list[list[BodyFeature]] = []
-            if proxy_bgrs:
-                t_y0 = time.perf_counter()
-                if hasattr(self.detector, "detect_batch"):
-                    batch_dets = self.detector.detect_batch(
-                        proxy_bgrs, conf=cfg.yolo_conf, scale_to=None
-                    )
-                else:
-                    batch_dets = [
-                        self.detector.detect(pb, conf=cfg.yolo_conf, scale_to=None)
-                        for pb in proxy_bgrs
-                    ]
-                timing.yolo_sec += time.perf_counter() - t_y0
+                batch_dets = []
+                batch_body_feats = []
+                if proxy_bgrs:
+                    t_y0 = time.perf_counter()
+                    if hasattr(self.detector, "detect_batch"):
+                        batch_dets = self.detector.detect_batch(
+                            proxy_bgrs, conf=cfg.yolo_conf, scale_to=None
+                        )
+                    else:
+                        batch_dets = [
+                            self.detector.detect(pb, conf=cfg.yolo_conf, scale_to=None)
+                            for pb in proxy_bgrs
+                        ]
+                    timing.yolo_sec += time.perf_counter() - t_y0
 
-                boxes_per_frame = [[d.bbox for d in dets] for dets in batch_dets]
-                t_r0 = time.perf_counter()
-                if hasattr(self.reid, "extract_batch"):
-                    batch_body_feats = self.reid.extract_batch(proxy_bgrs, boxes_per_frame)
-                else:
-                    batch_body_feats = [
-                        self.reid.extract(pb, boxes)
-                        for pb, boxes in zip(proxy_bgrs, boxes_per_frame)
-                    ]
-                timing.reid_sec += time.perf_counter() - t_r0
+                    boxes_per_frame = [[d.bbox for d in dets] for dets in batch_dets]
+                    t_r0 = time.perf_counter()
+                    if hasattr(self.reid, "extract_batch"):
+                        batch_body_feats = self.reid.extract_batch(proxy_bgrs, boxes_per_frame)
+                    else:
+                        batch_body_feats = [
+                            self.reid.extract(pb, boxes)
+                            for pb, boxes in zip(proxy_bgrs, boxes_per_frame)
+                        ]
+                    timing.reid_sec += time.perf_counter() - t_r0
 
             det_lookup = {pos: det_idx for det_idx, pos in enumerate(det_positions)}
 
@@ -2969,46 +3288,36 @@ class DualLockTracker:
             end_time=end_time,
             use_hw_decode=effective_hw_decode,
         ) as reader:
-            frame_iter = reader.iter_frames(verbose=cfg.verbose)
-            batch_items: list[object] = []
-            batch_detect_cnt = 0
-            first_logged = False
+            def _log_active_devices() -> None:
+                timing.decoder_backend = reader.backend
+                pw, ph = reader.proxy_size
+                if cfg.verbose:
+                    print(
+                        f"[Tracker] Active devices | decoder={reader.backend} ({pw}x{ph}) | "
+                        f"yolo={yolo_dev} (batch={batch_size}) | "
+                        f"reid={reid_dev} (batch={batch_size}) | face={face_dev}",
+                        flush=True,
+                    )
 
-            while True:
-                if cancel_event is not None and cancel_event.is_set():
-                    raise InterruptedError("Tracking cancelled by user")
-
-                t_dec0 = time.perf_counter()
-                try:
-                    fdata = next(frame_iter)
-                except StopIteration:
-                    timing.decode_sec += time.perf_counter() - t_dec0
-                    break
-                timing.decode_sec += time.perf_counter() - t_dec0
-
-                if not first_logged:
-                    first_logged = True
-                    timing.decoder_backend = reader.backend
-                    pw, ph = reader.proxy_size
-                    if cfg.verbose:
-                        print(
-                            f"[Tracker] Active devices | decoder={reader.backend} ({pw}x{ph}) | "
-                            f"yolo={yolo_dev} (batch={batch_size}) | "
-                            f"reid={reid_dev} (batch={batch_size}) | face={face_dev}",
-                            flush=True,
-                        )
-
-                batch_items.append(fdata)
-                if fdata.bgr is not None:
-                    batch_detect_cnt += 1
-                    if batch_detect_cnt >= batch_size:
-                        _flush_batch(batch_items)
-                        batch_items.clear()
-                        batch_detect_cnt = 0
-
-            if batch_items:
-                _flush_batch(batch_items)
-                batch_items.clear()
+            for (
+                batch_items,
+                det_positions,
+                proxy_bgrs,
+                batch_dets,
+                batch_body_feats,
+            ) in self._iter_detected_batches(
+                reader=reader,
+                batch_size=batch_size,
+                yolo_conf=cfg.yolo_conf,
+                timing=timing,
+                cancel_event=cancel_event,
+                verbose=cfg.verbose,
+                on_first_frame=_log_active_devices,
+            ):
+                _flush_batch(
+                    batch_items,
+                    precomputed=(det_positions, proxy_bgrs, batch_dets, batch_body_feats),
+                )
 
             if not timing.decoder_backend:
                 timing.decoder_backend = reader.backend

@@ -183,6 +183,15 @@ class ColorMetadata:
             f"colorspace={colorspace}:range={color_range}"
         )
 
+    def to_ffmpeg_setparams_filter(self, default_bt709: bool = True) -> str:
+        """Build metadata-only setparams filter for pre-converted NV12 streams (zero swscale)."""
+        primaries, trc, colorspace, color_range = self._resolved_tags(default_bt709=default_bt709)
+        assert primaries and trc and colorspace and color_range
+        return (
+            f"setparams=color_primaries={primaries}:color_trc={trc}:"
+            f"colorspace={colorspace}:range={color_range}"
+        )
+
 
 _HIGH_BIT_DEPTH_TOKENS: tuple[str, ...] = (
     "p010",

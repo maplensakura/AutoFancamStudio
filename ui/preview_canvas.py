@@ -233,15 +233,6 @@ class _CanvasDisplay(QWidget):
         self._hover_rgb = rgb
         self.update()
 
-    def set_preview_image(self, rgb_img: np.ndarray) -> None:
-        h, w = rgb_img.shape[:2]
-        self._preview_w = w
-        self._preview_h = h
-        qimg = QImage(rgb_img.data, w, h, w * 3, QImage.Format.Format_RGB888).copy()
-        self._pixmap = QPixmap.fromImage(qimg)
-        self._draw_rect = self._compute_draw_rect()
-        self.update()
-
     def set_preview_bgr(self, bgr_img: np.ndarray) -> None:
         """Display BGR uint8 frame directly via Format_BGR888 to avoid channel-swap copies."""
         bgr_c = bgr_img if bgr_img.flags["C_CONTIGUOUS"] else np.ascontiguousarray(bgr_img)
@@ -255,14 +246,6 @@ class _CanvasDisplay(QWidget):
             qimg = QImage(rgb.data, w, h, w * 3, QImage.Format.Format_RGB888).copy()
         self._pixmap = QPixmap.fromImage(qimg)
         self._draw_rect = self._compute_draw_rect()
-        self.update()
-
-    def clear_preview(self) -> None:
-        self._pixmap = None
-        self._preview_w = 0
-        self._preview_h = 0
-        self._hover_img_xy = None
-        self._hover_rgb = None
         self.update()
 
     def _update_cursor(self) -> None:
@@ -1037,6 +1020,13 @@ class PreviewCanvas(QWidget):
     @property
     def last_rendered_bgr(self) -> np.ndarray | None:
         return self._last_rendered_bgr
+
+    def clear_cached_frames(self) -> None:
+        """Release retained preview numpy frame buffers when switching videos."""
+        self._last_ungraded_bgr = None
+        self._last_clean_graded_bgr = None
+        self._last_graded_bgr = None
+        self._last_rendered_bgr = None
 
     def _on_thirds_toggled(self, checked: bool) -> None:
         self.display.show_thirds = checked

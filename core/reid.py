@@ -161,6 +161,14 @@ class BodyFeature:
     color_descriptor: np.ndarray  # L2-normalized float32
 
 
+_CLOTHING_STRIPES: tuple[tuple[int, int], ...] = (
+    (0, int(128 * 0.20)),
+    (int(128 * 0.20), int(128 * 0.48)),
+    (int(128 * 0.48), int(128 * 0.72)),
+    (int(128 * 0.72), int(128 * 0.95)),
+)
+
+
 def extract_clothing_color_descriptor(crop_bgr: np.ndarray) -> np.ndarray:
     """Compute L2-normalized 4-stripe (hair/torso/waist/legs) HSV + Lab descriptor."""
     if crop_bgr.size == 0 or crop_bgr.shape[0] < 8 or crop_bgr.shape[1] < 8:
@@ -168,34 +176,26 @@ def extract_clothing_color_descriptor(crop_bgr: np.ndarray) -> np.ndarray:
 
     resized = cv2.resize(crop_bgr, (64, 128), interpolation=cv2.INTER_AREA)
     # Center 70% width reduces background bleed on person edges
-    x0, x1 = int(64 * 0.15), int(64 * 0.85)
-    center = resized[:, x0:x1]
+    center = resized[:, 9:54]
 
     hsv = cv2.cvtColor(center, cv2.COLOR_BGR2HSV)
     lab = cv2.cvtColor(center, cv2.COLOR_BGR2LAB)
 
-    # 4 anatomical stripes: hair/head (0-20%), upper torso (20-48%), waist (48-72%), legs (72-95%)
-    stripes = [
-        (0, int(128 * 0.20)),
-        (int(128 * 0.20), int(128 * 0.48)),
-        (int(128 * 0.48), int(128 * 0.72)),
-        (int(128 * 0.72), int(128 * 0.95)),
-    ]
-
-    parts: list[np.ndarray] = []
-    for y0, y1 in stripes:
+    out = np.empty(176, dtype=np.float32)
+    for k, (y0, y1) in enumerate(_CLOTHING_STRIPES):
         hsv_s = hsv[y0:y1, :]
         lab_s = lab[y0:y1, :]
+        off = k * 44
+        out[off : off + 16] = cv2.calcHist([hsv_s], [0], None, [16], [0, 180]).ravel()
+        out[off + 16 : off + 24] = cv2.calcHist([hsv_s], [1], None, [8], [0, 256]).ravel()
+        out[off + 24 : off + 34] = cv2.calcHist([lab_s], [1], None, [10], [0, 256]).ravel()
+        out[off + 34 : off + 44] = cv2.calcHist([lab_s], [2], None, [10], [0, 256]).ravel()
+        seg = out[off : off + 44]
+        n = float(np.linalg.norm(seg))
+        if n > 1e-8:
+            seg *= 1.0 / n
 
-        h_hist = cv2.calcHist([hsv_s], [0], None, [16], [0, 180]).flatten()
-        s_hist = cv2.calcHist([hsv_s], [1], None, [8], [0, 256]).flatten()
-        a_hist = cv2.calcHist([lab_s], [1], None, [10], [0, 256]).flatten()
-        b_hist = cv2.calcHist([lab_s], [2], None, [10], [0, 256]).flatten()
-
-        stripe_vec = np.concatenate([h_hist, s_hist, a_hist, b_hist]).astype(np.float32)
-        parts.append(_l2_normalize(stripe_vec))
-
-    return _l2_normalize(np.concatenate(parts))
+    return _l2_normalize(out)
 
 
 class AppearanceReIDExtractor:
@@ -292,27 +292,17 @@ class AppearanceReIDExtractor:
         resized = cv2.resize(crop_bgr, (w, h), interpolation=cv2.INTER_LINEAR)
         return cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)
 
-    def _preprocess_crop(self, crop_bgr: np.ndarray) -> torch.Tensor:
-        rgb = self._resize_crop_rgb_uint8(crop_bgr).astype(np.float32) / 255.0
-        return torch.from_numpy(rgb.transpose(2, 0, 1))
-
-    def _forward_batch(self, batch: torch.Tensor) -> np.ndarray:
-        x = (batch.to(self.device, dtype=self._dtype) - self._mean) / self._std
-        with torch.inference_mode():
-            feats = self.model(x)
-        return feats.float().detach().cpu().numpy().astype(np.float32)
-
-    def _forward_uint8_batch(self, crops_rgb_u8: list[np.ndarray]) -> np.ndarray:
+    def _forward_uint8_batch_async(self, crops_rgb_u8: list[np.ndarray]) -> torch.Tensor:
+        """Launch batched GPU Re-ID forward without synchronizing CPU, enabling CPU color overlap."""
         arr = np.ascontiguousarray(np.stack(crops_rgb_u8, axis=0))
         cpu_t = torch.from_numpy(arr)
 
-        def _run() -> np.ndarray:
+        def _run() -> torch.Tensor:
             dev_t = cpu_t.to(self.device, non_blocking=(self.device.type == "cuda"))
             x = dev_t.permute(0, 3, 1, 2).to(dtype=self._dtype).mul_(1.0 / 255.0)
             x = (x - self._mean) / self._std
             with torch.inference_mode():
-                feats = self.model(x)
-            return feats.float().detach().cpu().numpy().astype(np.float32)
+                return self.model(x).float()
 
         try:
             return _run()
@@ -325,24 +315,27 @@ class AppearanceReIDExtractor:
                 return _run()
             raise
 
+    def _forward_uint8_batch(self, crops_rgb_u8: list[np.ndarray]) -> np.ndarray:
+        feats_t = self._forward_uint8_batch_async(crops_rgb_u8)
+        return feats_t.detach().cpu().numpy().astype(np.float32)
+
     def extract_batch(
         self,
         frames_bgr: Sequence[np.ndarray],
         bboxes_per_frame: Sequence[Sequence[Sequence[float]]],
     ) -> list[list[BodyFeature]]:
-        """Extract deep Re-ID + 4-stripe clothing color features batched across multiple frames."""
+        """Extract deep Re-ID + 4-stripe clothing color features, overlapping GPU forward with CPU color."""
         if not frames_bgr:
             return []
 
         deep_dim = 512 if self._use_osnet else 960
+        crops_all: list[tuple[int, np.ndarray]] = []
         all_crops_u8: list[np.ndarray] = []
         valid_coords: list[tuple[int, int]] = []
-        per_frame_colors: list[list[np.ndarray]] = []
         per_frame_deep: list[list[np.ndarray]] = []
 
         for f_idx, (frame_bgr, bboxes) in enumerate(zip(frames_bgr, bboxes_per_frame)):
             h_img, w_img = frame_bgr.shape[:2]
-            frame_colors: list[np.ndarray] = []
             frame_deep = [np.zeros(deep_dim, dtype=np.float32) for _ in bboxes]
             for d_idx, box in enumerate(bboxes):
                 x1 = max(0, min(w_img - 1, int(round(box[0]))))
@@ -350,15 +343,23 @@ class AppearanceReIDExtractor:
                 x2 = max(x1 + 1, min(w_img, int(round(box[2]))))
                 y2 = max(y1 + 1, min(h_img, int(round(box[3]))))
                 crop = frame_bgr[y1:y2, x1:x2]
-                frame_colors.append(extract_clothing_color_descriptor(crop))
+                crops_all.append((f_idx, crop))
                 if crop.size > 0 and crop.shape[0] >= 4 and crop.shape[1] >= 4:
                     all_crops_u8.append(self._resize_crop_rgb_uint8(crop))
                     valid_coords.append((f_idx, d_idx))
-            per_frame_colors.append(frame_colors)
             per_frame_deep.append(frame_deep)
 
+        # Launch async GPU forward FIRST so CPU clothing color runs concurrently with CUDA Re-ID
+        feats_gpu: torch.Tensor | None = None
         if all_crops_u8:
-            out = self._forward_uint8_batch(all_crops_u8)
+            feats_gpu = self._forward_uint8_batch_async(all_crops_u8)
+
+        per_frame_colors: list[list[np.ndarray]] = [[] for _ in range(len(frames_bgr))]
+        for f_idx, crop in crops_all:
+            per_frame_colors[f_idx].append(extract_clothing_color_descriptor(crop))
+
+        if feats_gpu is not None:
+            out = feats_gpu.detach().cpu().numpy().astype(np.float32)
             for pos, (f_idx, d_idx) in enumerate(valid_coords):
                 per_frame_deep[f_idx][d_idx] = _l2_normalize(out[pos])
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import errno
 import logging
 import math
+import os
 import queue
 import re
 import subprocess
@@ -29,7 +30,7 @@ from .color_grade import (
     lut3d_to_torch_tensor,
     write_cube_lut,
 )
-from .env_check import ffmpeg_supports_encoder, find_ffmpeg, probe_export_capabilities
+from .env_check import ffmpeg_supports_encoder, find_ffmpeg
 from .paths import safe_cuda_available, subprocess_no_window_kwargs
 from .segments import (
     ExportMode,
@@ -49,7 +50,7 @@ from .transform import (
     snap_even_dimension,
     transform_frame,
 )
-from .video_io import ColorMetadata, VideoMetadata, VideoReader, _apply_rotation
+from .video_io import ColorMetadata, VideoMetadata, _apply_rotation
 from .watermark import WatermarkConfig, WatermarkRenderer
 
 logger = logging.getLogger(__name__)
@@ -661,7 +662,7 @@ class ExportConfig:
     target_fps: float | None = None  # Defaults to source metadata fps
     hevc_cq: int = 15
     h264_cq: int = 15
-    nvenc_preset: str = "p5"
+    nvenc_preset: str = "p4"
     x265_preset: str = "medium"
     x264_preset: str = "medium"
     svtav1_preset: int = 6
@@ -1004,9 +1005,58 @@ def build_segment_audio_filtergraph(
     return (";".join(filters), audio_codec_args, audio_mode)
 
 
+def _should_prefer_cpu_decode(meta: VideoMetadata, use_hw_decode: bool) -> bool:
+    """Prefer multi-threaded CPU yuv420p decode for 8-bit H.264/HEVC to avoid NVDEC->CPU->GPU PCIe bounce."""
+    if not use_hw_decode:
+        return True
+    if meta.is_10bit_source():
+        return False
+    codec = (meta.video_codec or "").lower()
+    pix = (meta.pix_fmt or "").lower()
+    is_8bit_420 = (not pix) or (pix in ("yuv420p", "yuvj420p", "nv12"))
+    if (os.cpu_count() or 1) >= 4 and is_8bit_420 and codec in ("h264", "hevc", "h265"):
+        return True
+    return False
+
+
+def _should_use_nv12_pipe(
+    gpu_renderer: GPUFrameRenderer | None,
+    encoder_name: str,
+    target_pix_fmt: str,
+    out_w: int,
+    out_h: int,
+    effective_gpu_grade: bool,
+    grade_is_identity: bool,
+) -> bool:
+    """Return True when 8-bit NVENC export can accept GPU-rendered NV12 directly without swscale."""
+    if gpu_renderer is None:
+        return False
+    if not (effective_gpu_grade or grade_is_identity):
+        return False
+    if (out_w % 2 != 0) or (out_h % 2 != 0):
+        return False
+    return encoder_name in ("h264_nvenc", "hevc_nvenc") and target_pix_fmt == "yuv420p"
+
+
+def _bgr24_to_nv12_cpu(bgr: np.ndarray) -> np.ndarray:
+    """Fallback CPU BGR24 -> NV12 converter used only if GPU falls back mid-export."""
+    h, w = bgr.shape[:2]
+    i420 = cv2.cvtColor(bgr, cv2.COLOR_BGR2YUV_I420)
+    y = i420[:h, :w]
+    u_rows = h // 4
+    u = i420[h : h + u_rows, :w].reshape(h // 2, w // 2)
+    v = i420[h + u_rows :, :w].reshape(h // 2, w // 2)
+    uv = np.empty((h // 2, w), dtype=np.uint8)
+    uv[:, 0::2] = u
+    uv[:, 1::2] = v
+    return np.ascontiguousarray(np.vstack([y, uv]))
+
+
 def _yuv_matrix_coeffs(color_meta: ColorMetadata | None) -> tuple[float, float, float, float, float]:
     """Return (kr, kb, y_offset, y_scale, c_scale) matching source YUV metadata."""
     cs = (color_meta.colorspace if color_meta else None) or "bt709"
+    if cs == "rgb":
+        cs = "bt709"
     cr = (color_meta.color_range if color_meta else None) or "tv"
 
     if cs in ("smpte170m", "bt470bg"):
@@ -1025,7 +1075,7 @@ def _yuv_matrix_coeffs(color_meta: ColorMetadata | None) -> tuple[float, float, 
 
 
 class GPUFrameRenderer:
-    """CUDA-accelerated transform (bicubic), float32 color grading, and alpha watermark renderer."""
+    """CUDA-accelerated ROI transform (FP32 bicubic), FP16 33^3 LUT grading, watermark & NV12 renderer."""
 
     def __init__(
         self,
@@ -1034,6 +1084,8 @@ class GPUFrameRenderer:
         watermark_cfg: WatermarkConfig | None = None,
         color_meta: ColorMetadata | None = None,
         apply_grade_on_gpu: bool = True,
+        use_fp16_lut: bool = True,
+        profile_gpu_events: bool = False,
     ) -> None:
         import torch
 
@@ -1045,6 +1097,8 @@ class GPUFrameRenderer:
         self.grade_params = grade_params
         self.watermark_cfg = watermark_cfg
         self.apply_grade_on_gpu = bool(apply_grade_on_gpu)
+        self.use_fp16_lut = bool(use_fp16_lut)
+        self.profile_gpu_events = bool(profile_gpu_events)
         self.out_w = max(2, int(transform_params.output_width))
         self.out_h = max(2, int(transform_params.output_height))
 
@@ -1057,15 +1111,89 @@ class GPUFrameRenderer:
         self._cr_to_g = 2.0 * self._kr * (1.0 - self._kr) / self._kg
         self._cb_to_g = 2.0 * self._kb * (1.0 - self._kb) / self._kg
 
-        # Pre-bake and upload unified 33^3 3D LUT once on GPU (bypass when identity)
+        # Fused YUV [0..255] -> BGR [0..1] linear matrix (3x3) + bias (3,) for single GEMM
+        ys = self._y_scale / 255.0
+        cs = self._c_scale / 255.0
+        m_yuv2bgr = [
+            [ys, ys, ys],
+            [self._cb_to_b * cs, -self._cb_to_g * cs, 0.0],
+            [0.0, -self._cr_to_g * cs, self._cr_to_r * cs],
+        ]
+        b_yuv2bgr = [
+            (-self._y_off * self._y_scale - 128.0 * self._cb_to_b * self._c_scale) / 255.0,
+            (-self._y_off * self._y_scale + 128.0 * (self._cb_to_g + self._cr_to_g) * self._c_scale) / 255.0,
+            (-self._y_off * self._y_scale - 128.0 * self._cr_to_r * self._c_scale) / 255.0,
+        ]
+        self._m_yuv2bgr = torch.tensor(m_yuv2bgr, device=self.device, dtype=torch.float32)
+        self._b_yuv2bgr = torch.tensor(b_yuv2bgr, device=self.device, dtype=torch.float32)
+
+        # Fused BGR [0..1] -> NV12 (Y and UV) matrices matching exact output color_meta range/matrix
+        y_range = 255.0 / self._y_scale
+        c_range = 255.0 / self._c_scale
+        self._y_clamp = (16.0, 235.0) if self._y_off > 0.0 else (0.0, 255.0)
+        self._c_clamp = (16.0, 240.0) if self._y_off > 0.0 else (0.0, 255.0)
+        cb_den = 2.0 * (1.0 - self._kb)
+        cr_den = 2.0 * (1.0 - self._kr)
+        m_bgr2y = [self._kb * y_range, self._kg * y_range, self._kr * y_range]
+        m_bgr2uv = [
+            [((1.0 - self._kb) / cb_den) * c_range, (-self._kb / cr_den) * c_range],
+            [(-self._kg / cb_den) * c_range, (-self._kg / cr_den) * c_range],
+            [(-self._kr / cb_den) * c_range, ((1.0 - self._kr) / cr_den) * c_range],
+        ]
+        self._m_bgr2y_f32 = torch.tensor(m_bgr2y, device=self.device, dtype=torch.float32).view(3, 1)
+        self._b_bgr2y_f32 = torch.tensor([self._y_off], device=self.device, dtype=torch.float32)
+        self._m_bgr2uv_f32 = torch.tensor(m_bgr2uv, device=self.device, dtype=torch.float32)
+        self._b_bgr2uv_f32 = torch.tensor([128.0, 128.0], device=self.device, dtype=torch.float32)
+        self._m_bgr2y_f16 = self._m_bgr2y_f32.half()
+        self._b_bgr2y_f16 = self._b_bgr2y_f32.half()
+        self._m_bgr2uv_f16 = self._m_bgr2uv_f32.half()
+        self._b_bgr2uv_f16 = self._b_bgr2uv_f32.half()
+
+        # Pre-compute NCHW 1x1 conv2d FP16 weights for zero-permute YUV->BGR & BGR->NV12 fast path
+        self._w_yuv2bgr16 = self._m_yuv2bgr.t().contiguous().view(3, 3, 1, 1).half()
+        self._b_yuv2bgr16 = self._b_yuv2bgr.half()
+        # Direct YUV[0..255] -> RGB[-1..1] coefficients (folds flip + 2*x-1 to skip intermediate copies)
+        self._yr_c = float(2.0 * ys)
+        self._ur_c = 0.0
+        self._vr_c = float(2.0 * self._cr_to_r * cs)
+        self._br_c = float(2.0 * b_yuv2bgr[2] - 1.0)
+        self._yg_c = float(2.0 * ys)
+        self._ug_c = float(-2.0 * self._cb_to_g * cs)
+        self._vg_c = float(-2.0 * self._cr_to_g * cs)
+        self._bg_c = float(2.0 * b_yuv2bgr[1] - 1.0)
+        self._yb_c = float(2.0 * ys)
+        self._ub_c = float(2.0 * self._cb_to_b * cs)
+        self._vb_c = 0.0
+        self._bb_c = float(2.0 * b_yuv2bgr[0] - 1.0)
+
+        self._w_bgr2y_c16 = self._m_bgr2y_f16.view(1, 3, 1, 1).contiguous()
+        self._w_bgr2uv_c16 = self._m_bgr2uv_f16.t().contiguous().view(2, 3, 1, 1)
+        self._w_bgr2y_c32 = self._m_bgr2y_f32.view(1, 3, 1, 1).contiguous()
+        self._w_bgr2uv_c32 = self._m_bgr2uv_f32.t().contiguous().view(2, 3, 1, 1)
+
+        # Pre-allocate 1D normalized output coordinates & reusable FP32 grid buffers (in-place add = 0.25ms)
+        self._base_x = torch.linspace(-1.0, 1.0, self.out_w, device=self.device, dtype=torch.float32).view(1, self.out_w)
+        self._base_y = torch.linspace(-1.0, 1.0, self.out_h, device=self.device, dtype=torch.float32).view(self.out_h, 1)
+        self._grid_y_buf = torch.empty((1, self.out_h, self.out_w, 2), device=self.device, dtype=torch.float32)
+        self._grid_uv_buf = torch.empty((1, self.out_h, self.out_w, 2), device=self.device, dtype=torch.float32)
+        self._grid_cache_key: tuple[bytes, int, int, bool] | None = None
+        self._grid_cache_y: torch.Tensor | None = None
+        self._grid_cache_uv: torch.Tensor | None = None
+
+        # Pre-bake and upload unified 33^3 3D LUT once on GPU (FP16 fast path preserves max<=1 parity)
         self._lut_tensor: torch.Tensor | None = None
         if self.apply_grade_on_gpu and not self.grade_params.is_identity():
             baked = bake_lut3d(self.grade_params, size=LUT_BAKE_SIZE)
-            self._lut_tensor = lut3d_to_torch_tensor(baked, self.device)
+            lut_dtype = torch.float16 if self.use_fp16_lut else torch.float32
+            self._lut_tensor = lut3d_to_torch_tensor(baked, self.device, dtype=lut_dtype)
 
-        # Pre-upload watermark ROI once on GPU (only used when grading also runs on GPU or is identity)
+        # Pre-upload watermark ROI once on GPU (both FP32 and FP16 views for zero-cast blending)
         self._wm_fg: torch.Tensor | None = None
         self._wm_alpha: torch.Tensor | None = None
+        self._wm_1m_alpha: torch.Tensor | None = None
+        self._wm_fg16: torch.Tensor | None = None
+        self._wm_alpha16: torch.Tensor | None = None
+        self._wm_1m_alpha16: torch.Tensor | None = None
         self._wm_rect: tuple[int, int, int, int] | None = None
         self._apply_wm_on_gpu = bool(
             self.apply_grade_on_gpu or self.grade_params.is_identity()
@@ -1081,13 +1209,33 @@ class GPUFrameRenderer:
                 self._wm_alpha = torch.from_numpy(
                     roi_bgra[:, :, 3:4].astype(np.float32) * (1.0 / 255.0)
                 ).to(self.device)
+                self._wm_1m_alpha = 1.0 - self._wm_alpha
+                self._wm_fg16 = self._wm_fg.half()
+                self._wm_alpha16 = self._wm_alpha.half()
+                self._wm_1m_alpha16 = self._wm_1m_alpha.half()
+                self._wm_fg16_chw = self._wm_fg16.permute(2, 0, 1).unsqueeze(0).contiguous()
+                self._wm_alpha16_chw = self._wm_alpha16.permute(2, 0, 1).unsqueeze(0).contiguous()
+                self._wm_1m_alpha16_chw = self._wm_1m_alpha16.permute(2, 0, 1).unsqueeze(0).contiguous()
 
+        # Reusable contiguous pinned staging buffers (flat capacity -> zero realloc on dynamic ROI)
         self._pin_in: torch.Tensor | None = None
-        self._uv_scale_cache: dict[tuple[int, int], torch.Tensor] = {}
-        self._ev0 = torch.cuda.Event(enable_timing=True)
-        self._ev1 = torch.cuda.Event(enable_timing=True)
-        self._ev2 = torch.cuda.Event(enable_timing=True)
-        self._ev3 = torch.cuda.Event(enable_timing=True)
+        self._pin_y_flat: torch.Tensor | None = None
+        self._pin_u_flat: torch.Tensor | None = None
+        self._pin_v_flat: torch.Tensor | None = None
+        self._pin_uv_flat: torch.Tensor | None = None
+        self._nv12_gpu_buf: torch.Tensor | None = None
+        if self.out_w % 2 == 0 and self.out_h % 2 == 0:
+            self._nv12_gpu_buf = torch.empty(
+                (self.out_h * 3 // 2, self.out_w), dtype=torch.uint8, device=self.device
+            )
+
+        # Dedicated D2H copy stream for asynchronous GPU->pinned-RAM overlap
+        self._d2h_stream = torch.cuda.Stream(device=self.device)
+
+        self._ev0 = torch.cuda.Event(enable_timing=True) if self.profile_gpu_events else None
+        self._ev1 = torch.cuda.Event(enable_timing=True) if self.profile_gpu_events else None
+        self._ev2 = torch.cuda.Event(enable_timing=True) if self.profile_gpu_events else None
+        self._ev3 = torch.cuda.Event(enable_timing=True) if self.profile_gpu_events else None
 
     def _pinned_upload(self, arr: np.ndarray):
         import torch
@@ -1099,6 +1247,119 @@ class GPUFrameRenderer:
             self._pin_in = pin
         np.copyto(pin.numpy(), arr_c, casting="no")
         return pin.to(self.device, non_blocking=True)
+
+    def _pinned_upload_flat(self, attr: str, arr: np.ndarray):
+        """Copy contiguous or strided 2D/3D ROI slice into reusable flat pinned buffer & upload."""
+        import torch
+
+        nbytes = int(arr.size)
+        buf = getattr(self, attr)
+        if buf is None or int(buf.numel()) < nbytes:
+            buf = torch.empty((max(nbytes, 1),), dtype=torch.uint8, pin_memory=True)
+            setattr(self, attr, buf)
+        view = buf[:nbytes].view(arr.shape)
+        np.copyto(view.numpy(), arr, casting="no")
+        return view.to(self.device, non_blocking=True)
+
+    def _compute_roi_aabb(
+        self,
+        matrix: np.ndarray,
+        src_w: int,
+        src_h: int,
+        align_even: bool = True,
+    ) -> tuple[int, int, int, int] | None:
+        """Inverse-map output corners to source AABB; returns (rx0, ry0, rx1, ry1) if beneficial."""
+        try:
+            mat_3x3 = np.array(
+                [
+                    [float(matrix[0, 0]), float(matrix[0, 1]), float(matrix[0, 2])],
+                    [float(matrix[1, 0]), float(matrix[1, 1]), float(matrix[1, 2])],
+                    [0.0, 0.0, 1.0],
+                ],
+                dtype=np.float64,
+            )
+            inv_mat = np.linalg.inv(mat_3x3)[:2]
+        except np.linalg.LinAlgError:
+            return None
+
+        corners = np.array(
+            [
+                [0.0, 0.0, 1.0],
+                [float(self.out_w - 1), 0.0, 1.0],
+                [0.0, float(self.out_h - 1), 1.0],
+                [float(self.out_w - 1), float(self.out_h - 1), 1.0],
+            ],
+            dtype=np.float64,
+        )
+        src_pts = corners @ inv_mat.T
+        pad = 8
+        rx0 = max(0, int(math.floor(float(src_pts[:, 0].min()))) - pad)
+        ry0 = max(0, int(math.floor(float(src_pts[:, 1].min()))) - pad)
+        rx1 = min(src_w, int(math.ceil(float(src_pts[:, 0].max()))) + pad)
+        ry1 = min(src_h, int(math.ceil(float(src_pts[:, 1].max()))) + pad)
+        if align_even:
+            rx0 = rx0 & ~1
+            ry0 = ry0 & ~1
+            rx1 = min(src_w & ~1, (rx1 + 1) & ~1)
+            ry1 = min(src_h & ~1, (ry1 + 1) & ~1)
+        rw = rx1 - rx0
+        rh = ry1 - ry0
+        if rw < 16 or rh < 16:
+            return None
+        if (rw * rh) >= int(0.85 * src_w * src_h):
+            return None
+        return (rx0, ry0, rx1, ry1)
+
+    def _get_affine_grids(
+        self, theta_np: np.ndarray, disp_w: int, disp_h: int, need_uv: bool
+    ):
+        """Build exact FP32 Y & UV sampling grids in-place (~0.25ms), cached on Stationary Lock."""
+        import torch
+
+        key = (theta_np.tobytes(), int(disp_w), int(disp_h), bool(need_uv))
+        if self._grid_cache_key == key and self._grid_cache_y is not None:
+            return self._grid_cache_y, self._grid_cache_uv
+
+        a00 = float(theta_np[0, 0])
+        a01 = float(theta_np[0, 1])
+        a02 = float(theta_np[0, 2])
+        a10 = float(theta_np[1, 0])
+        a11 = float(theta_np[1, 1])
+        a12 = float(theta_np[1, 2])
+
+        # Exact FP32 affine grid matching F.affine_grid(..., align_corners=True) via 1D broadcast add
+        torch.add(
+            self._base_x * a00,
+            self._base_y * a01 + a02,
+            out=self._grid_y_buf[0, :, :, 0],
+        )
+        torch.add(
+            self._base_x * a10,
+            self._base_y * a11 + a12,
+            out=self._grid_y_buf[0, :, :, 1],
+        )
+        grid_y = self._grid_y_buf
+
+        grid_uv = None
+        if need_uv:
+            sx = (disp_w - 1.0) / float(disp_w)
+            sy = (disp_h - 1.0) / float(disp_h)
+            torch.add(
+                self._base_x * (a00 * sx),
+                self._base_y * (a01 * sx) + (a02 * sx),
+                out=self._grid_uv_buf[0, :, :, 0],
+            )
+            torch.add(
+                self._base_x * (a10 * sy),
+                self._base_y * (a11 * sy) + (a12 * sy),
+                out=self._grid_uv_buf[0, :, :, 1],
+            )
+            grid_uv = self._grid_uv_buf
+
+        self._grid_cache_key = key
+        self._grid_cache_y = grid_y
+        self._grid_cache_uv = grid_uv
+        return grid_y, grid_uv
 
     @staticmethod
     def _apply_gpu_rotation(tensor_nchw, rotation: int):
@@ -1126,70 +1387,99 @@ class GPUFrameRenderer:
         import torch.nn.functional as F
 
         eff_tp = self._effective_transform(zoom_override)
-        t_u8 = self._pinned_upload(yuv_arr)
-        self._ev0.record()
 
-        y_p = t_u8[:coded_h, :coded_w].unsqueeze(0).unsqueeze(0).float()
-        if fmt == "nv12":
-            uv_p = (
-                t_u8[coded_h:, :coded_w]
-                .reshape(coded_h // 2, coded_w // 2, 2)
-                .permute(2, 0, 1)
-                .unsqueeze(0)
-                .float()
-            )
+        roi_box = None
+        matrix = None
+        if rotation == 0:
+            matrix, _ = compute_clamped_affine(coded_w, coded_h, center_xy, eff_tp)
+            roi_box = self._compute_roi_aabb(matrix, coded_w, coded_h, align_even=True)
+
+        if roi_box is not None and matrix is not None:
+            rx0, ry0, rx1, ry1 = roi_box
+            disp_w = rx1 - rx0
+            disp_h = ry1 - ry0
+            y_roi = yuv_arr[ry0:ry1, rx0:rx1]
+            y_p = self._pinned_upload_flat("_pin_y_flat", y_roi).unsqueeze(0).unsqueeze(0).float()
+
+            if fmt == "nv12":
+                uv_full = yuv_arr[coded_h : coded_h + coded_h // 2, :coded_w].reshape(
+                    coded_h // 2, coded_w // 2, 2
+                )
+                uv_roi = uv_full[ry0 // 2 : ry1 // 2, rx0 // 2 : rx1 // 2, :]
+                uv_p = (
+                    self._pinned_upload_flat("_pin_uv_flat", uv_roi)
+                    .permute(2, 0, 1)
+                    .unsqueeze(0)
+                    .float()
+                )
+            else:
+                u_rows = coded_h // 4
+                u_full = yuv_arr[coded_h : coded_h + u_rows, :coded_w].reshape(
+                    coded_h // 2, coded_w // 2
+                )
+                v_full = yuv_arr[coded_h + u_rows :, :coded_w].reshape(
+                    coded_h // 2, coded_w // 2
+                )
+                u_g = self._pinned_upload_flat(
+                    "_pin_u_flat", u_full[ry0 // 2 : ry1 // 2, rx0 // 2 : rx1 // 2]
+                )
+                v_g = self._pinned_upload_flat(
+                    "_pin_v_flat", v_full[ry0 // 2 : ry1 // 2, rx0 // 2 : rx1 // 2]
+                )
+                uv_p = torch.stack((u_g, v_g), dim=0).unsqueeze(0).float()
+
+            if self._ev0 is not None:
+                self._ev0.record()
+
+            mat_use = matrix.copy()
+            mat_use[0, 2] = matrix[0, 2] + matrix[0, 0] * rx0 + matrix[0, 1] * ry0
+            mat_use[1, 2] = matrix[1, 2] + matrix[1, 0] * rx0 + matrix[1, 1] * ry0
         else:
-            u_rows = coded_h // 4
-            u_p = t_u8[coded_h : coded_h + u_rows, :coded_w].reshape(
-                1, 1, coded_h // 2, coded_w // 2
-            ).float()
-            v_p = t_u8[coded_h + u_rows :, :coded_w].reshape(
-                1, 1, coded_h // 2, coded_w // 2
-            ).float()
-            uv_p = torch.cat([u_p, v_p], dim=1)
+            t_u8 = self._pinned_upload(yuv_arr)
+            if self._ev0 is not None:
+                self._ev0.record()
 
-        if rotation in (90, 180, 270):
-            y_p = self._apply_gpu_rotation(y_p, rotation)
-            uv_p = self._apply_gpu_rotation(uv_p, rotation)
+            y_p = t_u8[:coded_h, :coded_w].unsqueeze(0).unsqueeze(0).float()
+            if fmt == "nv12":
+                uv_p = (
+                    t_u8[coded_h:, :coded_w]
+                    .reshape(coded_h // 2, coded_w // 2, 2)
+                    .permute(2, 0, 1)
+                    .unsqueeze(0)
+                    .float()
+                )
+            else:
+                u_rows = coded_h // 4
+                u_p = t_u8[coded_h : coded_h + u_rows, :coded_w].reshape(
+                    1, 1, coded_h // 2, coded_w // 2
+                ).float()
+                v_p = t_u8[coded_h + u_rows :, :coded_w].reshape(
+                    1, 1, coded_h // 2, coded_w // 2
+                ).float()
+                uv_p = torch.cat([u_p, v_p], dim=1)
 
-        disp_h = int(y_p.shape[2])
-        disp_w = int(y_p.shape[3])
+            if rotation in (90, 180, 270):
+                y_p = self._apply_gpu_rotation(y_p, rotation)
+                uv_p = self._apply_gpu_rotation(uv_p, rotation)
 
-        matrix, _ = compute_clamped_affine(disp_w, disp_h, center_xy, eff_tp)
-        theta_np = affine_to_torch_theta(matrix, disp_w, disp_h, self.out_w, self.out_h)
-        theta_gpu = torch.from_numpy(theta_np).unsqueeze(0).to(self.device, non_blocking=True)
+            disp_h = int(y_p.shape[2])
+            disp_w = int(y_p.shape[3])
+            mat_use = matrix if matrix is not None else compute_clamped_affine(disp_w, disp_h, center_xy, eff_tp)[0]
 
-        gy = F.affine_grid(theta_gpu, (1, 1, self.out_h, self.out_w), align_corners=True)
+        theta_np = affine_to_torch_theta(mat_use, disp_w, disp_h, self.out_w, self.out_h)
+        gy, gy_uv = self._get_affine_grids(theta_np, disp_w, disp_h, need_uv=True)
+
         wy = F.grid_sample(
             y_p, gy, mode="bicubic", padding_mode="reflection", align_corners=True
         )[0, 0]
-
-        uv_key = (disp_w, disp_h)
-        uv_scale = self._uv_scale_cache.get(uv_key)
-        if uv_scale is None:
-            uv_scale = torch.tensor(
-                [(disp_w - 1.0) / float(disp_w), (disp_h - 1.0) / float(disp_h)],
-                device=self.device,
-                dtype=torch.float32,
-            ).view(1, 1, 1, 2)
-            self._uv_scale_cache[uv_key] = uv_scale
-
         wuv = F.grid_sample(
-            uv_p,
-            gy * uv_scale,
-            mode="bilinear",
-            padding_mode="reflection",
-            align_corners=False,
+            uv_p, gy_uv, mode="bilinear", padding_mode="reflection", align_corners=False
         )[0]
 
-        y_lin = (wy - self._y_off) * self._y_scale
-        cb = (wuv[0] - 128.0) * self._c_scale
-        cr = (wuv[1] - 128.0) * self._c_scale
-
-        r = y_lin + self._cr_to_r * cr
-        b = y_lin + self._cb_to_b * cb
-        g = y_lin - self._cr_to_g * cr - self._cb_to_g * cb
-        return torch.stack([b, g, r], dim=2).clamp_(0.0, 255.0).mul_(1.0 / 255.0)
+        # Single fused GEMM YUV -> BGR [0, 1] (replaces 14 unfused elementwise kernels)
+        yuv_flat = torch.stack((wy, wuv[0], wuv[1]), dim=2).view(-1, 3)
+        bgr_flat = torch.addmm(self._b_yuv2bgr, yuv_flat, self._m_yuv2bgr)
+        return bgr_flat.view(self.out_h, self.out_w, 3).clamp_(0.0, 1.0)
 
     def _warp_bgr_to_bgr01(
         self,
@@ -1202,19 +1492,222 @@ class GPUFrameRenderer:
 
         eff_tp = self._effective_transform(zoom_override)
         src_h, src_w = frame_bgr.shape[:2]
-        t_u8 = self._pinned_upload(frame_bgr)
-        self._ev0.record()
+        matrix, _ = compute_clamped_affine(src_w, src_h, center_xy, eff_tp)
+        roi_box = self._compute_roi_aabb(matrix, src_w, src_h, align_even=False)
+
+        if roi_box is not None:
+            rx0, ry0, rx1, ry1 = roi_box
+            disp_w = rx1 - rx0
+            disp_h = ry1 - ry0
+            t_u8 = self._pinned_upload_flat("_pin_y_flat", frame_bgr[ry0:ry1, rx0:rx1, :])
+            mat_use = matrix.copy()
+            mat_use[0, 2] = matrix[0, 2] + matrix[0, 0] * rx0 + matrix[0, 1] * ry0
+            mat_use[1, 2] = matrix[1, 2] + matrix[1, 0] * rx0 + matrix[1, 1] * ry0
+        else:
+            disp_w, disp_h = src_w, src_h
+            t_u8 = self._pinned_upload(frame_bgr)
+            mat_use = matrix
+
+        if self._ev0 is not None:
+            self._ev0.record()
 
         src_nchw = t_u8.permute(2, 0, 1).unsqueeze(0).float().mul_(1.0 / 255.0)
-        matrix, _ = compute_clamped_affine(src_w, src_h, center_xy, eff_tp)
-        theta_np = affine_to_torch_theta(matrix, src_w, src_h, self.out_w, self.out_h)
-        theta_gpu = torch.from_numpy(theta_np).unsqueeze(0).to(self.device, non_blocking=True)
-
-        grid = F.affine_grid(theta_gpu, (1, 3, self.out_h, self.out_w), align_corners=True)
+        theta_np = affine_to_torch_theta(mat_use, disp_w, disp_h, self.out_w, self.out_h)
+        grid, _ = self._get_affine_grids(theta_np, disp_w, disp_h, need_uv=False)
         warped = F.grid_sample(
             src_nchw, grid, mode="bicubic", padding_mode="reflection", align_corners=True
         )[0]
         return warped.permute(1, 2, 0).contiguous().clamp_(0.0, 1.0)
+
+    def _bgr_nchw_to_nv12_gpu(self, bgr_nchw):
+        """Zero-permute NCHW (1, 3, H, W) BGR [0,1] -> uint8 NV12 via 1x1 conv2d (~0.89ms)."""
+        import torch
+        import torch.nn.functional as F
+
+        is_f16 = bgr_nchw.dtype == torch.float16
+        w_y = self._w_bgr2y_c16 if is_f16 else self._w_bgr2y_c32
+        b_y = self._b_bgr2y_f16 if is_f16 else self._b_bgr2y_f32
+        w_uv = self._w_bgr2uv_c16 if is_f16 else self._w_bgr2uv_c32
+        b_uv = self._b_bgr2uv_f16 if is_f16 else self._b_bgr2uv_f32
+        y_min, y_max = self._y_clamp
+        c_min, c_max = self._c_clamp
+
+        y_out = (
+            F.conv2d(bgr_nchw, w_y, b_y)[0, 0]
+            .round_()
+            .clamp_(y_min, y_max)
+            .to(torch.uint8)
+        )
+        bgr_half = F.avg_pool2d(bgr_nchw, kernel_size=2, stride=2)
+        uv_out = (
+            F.conv2d(bgr_half, w_uv, b_uv)[0]
+            .round_()
+            .clamp_(c_min, c_max)
+            .to(torch.uint8)
+            .permute(1, 2, 0)
+            .reshape(self.out_h // 2, self.out_w)
+        )
+        return torch.cat((y_out, uv_out), dim=0)
+
+    def _bgr01_to_nv12_gpu(self, t_bgr_01):
+        """Convert (out_h, out_w, 3) BGR [0,1] (FP16 or FP32) to uint8 NV12 on GPU."""
+        return self._bgr_nchw_to_nv12_gpu(t_bgr_01.permute(2, 0, 1).unsqueeze(0))
+
+    def _render_yuv_nv12_nchw_fast(
+        self,
+        yuv_arr: np.ndarray,
+        fmt: str,
+        coded_w: int,
+        coded_h: int,
+        rotation: int,
+        center_xy: tuple[float, float],
+        out_pin,
+        zoom_override: float | None,
+        async_d2h: bool,
+    ):
+        """Zero-permute NCHW fast path for 8-bit NVENC export (ROI -> FP32 warp -> FP16 LUT -> WM -> NV12)."""
+        import torch
+        import torch.nn.functional as F
+
+        with torch.inference_mode():
+            eff_tp = self._effective_transform(zoom_override)
+
+            roi_box = None
+            matrix = None
+            if rotation == 0:
+                matrix, _ = compute_clamped_affine(coded_w, coded_h, center_xy, eff_tp)
+                roi_box = self._compute_roi_aabb(matrix, coded_w, coded_h, align_even=True)
+
+            if roi_box is not None and matrix is not None:
+                rx0, ry0, rx1, ry1 = roi_box
+                disp_w = rx1 - rx0
+                disp_h = ry1 - ry0
+                y_roi = yuv_arr[ry0:ry1, rx0:rx1]
+                y_p = self._pinned_upload_flat("_pin_y_flat", y_roi).unsqueeze(0).unsqueeze(0).float()
+
+                if fmt == "nv12":
+                    uv_full = yuv_arr[coded_h : coded_h + coded_h // 2, :coded_w].reshape(
+                        coded_h // 2, coded_w // 2, 2
+                    )
+                    uv_roi = uv_full[ry0 // 2 : ry1 // 2, rx0 // 2 : rx1 // 2, :]
+                    uv_p = (
+                        self._pinned_upload_flat("_pin_uv_flat", uv_roi)
+                        .permute(2, 0, 1)
+                        .unsqueeze(0)
+                        .float()
+                    )
+                else:
+                    u_rows = coded_h // 4
+                    u_full = yuv_arr[coded_h : coded_h + u_rows, :coded_w].reshape(
+                        coded_h // 2, coded_w // 2
+                    )
+                    v_full = yuv_arr[coded_h + u_rows :, :coded_w].reshape(
+                        coded_h // 2, coded_w // 2
+                    )
+                    u_g = self._pinned_upload_flat(
+                        "_pin_u_flat", u_full[ry0 // 2 : ry1 // 2, rx0 // 2 : rx1 // 2]
+                    )
+                    v_g = self._pinned_upload_flat(
+                        "_pin_v_flat", v_full[ry0 // 2 : ry1 // 2, rx0 // 2 : rx1 // 2]
+                    )
+                    uv_p = torch.stack((u_g, v_g), dim=0).unsqueeze(0).float()
+
+                mat_use = matrix.copy()
+                mat_use[0, 2] = matrix[0, 2] + matrix[0, 0] * rx0 + matrix[0, 1] * ry0
+                mat_use[1, 2] = matrix[1, 2] + matrix[1, 0] * rx0 + matrix[1, 1] * ry0
+            else:
+                t_u8 = self._pinned_upload(yuv_arr)
+                y_p = t_u8[:coded_h, :coded_w].unsqueeze(0).unsqueeze(0).float()
+                if fmt == "nv12":
+                    uv_p = (
+                        t_u8[coded_h:, :coded_w]
+                        .reshape(coded_h // 2, coded_w // 2, 2)
+                        .permute(2, 0, 1)
+                        .unsqueeze(0)
+                        .float()
+                    )
+                else:
+                    u_rows = coded_h // 4
+                    u_p = t_u8[coded_h : coded_h + u_rows, :coded_w].reshape(
+                        1, 1, coded_h // 2, coded_w // 2
+                    ).float()
+                    v_p = t_u8[coded_h + u_rows :, :coded_w].reshape(
+                        1, 1, coded_h // 2, coded_w // 2
+                    ).float()
+                    uv_p = torch.cat([u_p, v_p], dim=1)
+
+                if rotation in (90, 180, 270):
+                    y_p = self._apply_gpu_rotation(y_p, rotation)
+                    uv_p = self._apply_gpu_rotation(uv_p, rotation)
+
+                disp_h = int(y_p.shape[2])
+                disp_w = int(y_p.shape[3])
+                mat_use = (
+                    matrix
+                    if matrix is not None
+                    else compute_clamped_affine(disp_w, disp_h, center_xy, eff_tp)[0]
+                )
+
+            theta_np = affine_to_torch_theta(mat_use, disp_w, disp_h, self.out_w, self.out_h)
+            gy, gy_uv = self._get_affine_grids(theta_np, disp_w, disp_h, need_uv=True)
+
+            wy = F.grid_sample(
+                y_p, gy, mode="bicubic", padding_mode="reflection", align_corners=True
+            )
+            wuv = F.grid_sample(
+                uv_p, gy_uv, mode="bilinear", padding_mode="reflection", align_corners=False
+            )
+
+            if self._lut_tensor is not None:
+                # Direct FP16 YUV -> RGB[-1,1] grid -> 33^3 LUT -> NCHW (zero full-frame permutes!)
+                y_h = wy[0, 0].half()
+                u_h = wuv[0, 0].half()
+                v_h = wuv[0, 1].half()
+                r_g = (y_h * self._yr_c + v_h * self._vr_c + self._br_c).clamp_(-1.0, 1.0)
+                g_g = (y_h * self._yg_c + u_h * self._ug_c + v_h * self._vg_c + self._bg_c).clamp_(-1.0, 1.0)
+                b_g = (y_h * self._yb_c + u_h * self._ub_c + self._bb_c).clamp_(-1.0, 1.0)
+                lut_grid = torch.stack((r_g, g_g, b_g), dim=-1).view(1, 1, self.out_h, self.out_w, 3)
+                lut_t = (
+                    self._lut_tensor
+                    if self._lut_tensor.dtype == torch.float16
+                    else self._lut_tensor.half()
+                )
+                bgr_nchw = F.grid_sample(
+                    lut_t,
+                    lut_grid,
+                    mode="bilinear",
+                    padding_mode="border",
+                    align_corners=True,
+                )[:, :, 0, :, :].clamp_(0.0, 1.0)
+            else:
+                yuv_nchw = torch.cat((wy, wuv), dim=1).half()
+                bgr_nchw = F.conv2d(yuv_nchw, self._w_yuv2bgr16, self._b_yuv2bgr16).clamp_(0.0, 1.0)
+
+            if self._wm_rect is not None and self._wm_fg16 is not None:
+                x0, y0, x1, y1 = self._wm_rect
+                roi = bgr_nchw[:, :, y0:y1, x0:x1]
+                bgr_nchw[:, :, y0:y1, x0:x1] = (
+                    self._wm_fg16_chw * self._wm_alpha16_chw + roi * self._wm_1m_alpha16_chw
+                )
+
+            out_u8 = self._bgr_nchw_to_nv12_gpu(bgr_nchw)
+
+            if async_d2h and out_pin is not None:
+                ready_ev = torch.cuda.Event(enable_timing=False)
+                done_ev = torch.cuda.Event(enable_timing=False)
+                compute_stream = torch.cuda.current_stream(self.device)
+                ready_ev.record(compute_stream)
+                out_u8.record_stream(self._d2h_stream)
+                with torch.cuda.stream(self._d2h_stream):
+                    self._d2h_stream.wait_event(ready_ev)
+                    out_pin.copy_(out_u8, non_blocking=True)
+                    done_ev.record(self._d2h_stream)
+                return out_pin.numpy(), done_ev, (0.0, 0.0, 0.0)
+
+            if out_pin is not None:
+                out_pin.copy_(out_u8, non_blocking=False)
+                return out_pin.numpy(), (0.0, 0.0, 0.0)
+            return out_u8.cpu().numpy(), (0.0, 0.0, 0.0)
 
     def render_graded_only(
         self,
@@ -1227,7 +1720,7 @@ class GPUFrameRenderer:
         zoom_override: float | None = None,
         as_tensor: bool = False,
     ):
-        """Stage 1 + Stage 2: Warp (Affine + Auto Zoom) and apply 33^3 LUT without watermark."""
+        """Stage 1 + Stage 2: Warp (FP32 ROI Affine + Auto Zoom) and apply 33^3 LUT without watermark."""
         import torch
 
         with torch.inference_mode():
@@ -1247,13 +1740,15 @@ class GPUFrameRenderer:
                     center_xy,
                     zoom_override=zoom_override,
                 )
-            self._ev1.record()
+            if self._ev1 is not None:
+                self._ev1.record()
             if self._lut_tensor is not None:
                 t_bgr_01 = apply_lut3d_tensor(t_bgr_01, self._lut_tensor)
-            self._ev2.record()
+            if self._ev2 is not None:
+                self._ev2.record()
             if as_tensor:
                 return t_bgr_01
-            out_u8 = torch.round(t_bgr_01.mul(255.0)).clamp_(0.0, 255.0).to(torch.uint8)
+            out_u8 = torch.round(t_bgr_01.float().mul(255.0)).clamp_(0.0, 255.0).to(torch.uint8)
             return out_u8.cpu().numpy()
 
     def apply_watermark_only(
@@ -1261,16 +1756,21 @@ class GPUFrameRenderer:
         graded,
         out_pin=None,
         in_place: bool = True,
-    ) -> tuple[np.ndarray, tuple[float, float, float]]:
-        """Stage 4: Composite watermark ROI onto graded frame and download uint8 BGR."""
+        output_format: str = "bgr24",
+        async_d2h: bool = False,
+    ):
+        """Stage 4: Composite watermark ROI onto graded frame and download BGR24 or NV12."""
         import torch
 
         with torch.inference_mode():
             if isinstance(graded, np.ndarray):
                 t_u8 = self._pinned_upload(graded)
-                self._ev0.record()
-                self._ev1.record()
-                self._ev2.record()
+                if self._ev0 is not None:
+                    self._ev0.record()
+                if self._ev1 is not None:
+                    self._ev1.record()
+                if self._ev2 is not None:
+                    self._ev2.record()
                 t_bgr_01 = t_u8.float().mul_(1.0 / 255.0)
             else:
                 t_bgr_01 = graded if in_place else graded.clone()
@@ -1278,34 +1778,60 @@ class GPUFrameRenderer:
             if self._wm_rect is not None and self._wm_fg is not None and self._wm_alpha is not None:
                 x0, y0, x1, y1 = self._wm_rect
                 roi = t_bgr_01[y0:y1, x0:x1]
-                t_bgr_01[y0:y1, x0:x1] = self._wm_fg * self._wm_alpha + roi * (1.0 - self._wm_alpha)
+                if t_bgr_01.dtype == torch.float16 and self._wm_fg16 is not None:
+                    t_bgr_01[y0:y1, x0:x1] = (
+                        self._wm_fg16 * self._wm_alpha16 + roi * self._wm_1m_alpha16
+                    )
+                else:
+                    if t_bgr_01.dtype != torch.float32:
+                        t_bgr_01 = t_bgr_01.float()
+                        roi = t_bgr_01[y0:y1, x0:x1]
+                    t_bgr_01[y0:y1, x0:x1] = (
+                        self._wm_fg * self._wm_alpha + roi * self._wm_1m_alpha
+                    )
 
-            self._ev3.record()
-            out_u8 = torch.round(t_bgr_01.mul_(255.0)).clamp_(0.0, 255.0).to(torch.uint8)
+            if self._ev3 is not None:
+                self._ev3.record()
+
+            if output_format == "nv12":
+                out_u8 = self._bgr01_to_nv12_gpu(t_bgr_01)
+            else:
+                out_u8 = torch.round(t_bgr_01.mul_(255.0)).clamp_(0.0, 255.0).to(torch.uint8)
+
+            if async_d2h and out_pin is not None:
+                # Overlap D2H DMA on dedicated copy stream with next frame's GPU compute
+                ready_ev = torch.cuda.Event(enable_timing=False)
+                done_ev = torch.cuda.Event(enable_timing=False)
+                compute_stream = torch.cuda.current_stream(self.device)
+                ready_ev.record(compute_stream)
+                out_u8.record_stream(self._d2h_stream)
+                with torch.cuda.stream(self._d2h_stream):
+                    self._d2h_stream.wait_event(ready_ev)
+                    out_pin.copy_(out_u8, non_blocking=True)
+                    done_ev.record(self._d2h_stream)
+                out_np = out_pin.numpy()
+                return out_np, done_ev, (0.0, 0.0, 0.0)
+
             if out_pin is not None:
                 out_pin.copy_(out_u8, non_blocking=False)
                 out_np = out_pin.numpy()
             else:
                 out_np = out_u8.cpu().numpy()
 
-            try:
-                t_xfm = self._ev0.elapsed_time(self._ev1) * 1e-3
-                t_grd = self._ev1.elapsed_time(self._ev2) * 1e-3
-                t_wm = self._ev2.elapsed_time(self._ev3) * 1e-3
-            except Exception:
-                t_xfm = t_grd = t_wm = 0.0
+            t_xfm = t_grd = t_wm = 0.0
+            if (
+                self._ev0 is not None
+                and self._ev1 is not None
+                and self._ev2 is not None
+                and self._ev3 is not None
+            ):
+                try:
+                    t_xfm = self._ev0.elapsed_time(self._ev1) * 1e-3
+                    t_grd = self._ev1.elapsed_time(self._ev2) * 1e-3
+                    t_wm = self._ev2.elapsed_time(self._ev3) * 1e-3
+                except Exception:
+                    t_xfm = t_grd = t_wm = 0.0
             return out_np, (t_xfm, t_grd, t_wm)
-
-    def _finish_frame(
-        self,
-        t_bgr_01,
-        out_pin,
-    ) -> tuple[np.ndarray, tuple[float, float, float]]:
-        self._ev1.record()
-        if self._lut_tensor is not None:
-            t_bgr_01 = apply_lut3d_tensor(t_bgr_01, self._lut_tensor)
-        self._ev2.record()
-        return self.apply_watermark_only(t_bgr_01, out_pin=out_pin, in_place=True)
 
     def _effective_transform(self, zoom_override: float | None) -> TransformParams:
         if (
@@ -1333,8 +1859,27 @@ class GPUFrameRenderer:
         center_xy: tuple[float, float],
         out_pin=None,
         zoom_override: float | None = None,
-    ) -> tuple[np.ndarray, tuple[float, float, float]]:
+        output_format: str = "bgr24",
+        async_d2h: bool = False,
+    ):
         """Warp YUV420/NV12 on GPU before YUV->BGR conversion, then grade & watermark."""
+        if (
+            output_format == "nv12"
+            and self.use_fp16_lut
+            and not self.profile_gpu_events
+            and (self.apply_grade_on_gpu or self.grade_params.is_identity())
+        ):
+            return self._render_yuv_nv12_nchw_fast(
+                yuv_arr=yuv_arr,
+                fmt=fmt,
+                coded_w=coded_w,
+                coded_h=coded_h,
+                rotation=rotation,
+                center_xy=center_xy,
+                out_pin=out_pin,
+                zoom_override=zoom_override,
+                async_d2h=async_d2h,
+            )
         t_bgr_01 = self.render_graded_only(
             yuv_arr,
             fmt,
@@ -1345,7 +1890,13 @@ class GPUFrameRenderer:
             zoom_override=zoom_override,
             as_tensor=True,
         )
-        return self.apply_watermark_only(t_bgr_01, out_pin=out_pin, in_place=True)
+        return self.apply_watermark_only(
+            t_bgr_01,
+            out_pin=out_pin,
+            in_place=True,
+            output_format=output_format,
+            async_d2h=async_d2h,
+        )
 
     def render_bgr(
         self,
@@ -1353,7 +1904,9 @@ class GPUFrameRenderer:
         center_xy: tuple[float, float],
         out_pin=None,
         zoom_override: float | None = None,
-    ) -> tuple[np.ndarray, tuple[float, float, float]]:
+        output_format: str = "bgr24",
+        async_d2h: bool = False,
+    ):
         """Warp post-rotation BGR24 on GPU (bicubic), then grade & watermark."""
         t_bgr_01 = self.render_graded_only(
             frame_bgr,
@@ -1365,7 +1918,13 @@ class GPUFrameRenderer:
             zoom_override=zoom_override,
             as_tensor=True,
         )
-        return self.apply_watermark_only(t_bgr_01, out_pin=out_pin, in_place=True)
+        return self.apply_watermark_only(
+            t_bgr_01,
+            out_pin=out_pin,
+            in_place=True,
+            output_format=output_format,
+            async_d2h=async_d2h,
+        )
 
 
 def _iter_export_frames(
@@ -1386,12 +1945,13 @@ def _iter_export_frames(
 
     container = None
     stream = None
+    dec_gen = None
     first_frame = None
     first_arr = None
     fmt = "bgr24"
     backend = "pyav_cpu_bgr24"
 
-    if use_hw_decode:
+    if use_hw_decode and not _should_prefer_cpu_decode(meta, use_hw_decode):
         try:
             from av.codec.hwaccel import HWAccel
 
@@ -1401,7 +1961,9 @@ def _iter_export_frames(
             )
             try:
                 cand_s = cand_c.streams.video[0]
-                for fr in cand_c.decode(cand_s):
+                cand_gen = iter(cand_c.decode(cand_s))
+                fr = next(cand_gen, None)
+                if fr is not None:
                     arr = fr.to_ndarray(format="nv12")
                     cw, ch = int(fr.width), int(fr.height)
                     if (
@@ -1412,11 +1974,11 @@ def _iter_export_frames(
                     ):
                         container = cand_c
                         stream = cand_s
+                        dec_gen = cand_gen
                         first_frame = fr
                         first_arr = arr
                         fmt = "nv12"
                         backend = "pyav_cuda_nv12"
-                    break
             except Exception:
                 pass
             if container is None:
@@ -1428,7 +1990,9 @@ def _iter_export_frames(
         container = av.open(str(source_video))
         stream = container.streams.video[0]
         stream.thread_type = "AUTO"
-        for fr in container.decode(stream):
+        dec_gen = iter(container.decode(stream))
+        fr = next(dec_gen, None)
+        if fr is not None:
             first_frame = fr
             cw, ch = int(fr.width), int(fr.height)
             pname = getattr(getattr(fr, "format", None), "name", "")
@@ -1443,10 +2007,9 @@ def _iter_export_frames(
                 first_arr = np.ascontiguousarray(_apply_rotation(bgr, rotation))
                 fmt = "bgr24"
                 backend = "pyav_cpu_bgr24"
-            break
 
     try:
-        if first_frame is None or first_arr is None or stream is None:
+        if first_frame is None or first_arr is None or stream is None or dec_gen is None:
             return
 
         cw = int(first_frame.width)
@@ -1455,7 +2018,7 @@ def _iter_export_frames(
         yield (0, pts0, fmt, first_arr, backend, cw, ch, rotation)
 
         idx = 1
-        for fr in container.decode(stream):
+        for fr in dec_gen:
             pts = _calc_pts(fr, stream, idx)
             if fmt == "bgr24":
                 bgr = fr.to_ndarray(format="bgr24")
@@ -1517,12 +2080,13 @@ def _iter_segment_cfr_frames(
 
     container = None
     stream = None
+    dec_gen = None
     fmt = "bgr24"
     backend = "pyav_cpu_bgr24"
     first_frame = None
     first_arr = None
 
-    def _open_with_seek(use_cuda: bool) -> tuple[object | None, object | None, str, str, object | None, np.ndarray | None]:
+    def _open_with_seek(use_cuda: bool):
         cand_c = None
         try:
             if use_cuda:
@@ -1549,16 +2113,16 @@ def _iter_segment_cfr_frames(
                 except Exception:
                     cand_c.seek(0, any_frame=False, backward=True)
 
-            fr0 = None
+            cand_gen = iter(cand_c.decode(cand_s))
+            fr0 = next(cand_gen, None)
             arr0 = None
             f_fmt = "bgr24"
             b_name = "pyav_cpu_bgr24"
-            for fr in cand_c.decode(cand_s):
-                fr0 = fr
-                cw, ch = int(fr.width), int(fr.height)
+            if fr0 is not None:
+                cw, ch = int(fr0.width), int(fr0.height)
                 if use_cuda:
                     try:
-                        cand_arr = fr.to_ndarray(format="nv12")
+                        cand_arr = fr0.to_ndarray(format="nv12")
                         if (
                             cw % 2 == 0
                             and ch % 2 == 0
@@ -1572,52 +2136,52 @@ def _iter_segment_cfr_frames(
                         arr0 = None
                     if arr0 is None:
                         cand_c.close()
-                        return None, None, "bgr24", "", None, None
+                        return None, None, None, "bgr24", "", None, None
                 else:
-                    pname = getattr(getattr(fr, "format", None), "name", "")
+                    pname = getattr(getattr(fr0, "format", None), "name", "")
                     if pname in ("yuv420p", "yuvj420p") and cw % 2 == 0 and ch % 2 == 0:
-                        cand_arr = fr.to_ndarray(format="yuv420p")
+                        cand_arr = fr0.to_ndarray(format="yuv420p")
                         if cand_arr.ndim == 2 and cand_arr.shape == (ch * 3 // 2, cw):
                             arr0 = cand_arr
                             f_fmt = "yuv420p"
                             b_name = "pyav_cpu_yuv420p"
                     if arr0 is None:
-                        arr0 = _convert_frame(fr, "bgr24")
+                        arr0 = _convert_frame(fr0, "bgr24")
                         f_fmt = "bgr24"
                         b_name = "pyav_cpu_bgr24"
-                break
             if fr0 is None or arr0 is None:
                 cand_c.close()
-                return None, None, "bgr24", "", None, None
+                return None, None, None, "bgr24", "", None, None
             # Sparse-keyframe safety: if seek landed after start_sec + 0.08s, restart from 0
             pts0 = _calc_pts(fr0, cand_s, 0)
             if start_sec > 0.5 and pts0 > start_sec + 0.08:
                 cand_c.seek(0, any_frame=False, backward=True)
-                for fr in cand_c.decode(cand_s):
-                    fr0 = fr
-                    arr0 = _convert_frame(fr, f_fmt)
-                    break
-            return cand_c, cand_s, f_fmt, b_name, fr0, arr0
+                cand_gen = iter(cand_c.decode(cand_s))
+                fr0 = next(cand_gen, None)
+                if fr0 is None:
+                    cand_c.close()
+                    return None, None, None, "bgr24", "", None, None
+                arr0 = _convert_frame(fr0, f_fmt)
+            return cand_c, cand_s, cand_gen, f_fmt, b_name, fr0, arr0
         except Exception:
             if cand_c is not None:
                 try:
                     cand_c.close()
                 except Exception:
                     pass
-            return None, None, "bgr24", "", None, None
+            return None, None, None, "bgr24", "", None, None
 
-    if use_hw_decode:
-        container, stream, fmt, backend, first_frame, first_arr = _open_with_seek(True)
+    if use_hw_decode and not _should_prefer_cpu_decode(meta, use_hw_decode):
+        container, stream, dec_gen, fmt, backend, first_frame, first_arr = _open_with_seek(True)
     if container is None:
-        container, stream, fmt, backend, first_frame, first_arr = _open_with_seek(False)
+        container, stream, dec_gen, fmt, backend, first_frame, first_arr = _open_with_seek(False)
 
     try:
-        if container is None or stream is None or first_frame is None or first_arr is None:
+        if container is None or stream is None or dec_gen is None or first_frame is None or first_arr is None:
             return
         if timing is not None and not timing.decode_backend:
             timing.decode_backend = backend
 
-        dec_gen = container.decode(stream)
         src_idx = 0
         curr_item = (
             src_idx,
@@ -1977,6 +2541,7 @@ class VideoExporter:
         config: ExportConfig,
         capabilities: dict[str, bool] | None = None,
         lut3d_cube_path: str | Path | None = None,
+        input_pix_fmt: str = "bgr24",
     ) -> tuple[list[str], str, str, Path]:
         """Build complete FFmpeg CLI command; returns (cmd, encoder_name, audio_mode, final_out_path)."""
         ff = config.ffmpeg_path or self.ffmpeg_path
@@ -1997,6 +2562,20 @@ class VideoExporter:
             src_meta=meta,
             capabilities=capabilities,
         )
+        direct_nv12 = (
+            input_pix_fmt == "nv12"
+            and lut3d_cube_path is None
+            and encoder_name in ("h264_nvenc", "hevc_nvenc")
+            and target_pix_fmt == "yuv420p"
+        )
+        eff_in_pix_fmt = "nv12" if direct_nv12 else "bgr24"
+        if direct_nv12:
+            # Feed NV12 natively into NVENC to eliminate CPU swscale conversion
+            codec_args = list(codec_args)
+            for idx_arg in range(len(codec_args) - 1):
+                if codec_args[idx_arg] == "-pix_fmt" and codec_args[idx_arg + 1] == "yuv420p":
+                    codec_args[idx_arg + 1] = "nv12"
+                    break
 
         audio_mode, audio_args = resolve_audio_args(
             has_audio=meta.has_audio,
@@ -2018,7 +2597,7 @@ class VideoExporter:
             "-vcodec",
             "rawvideo",
             "-pix_fmt",
-            "bgr24",
+            eff_in_pix_fmt,
             "-s",
             f"{out_w}x{out_h}",
             "-r",
@@ -2039,7 +2618,10 @@ class VideoExporter:
         if lut3d_cube_path is not None:
             vf_parts.append(format_ffmpeg_lut3d_filter(lut3d_cube_path))
         if config.preserve_color_metadata:
-            vf_parts.append(meta.color.to_ffmpeg_filter(target_pix_fmt, default_bt709=True))
+            if direct_nv12:
+                vf_parts.append(meta.color.to_ffmpeg_setparams_filter(default_bt709=True))
+            else:
+                vf_parts.append(meta.color.to_ffmpeg_filter(target_pix_fmt, default_bt709=True))
             cmd.extend(meta.color.to_ffmpeg_args(default_bt709=True))
         if vf_parts:
             cmd.extend(["-vf", ",".join(vf_parts)])
@@ -2062,6 +2644,7 @@ class VideoExporter:
         segment_plan: SegmentPlan,
         config: ExportConfig,
         capabilities: dict[str, bool] | None = None,
+        input_pix_fmt: str = "bgr24",
     ) -> tuple[list[str], str, str, Path]:
         """Build FFmpeg CLI command for multi-segment export with CFR-aligned audio graph."""
         ff = config.ffmpeg_path or self.ffmpeg_path
@@ -2082,6 +2665,18 @@ class VideoExporter:
             src_meta=meta,
             capabilities=capabilities,
         )
+        direct_nv12 = (
+            input_pix_fmt == "nv12"
+            and encoder_name in ("h264_nvenc", "hevc_nvenc")
+            and target_pix_fmt == "yuv420p"
+        )
+        eff_in_pix_fmt = "nv12" if direct_nv12 else "bgr24"
+        if direct_nv12:
+            codec_args = list(codec_args)
+            for idx_arg in range(len(codec_args) - 1):
+                if codec_args[idx_arg] == "-pix_fmt" and codec_args[idx_arg + 1] == "yuv420p":
+                    codec_args[idx_arg + 1] = "nv12"
+                    break
 
         filter_complex, audio_codec_args, audio_mode = build_segment_audio_filtergraph(
             segment_plan=segment_plan,
@@ -2104,7 +2699,7 @@ class VideoExporter:
             "-vcodec",
             "rawvideo",
             "-pix_fmt",
-            "bgr24",
+            eff_in_pix_fmt,
             "-s",
             f"{out_w}x{out_h}",
             "-r",
@@ -2124,7 +2719,10 @@ class VideoExporter:
         # Never attach FFmpeg lut3d here so Stage 3 transitions & Stage 4 watermark stay un-tinted
         vf_parts: list[str] = []
         if config.preserve_color_metadata:
-            vf_parts.append(meta.color.to_ffmpeg_filter(target_pix_fmt, default_bt709=True))
+            if direct_nv12:
+                vf_parts.append(meta.color.to_ffmpeg_setparams_filter(default_bt709=True))
+            else:
+                vf_parts.append(meta.color.to_ffmpeg_filter(target_pix_fmt, default_bt709=True))
             cmd.extend(meta.color.to_ffmpeg_args(default_bt709=True))
         if vf_parts:
             cmd.extend(["-vf", ",".join(vf_parts)])
@@ -2134,22 +2732,6 @@ class VideoExporter:
             cmd.extend(["-movflags", "+faststart"])
         cmd.append(str(out_path))
         return cmd, encoder_name, audio_mode, out_path
-
-    def _render_frame(
-        self,
-        src_bgr: np.ndarray,
-        center_xy: tuple[float, float],
-        transform_params: TransformParams,
-        grade_params: ColorGradeParams,
-        watermark_cfg: WatermarkConfig | None,
-        wm_renderer: WatermarkRenderer,
-        use_gpu_grade: bool,
-    ) -> bytes:
-        reframed = transform_frame(src_bgr, center_xy, transform_params)
-        graded = apply_grade(reframed, grade_params, use_gpu=use_gpu_grade)
-        if watermark_cfg is not None and watermark_cfg.enabled:
-            graded = wm_renderer.apply(graded, watermark_cfg)
-        return np.ascontiguousarray(graded).tobytes()
 
     @staticmethod
     def _zoom_for_pts(track_result: TrackResult, pts: float, default_zoom: float) -> float:
@@ -2241,9 +2823,11 @@ class VideoExporter:
         effective_gpu_grade = bool(cfg.use_gpu_grade and cuda_ok)
 
         # Initialize GPU renderer & pinned output pool before building FFmpeg cmd
-        # so CPU non-watermark exports can cleanly attach FFmpeg's lut3d filter.
+        # so CPU non-watermark exports can cleanly attach FFmpeg's lut3d filter,
+        # and 8-bit NVENC exports can receive direct GPU NV12 frames.
         gpu_renderer: GPUFrameRenderer | None = None
         free_out_q: queue.Queue = queue.Queue()
+        pipe_pix_fmt = "bgr24"
         if effective_gpu_pipeline:
             try:
                 import torch
@@ -2254,14 +2838,35 @@ class VideoExporter:
                     watermark_cfg=watermark_cfg,
                     color_meta=meta.color,
                     apply_grade_on_gpu=effective_gpu_grade,
+                    use_fp16_lut=True,
+                    profile_gpu_events=False,
                 )
                 timing.render_backend = "torch_cuda"
+                probe_enc, _, probe_pix = self.resolve_encoder_spec(
+                    config=cfg,
+                    out_w=out_w,
+                    out_h=out_h,
+                    target_fps=target_fps,
+                    src_meta=meta,
+                )
+                if _should_use_nv12_pipe(
+                    gpu_renderer=gpu_renderer,
+                    encoder_name=probe_enc,
+                    target_pix_fmt=probe_pix,
+                    out_w=out_w,
+                    out_h=out_h,
+                    effective_gpu_grade=effective_gpu_grade,
+                    grade_is_identity=grade.is_identity(),
+                ):
+                    pipe_pix_fmt = "nv12"
+                pin_shape = (out_h * 3 // 2, out_w) if pipe_pix_fmt == "nv12" else (out_h, out_w, 3)
                 for _ in range(q_size + 3):
                     free_out_q.put(
-                        torch.empty((out_h, out_w, 3), dtype=torch.uint8, pin_memory=True)
+                        torch.empty(pin_shape, dtype=torch.uint8, pin_memory=True)
                     )
             except Exception:
                 gpu_renderer = None
+                pipe_pix_fmt = "bgr24"
 
         if gpu_renderer is None:
             timing.render_backend = "cpu_cv2_numpy"
@@ -2301,6 +2906,7 @@ class VideoExporter:
             out_h=out_h,
             config=cfg,
             lut3d_cube_path=temp_cube_path,
+            input_pix_fmt=pipe_pix_fmt,
         )
         out_path.parent.mkdir(parents=True, exist_ok=True)
         use_audio = audio_mode != "none"
@@ -2452,7 +3058,7 @@ class VideoExporter:
                     item, ok = _q_get(q_out)
                     if not ok or item is None:
                         break
-                    kind, out_np, out_pin = item
+                    kind, out_np, out_pin, done_ev = item
                     if kind == "eof":
                         break
                     if kind == "dup":
@@ -2462,6 +3068,8 @@ class VideoExporter:
                             timing.pipe_write_sec += time.perf_counter() - t_w0
                             cfr_frames_written += 1
                     else:
+                        if done_ev is not None:
+                            done_ev.synchronize()
                         t_w0 = time.perf_counter()
                         _write_pipe_frame(proc.stdin, out_np, proc)  # type: ignore[arg-type]
                         timing.pipe_write_sec += time.perf_counter() - t_w0
@@ -2499,7 +3107,7 @@ class VideoExporter:
                 c_idx, c_pts, c_fmt, c_arr, c_w, c_h, c_rot = item
                 if c_fmt == "dup":
                     frames_duplicated += 1
-                    if not _q_put(q_out, ("dup", None, None)):
+                    if not _q_put(q_out, ("dup", None, None, None)):
                         break
                     continue
 
@@ -2507,14 +3115,17 @@ class VideoExporter:
                 frame_zoom = self._zoom_for_pts(track_result, c_pts, transform_params.zoom)
                 out_np = None
                 out_pin = None
+                done_ev = None
 
                 if gpu_renderer is not None:
                     out_pin, ok_pin = _q_get(free_out_q)
                     if not ok_pin:
                         break
+                    use_async = bool(effective_gpu_grade or grade.is_identity())
                     try:
+                        t_gpu0 = time.perf_counter()
                         if c_fmt in ("nv12", "yuv420p"):
-                            out_np, (t_x, t_g, t_w) = gpu_renderer.render_yuv(
+                            res_gpu = gpu_renderer.render_yuv(
                                 c_arr,
                                 c_fmt,
                                 c_w,
@@ -2523,17 +3134,26 @@ class VideoExporter:
                                 center,
                                 out_pin=out_pin,
                                 zoom_override=frame_zoom,
+                                output_format=pipe_pix_fmt,
+                                async_d2h=use_async,
                             )
                         else:
-                            out_np, (t_x, t_g, t_w) = gpu_renderer.render_bgr(
+                            res_gpu = gpu_renderer.render_bgr(
                                 c_arr,
                                 center,
                                 out_pin=out_pin,
                                 zoom_override=frame_zoom,
+                                output_format=pipe_pix_fmt,
+                                async_d2h=use_async,
                             )
-                        timing.transform_sec += t_x
-                        timing.grade_sec += t_g
-                        timing.watermark_sec += t_w
+                        if use_async:
+                            out_np, done_ev, (t_x, t_g, t_w) = res_gpu
+                            timing.transform_sec += time.perf_counter() - t_gpu0
+                        else:
+                            out_np, (t_x, t_g, t_w) = res_gpu
+                            timing.transform_sec += t_x
+                            timing.grade_sec += t_g
+                            timing.watermark_sec += t_w
 
                         # If user disabled GPU grading while keeping GPU pipeline, finish grade+wm on CPU
                         if not effective_gpu_grade and not grade.is_identity():
@@ -2544,14 +3164,20 @@ class VideoExporter:
                                 t_w0 = time.perf_counter()
                                 graded = wm_renderer.apply(graded, watermark_cfg)
                                 timing.watermark_sec += time.perf_counter() - t_w0
-                            out_np = np.ascontiguousarray(graded)
+                            out_np = (
+                                _bgr24_to_nv12_cpu(graded)
+                                if pipe_pix_fmt == "nv12"
+                                else np.ascontiguousarray(graded)
+                            )
                             free_out_q.put(out_pin)
                             out_pin = None
+                            done_ev = None
                     except Exception as exc:
                         if "CUDA" in str(exc).upper() or "OUT OF MEMORY" in str(exc).upper():
                             if out_pin is not None:
                                 free_out_q.put(out_pin)
                                 out_pin = None
+                            done_ev = None
                             gpu_renderer = None
                             timing.render_backend = "cpu_cv2_numpy"
                             out_np = None
@@ -2589,10 +3215,15 @@ class VideoExporter:
                     timing.transform_sec += t1_g - t0_x
                     timing.grade_sec += t2_w - t1_g
                     timing.watermark_sec += t3_w - t2_w
-                    out_np = np.ascontiguousarray(graded)
+                    out_np = (
+                        _bgr24_to_nv12_cpu(graded)
+                        if pipe_pix_fmt == "nv12"
+                        else np.ascontiguousarray(graded)
+                    )
                     out_pin = None
+                    done_ev = None
 
-                if not _q_put(q_out, ("frame", out_np, out_pin)):
+                if not _q_put(q_out, ("frame", out_np, out_pin, done_ev)):
                     if out_pin is not None:
                         free_out_q.put(out_pin)
                     break
@@ -2600,7 +3231,7 @@ class VideoExporter:
             if not stop_event.is_set():
                 while not stop_event.is_set():
                     try:
-                        q_out.put(("eof", None, None), timeout=0.1)
+                        q_out.put(("eof", None, None, None), timeout=0.1)
                         break
                     except queue.Full:
                         continue
@@ -2761,6 +3392,7 @@ class VideoExporter:
 
         gpu_renderer: GPUFrameRenderer | None = None
         out_pin = None
+        pipe_pix_fmt = "bgr24"
         if effective_gpu_pipeline:
             try:
                 import torch
@@ -2771,12 +3403,33 @@ class VideoExporter:
                     watermark_cfg=watermark_cfg,
                     color_meta=meta.color,
                     apply_grade_on_gpu=effective_gpu_grade,
+                    use_fp16_lut=True,
+                    profile_gpu_events=False,
                 )
                 timing.render_backend = "torch_cuda"
-                out_pin = torch.empty((out_h, out_w, 3), dtype=torch.uint8, pin_memory=True)
+                probe_enc, _, probe_pix = self.resolve_encoder_spec(
+                    config=cfg,
+                    out_w=out_w,
+                    out_h=out_h,
+                    target_fps=target_fps,
+                    src_meta=meta,
+                )
+                if _should_use_nv12_pipe(
+                    gpu_renderer=gpu_renderer,
+                    encoder_name=probe_enc,
+                    target_pix_fmt=probe_pix,
+                    out_w=out_w,
+                    out_h=out_h,
+                    effective_gpu_grade=effective_gpu_grade,
+                    grade_is_identity=grade.is_identity(),
+                ):
+                    pipe_pix_fmt = "nv12"
+                pin_shape = (out_h * 3 // 2, out_w) if pipe_pix_fmt == "nv12" else (out_h, out_w, 3)
+                out_pin = torch.empty(pin_shape, dtype=torch.uint8, pin_memory=True)
             except Exception:
                 gpu_renderer = None
                 out_pin = None
+                pipe_pix_fmt = "bgr24"
 
         if gpu_renderer is None:
             timing.render_backend = "cpu_cv2_numpy"
@@ -2789,6 +3442,7 @@ class VideoExporter:
             out_h=out_h,
             segment_plan=segment_plan,
             config=cfg,
+            input_pix_fmt=pipe_pix_fmt,
         )
         out_path.parent.mkdir(parents=True, exist_ok=True)
         use_audio = audio_mode != "none"
@@ -2915,7 +3569,11 @@ class VideoExporter:
             nonlocal cfr_frames_written
             if gpu_renderer is not None and gpu_renderer._apply_wm_on_gpu:
                 out_np, (_t_x, _t_g, t_w) = gpu_renderer.apply_watermark_only(
-                    g_frame, out_pin=out_pin, in_place=can_mutate
+                    g_frame,
+                    out_pin=out_pin,
+                    in_place=can_mutate,
+                    output_format=pipe_pix_fmt,
+                    async_d2h=False,
                 )
                 timing.watermark_sec += t_w
             else:
@@ -2923,11 +3581,14 @@ class VideoExporter:
                 if isinstance(g_frame, np.ndarray):
                     base_np = g_frame
                 else:
-                    base_np = np.round(g_frame.mul(255.0)).clamp(0, 255).byte().cpu().numpy()
+                    base_np = np.round(g_frame.float().mul(255.0)).clamp(0, 255).byte().cpu().numpy()
                 if has_watermark and watermark_cfg is not None:
-                    out_np = np.ascontiguousarray(wm_renderer.apply(base_np, watermark_cfg))
-                else:
-                    out_np = np.ascontiguousarray(base_np)
+                    base_np = wm_renderer.apply(base_np, watermark_cfg)
+                out_np = (
+                    _bgr24_to_nv12_cpu(base_np)
+                    if pipe_pix_fmt == "nv12"
+                    else np.ascontiguousarray(base_np)
+                )
                 timing.watermark_sec += time.perf_counter() - t_w0
 
             t_p0 = time.perf_counter()

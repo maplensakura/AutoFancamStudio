@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict
-import bisect
+import gc
 import time
 from typing import Any
 from pathlib import Path
@@ -37,8 +37,6 @@ from core.exporter import (
     BatchExportResult,
     CQTier,
     ExportCodec,
-    ExportConfig,
-    ExportPreset,
     ExportResult,
     RateControlMode,
     codec_to_legacy_preset,
@@ -51,6 +49,7 @@ from core.paths import (
     cleanup_input_cache,
     get_log_file,
     get_presets_dir,
+    release_cuda_cache,
     resolve_asset,
     safe_cuda_available,
 )
@@ -65,7 +64,6 @@ from core.smart_cut import SmartCutSuggestion, analyze_track_for_smart_cuts
 from core.tracker import (
     TrackResult,
     recompute_smoothing,
-    relock_at_frame,
 )
 from core.transform import (
     ASPECT_PRESETS,
@@ -114,7 +112,6 @@ from ui.workers import (
     AudioWaveformWorker,
     EncoderProbeWorker,
     ExportWorker,
-    KeyframeExtractWorker,
     PreviewProxyWorker,
     RelockTrackWorker,
 )
@@ -152,6 +149,8 @@ class MainWindow(QMainWindow):
         self.segment_plan: SegmentPlan | None = None
         self._smart_cut_suggestion: SmartCutSuggestion | None = None
         self.detector: YOLOPersonDetector | None = None
+        self.reid_extractor: Any = None
+        self.face_extractor: Any = None
 
         self._proxy_reader: VideoReader | None = None
         self._play_stream: PreviewVideoStream | None = None
@@ -164,7 +163,6 @@ class MainWindow(QMainWindow):
         self._current_frame_idx = 0
         self._is_playing = False
 
-        self._extract_worker: KeyframeExtractWorker | None = None
         self._export_worker: ExportWorker | None = None
         self._relock_worker: RelockTrackWorker | None = None
         self._probe_worker: EncoderProbeWorker | None = None
@@ -745,14 +743,20 @@ class MainWindow(QMainWindow):
         self._stop_playback()
         self._stop_waveform_worker()
         if self._relock_worker is not None:
-            self._relock_worker.request_cancel()
-            self._relock_worker.wait()
+            w = self._relock_worker
             self._relock_worker = None
+            try:
+                w.request_cancel()
+                w.wait()
+            except RuntimeError:
+                pass
         self._cleanup_preview_proxy()
         self._close_proxy_reader()
         self._frame_cache.clear()
         self._hires_cache = None
         self._last_played_frame = None
+        self._dissolve_from_bgr = None
+        self.preview.clear_cached_frames()
         self.track_result = None
         self.identity_bank = None
         self._smart_cut_suggestion = None
@@ -760,6 +764,7 @@ class MainWindow(QMainWindow):
         self.keyframes = []
         self._keyframes_keep_ranges = None
         self._current_frame_idx = 0
+        release_cuda_cache()
 
         try:
             meta = VideoReader.probe(p)
@@ -877,24 +882,30 @@ class MainWindow(QMainWindow):
 
     def _stop_waveform_worker(self) -> None:
         if self._waveform_worker is not None:
-            self._waveform_worker.request_cancel()
-            self._waveform_worker.wait(3000)
+            w = self._waveform_worker
             self._waveform_worker = None
+            try:
+                w.request_cancel()
+                w.wait(3000)
+            except RuntimeError:
+                pass
 
     def _start_waveform_worker(self, video_path: str, duration_sec: float, has_audio: bool) -> None:
         self._stop_waveform_worker()
         self.timeline.set_waveform(None)
         if not has_audio:
             return
-        self._waveform_worker = AudioWaveformWorker(
+        worker = AudioWaveformWorker(
             video_path=video_path,
             duration_sec=duration_sec,
             target_bins=3000,
             sample_rate=2000,
             parent=self,
         )
-        self._waveform_worker.finished_ok.connect(self._on_waveform_ready)
-        self._waveform_worker.start()
+        worker.finished_ok.connect(self._on_waveform_ready)
+        worker.finished.connect(worker.deleteLater)
+        self._waveform_worker = worker
+        worker.start()
 
     def _on_waveform_ready(self, video_path: str, data: object) -> None:
         if self.sender() is self._waveform_worker:
@@ -1015,9 +1026,13 @@ class MainWindow(QMainWindow):
 
     def _cleanup_preview_proxy(self) -> None:
         if self._proxy_worker is not None:
-            self._proxy_worker.request_cancel()
-            self._proxy_worker.wait(3000)
+            w = self._proxy_worker
             self._proxy_worker = None
+            try:
+                w.request_cancel()
+                w.wait(3000)
+            except RuntimeError:
+                pass
         if self._preview_proxy_path:
             cleanup_preview_proxy(self._preview_proxy_path)
             self._preview_proxy_path = None
@@ -1052,6 +1067,7 @@ class MainWindow(QMainWindow):
         worker.finished_ok.connect(self._on_proxy_ready)
         worker.cancelled.connect(self._on_proxy_cancelled)
         worker.failed.connect(self._on_proxy_failed)
+        worker.finished.connect(worker.deleteLater)
         self._proxy_worker = worker
         worker.start()
 
@@ -1241,6 +1257,8 @@ class MainWindow(QMainWindow):
             video_meta=self.video_meta,
             keyframes=reuse_kfs,
             detector=self.detector,
+            reid_extractor=self.reid_extractor,
+            face_extractor=self.face_extractor,
             default_proxy_dim=1280,
             one_euro_min_cutoff=self.inspector.sl_smooth_cutoff.value(),
             deadzone_ratio=self.inspector.sl_deadzone.value() / 100.0,
@@ -1251,6 +1269,10 @@ class MainWindow(QMainWindow):
             self.keyframes = dlg.keyframes
             self._keyframes_keep_ranges = dlg.active_keep_ranges()
             self.detector = dlg.detector
+            if dlg.reid_extractor is not None:
+                self.reid_extractor = dlg.reid_extractor
+            if dlg.face_extractor is not None:
+                self.face_extractor = dlg.face_extractor
             self.identity_bank = dlg.identity_bank
             self.apply_track_result(dlg.track_result)
         else:
@@ -1397,9 +1419,11 @@ class MainWindow(QMainWindow):
     def _start_encoder_probe(self) -> None:
         if self._probe_worker is not None:
             return
-        self._probe_worker = EncoderProbeWorker(parent=self)
-        self._probe_worker.finished_ok.connect(self._on_encoder_probe_done)
-        self._probe_worker.start()
+        worker = EncoderProbeWorker(parent=self)
+        worker.finished_ok.connect(self._on_encoder_probe_done)
+        worker.finished.connect(worker.deleteLater)
+        self._probe_worker = worker
+        worker.start()
 
     def _on_preview_compare_changed(self, bypass: bool) -> None:
         self.inspector.set_compare_checked(self.preview.btn_compare.isChecked())
@@ -2004,12 +2028,15 @@ class MainWindow(QMainWindow):
             frame_detections=frame_detections,
             mode=mode,
             detector=self.detector,
+            reid_extractor=self.reid_extractor,
+            face_extractor=self.face_extractor,
             parent=self,
         )
         worker.progress.connect(self._on_relock_progress)
         worker.finished_ok.connect(self._on_relock_ok)
         worker.cancelled.connect(self._on_relock_cancelled)
         worker.failed.connect(self._on_relock_fail)
+        worker.finished.connect(worker.deleteLater)
         self._relock_worker = worker
         worker.start()
 
@@ -2032,6 +2059,14 @@ class MainWindow(QMainWindow):
         self.timeline.btn_relock.setEnabled(self.track_result is not None)
 
     def _on_relock_ok(self, new_track: TrackResult, new_bank: IdentityBank) -> None:
+        worker = self._relock_worker
+        if worker is not None:
+            if worker.detector is not None:
+                self.detector = worker.detector
+            if worker.reid_extractor is not None:
+                self.reid_extractor = worker.reid_extractor
+            if worker.face_extractor is not None:
+                self.face_extractor = worker.face_extractor
         self._reset_relock_ui()
         self.track_result = new_track
         self.identity_bank = new_bank
@@ -2385,7 +2420,8 @@ class MainWindow(QMainWindow):
         self.lbl_export_eta.show()
         self.btn_cancel_export.show()
 
-        self._export_worker = ExportWorker(
+        self._release_ai_models_for_export()
+        worker = ExportWorker(
             source_video=self.video_path,
             output_path=target_path,
             track_result=self.track_result,
@@ -2396,12 +2432,14 @@ class MainWindow(QMainWindow):
             segment_plan=plan,
             parent=self,
         )
-        self._export_worker.progress.connect(self._on_export_progress)
-        self._export_worker.batch_progress.connect(self._on_batch_export_progress)
-        self._export_worker.finished_ok.connect(self._on_export_ok)
-        self._export_worker.cancelled.connect(self._on_export_cancelled)
-        self._export_worker.failed.connect(self._on_export_fail)
-        self._export_worker.start()
+        worker.progress.connect(self._on_export_progress)
+        worker.batch_progress.connect(self._on_batch_export_progress)
+        worker.finished_ok.connect(self._on_export_ok)
+        worker.cancelled.connect(self._on_export_cancelled)
+        worker.failed.connect(self._on_export_fail)
+        worker.finished.connect(worker.deleteLater)
+        self._export_worker = worker
+        worker.start()
 
     def _on_export_progress(self, written: int, total: int, fps: float, eta: float) -> None:
         pct = min(100, int(round(100.0 * written / float(max(1, total)))))
@@ -2578,6 +2616,19 @@ class MainWindow(QMainWindow):
 
         super().keyPressEvent(event)
 
+    def _release_ai_models_for_export(self) -> None:
+        """Unload idle tracking models and free CUDA allocator cache before GPU export (6GB/8GB safe)."""
+        if (
+            self.detector is not None
+            or self.reid_extractor is not None
+            or self.face_extractor is not None
+        ):
+            self.detector = None
+            self.reid_extractor = None
+            self.face_extractor = None
+            gc.collect()
+        release_cuda_cache()
+
     def closeEvent(self, event) -> None:
         if getattr(self, "_tutorial_overlay", None) is not None and self._tutorial_overlay.is_active:
             self.removeEventFilter(self._tutorial_overlay)
@@ -2586,16 +2637,30 @@ class MainWindow(QMainWindow):
         self._stop_waveform_worker()
         self._audio_player.stop()
         if self._relock_worker is not None:
-            self._relock_worker.request_cancel()
-            self._relock_worker.wait()
+            w = self._relock_worker
+            self._relock_worker = None
+            try:
+                w.request_cancel()
+                w.wait()
+            except RuntimeError:
+                pass
         if self._export_worker is not None:
-            self._export_worker.request_cancel()
-            self._export_worker.wait()
-        if self._extract_worker is not None:
-            self._extract_worker.wait()
+            w = self._export_worker
+            self._export_worker = None
+            try:
+                w.request_cancel()
+                w.wait()
+            except RuntimeError:
+                pass
         if self._probe_worker is not None:
-            self._probe_worker.wait(10000)
+            w = self._probe_worker
+            self._probe_worker = None
+            try:
+                w.wait(10000)
+            except RuntimeError:
+                pass
         self._cleanup_preview_proxy()
         self._close_proxy_reader()
+        self._release_ai_models_for_export()
         cleanup_input_cache()
         super().closeEvent(event)

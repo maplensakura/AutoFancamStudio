@@ -799,21 +799,28 @@ def apply_lut3d_bgr_uint8(frame_bgr: np.ndarray, lut_bgr_rgb: np.ndarray) -> np.
     return np.clip(np.rint(out_rgb[:, :, ::-1] * 255.0), 0.0, 255.0).astype(np.uint8)
 
 
-def lut3d_to_torch_tensor(lut_bgr_rgb: np.ndarray, device: Any) -> Any:
+def lut3d_to_torch_tensor(
+    lut_bgr_rgb: np.ndarray, device: Any, dtype: Any = None
+) -> Any:
     """Convert baked (N,N,N,3) (B,G,R,RGB) LUT to a 5D PyTorch tensor (1,3,D=B,H=G,W=R) in BGR order."""
     import torch
 
-    bgr_chw = np.ascontiguousarray(lut_bgr_rgb[:, :, :, ::-1].transpose(3, 0, 1, 2), dtype=np.float32)
-    return torch.from_numpy(bgr_chw).unsqueeze(0).to(device=device, dtype=torch.float32)
+    target_dtype = dtype if dtype is not None else torch.float32
+    bgr_chw = np.ascontiguousarray(
+        lut_bgr_rgb[:, :, :, ::-1].transpose(3, 0, 1, 2), dtype=np.float32
+    )
+    return torch.from_numpy(bgr_chw).unsqueeze(0).to(device=device, dtype=target_dtype)
 
 
 def apply_lut3d_tensor(t_bgr_01: Any, lut_tensor_bgr: Any) -> Any:
-    """Apply a 5D (1,3,D=B,H=G,W=R) BGR LUT tensor to a (H,W,3) BGR [0,1] tensor via F.grid_sample."""
+    """Apply a 5D (1,3,D=B,H=G,W=R) BGR LUT tensor (FP32 or FP16) to a (H,W,3) BGR [0,1] tensor."""
     import torch.nn.functional as F
 
     h, w, _ = t_bgr_01.shape
+    target_dtype = lut_tensor_bgr.dtype
+    src = t_bgr_01 if t_bgr_01.dtype == target_dtype else t_bgr_01.to(dtype=target_dtype)
     # grid_sample expects coordinates (x->W=R, y->H=G, z->D=B) in [-1, 1]
-    grid = (t_bgr_01.flip(-1).clamp(0.0, 1.0) * 2.0 - 1.0).view(1, 1, h, w, 3)
+    grid = (src.flip(-1).clamp(0.0, 1.0) * 2.0 - 1.0).view(1, 1, h, w, 3)
     out = F.grid_sample(
         lut_tensor_bgr,
         grid,

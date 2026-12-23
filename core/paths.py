@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import ctypes
 import io
+import json
 import logging
 import os
 import platform
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import traceback
 from pathlib import Path
@@ -19,6 +21,8 @@ APP_NAME = "AutoFancam Studio"
 APP_VERSION = "3.0.0"
 
 _CUDA_PROBE_RESULT: tuple[bool, str] | None = None
+_GPU_DRIVER_SIG: str | None = None
+_HW_CACHE_LOCK = threading.Lock()
 _LOG_INITIALIZED = False
 _HOOKS_INSTALLED = False
 
@@ -95,6 +99,103 @@ def cleanup_input_cache() -> None:
     cache_dir = get_cache_dir()
     if cache_dir.exists():
         shutil.rmtree(cache_dir, ignore_errors=True)
+
+
+def get_hw_probe_cache_file() -> Path:
+    """Persistent hardware/encoder probe cache surviving across restarts."""
+    if is_frozen():
+        return get_logs_dir() / "hw_probe_cache.json"
+    base = os.environ.get("LOCALAPPDATA") or tempfile.gettempdir()
+    d = Path(base) / "AutoFancamStudio"
+    d.mkdir(parents=True, exist_ok=True)
+    return d / "hw_probe_cache.json"
+
+
+def get_gpu_driver_signature() -> str:
+    """Fast cached GPU name + driver version fingerprint without importing torch."""
+    global _GPU_DRIVER_SIG
+    if _GPU_DRIVER_SIG is not None:
+        return _GPU_DRIVER_SIG
+    sig = "none"
+    try:
+        proc = subprocess.run(
+            [
+                "nvidia-smi",
+                "--query-gpu=name,driver_version",
+                "--format=csv,noheader",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+            **subprocess_no_window_kwargs(),
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            sig = " | ".join(line.strip() for line in proc.stdout.strip().splitlines() if line.strip())
+    except Exception:
+        sig = "none"
+    _GPU_DRIVER_SIG = sig
+    return sig
+
+
+def read_hw_probe_cache(section: str, key: str) -> Any:
+    """Read a cached hardware probe value from disk; returns None on miss or error."""
+    with _HW_CACHE_LOCK:
+        try:
+            cache_path = get_hw_probe_cache_file()
+            if not cache_path.is_file():
+                return None
+            data = json.loads(cache_path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                return None
+            sec = data.get(section)
+            if isinstance(sec, dict) and key in sec:
+                return sec[key]
+        except Exception:
+            return None
+    return None
+
+
+def write_hw_probe_cache(section: str, key: str, value: Any) -> None:
+    """Atomically persist a hardware probe entry to disk (best-effort)."""
+    with _HW_CACHE_LOCK:
+        try:
+            cache_path = get_hw_probe_cache_file()
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            data: dict[str, Any] = {}
+            if cache_path.is_file():
+                try:
+                    loaded = json.loads(cache_path.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict):
+                        data = loaded
+                except Exception:
+                    data = {}
+            sec = data.get(section)
+            if not isinstance(sec, dict):
+                sec = {}
+                data[section] = sec
+            sec[key] = value
+            # Cap entries per section so cache file stays tiny
+            if len(sec) > 32:
+                for old_k in list(sec.keys())[:-32]:
+                    sec.pop(old_k, None)
+            tmp_path = cache_path.with_suffix(".tmp")
+            tmp_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+            os.replace(tmp_path, cache_path)
+        except Exception:
+            pass
+
+
+def release_cuda_cache() -> None:
+    """Release cached PyTorch CUDA allocator blocks if torch is already loaded."""
+    torch_mod = sys.modules.get("torch")
+    if torch_mod is None:
+        return
+    try:
+        if torch_mod.cuda.is_available():
+            torch_mod.cuda.empty_cache()
+    except Exception:
+        pass
 
 
 def resolve_asset(filename: str) -> Path | None:

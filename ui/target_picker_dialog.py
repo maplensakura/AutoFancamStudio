@@ -219,6 +219,8 @@ class TargetPickerDialog(QDialog):
         video_meta: VideoMetadata | None = None,
         keyframes: Sequence[SampledKeyframe] | None = None,
         detector: YOLOPersonDetector | None = None,
+        reid_extractor=None,
+        face_extractor=None,
         default_proxy_dim: int = 1280,
         one_euro_min_cutoff: float = 0.30,
         deadzone_ratio: float = 0.025,
@@ -231,6 +233,8 @@ class TargetPickerDialog(QDialog):
         self.video_meta = video_meta
         self.keyframes: list[SampledKeyframe] = list(keyframes or [])
         self.detector = detector
+        self.reid_extractor = reid_extractor
+        self.face_extractor = face_extractor
         self.default_proxy_dim = default_proxy_dim
         self._one_euro_min_cutoff = float(one_euro_min_cutoff)
         self._deadzone_ratio = float(deadzone_ratio)
@@ -674,12 +678,19 @@ class TargetPickerDialog(QDialog):
             verbose=True,
         )
         pairs = sorted(self._selections.items())
+        reuse_face = (
+            self.face_extractor
+            if (enable_face and face_dev == "auto")
+            else None
+        )
         self._track_worker = TrackingWorker(
             video_path=self.video_path,
             keyframes=self.keyframes,
             selections=pairs,
             tracker_config=cfg,
             detector=self.detector,
+            reid_extractor=self.reid_extractor,
+            face_extractor=reuse_face,
             enable_face=enable_face,
             keep_ranges=self.active_keep_ranges(),
             parent=self,
@@ -700,7 +711,15 @@ class TargetPickerDialog(QDialog):
         )
 
     def _on_track_ok(self, result: TrackResult, bank: IdentityBank) -> None:
+        worker = self._track_worker
         self._track_worker = None
+        if worker is not None:
+            if worker.detector is not None:
+                self.detector = worker.detector
+            if worker.reid_extractor is not None:
+                self.reid_extractor = worker.reid_extractor
+            if worker.face_extractor is not None:
+                self.face_extractor = worker.face_extractor
         self.track_result = result
         self.identity_bank = bank
         self.progress_bar.setValue(100)
