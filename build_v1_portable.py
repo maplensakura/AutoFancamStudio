@@ -1,4 +1,4 @@
-"""Build portable offline Windows --onedir distribution for AutoFancam Studio v3.0.1."""
+"""Build portable offline Windows --onedir distribution for AutoFancam Studio v3.0.2."""
 
 from __future__ import annotations
 

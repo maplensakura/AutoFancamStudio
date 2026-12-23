@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -18,9 +19,11 @@ from pathlib import Path
 from typing import Any
 
 APP_NAME = "AutoFancam Studio"
-APP_VERSION = "3.0.1"
+APP_VERSION = "3.0.2"
 
 _CUDA_PROBE_RESULT: tuple[bool, str] | None = None
+_FP16_PROBE_RESULT: tuple[bool, str] | None = None
+_CUDA_VRAM_GB: float | None = None
 _GPU_DRIVER_SIG: str | None = None
 _HW_CACHE_LOCK = threading.Lock()
 _LOG_INITIALIZED = False
@@ -273,17 +276,19 @@ def is_force_cpu() -> bool:
 
 def set_force_cpu(enabled: bool) -> None:
     """Toggle forced CPU mode and clear cached CUDA probe result."""
-    global _CUDA_PROBE_RESULT
+    global _CUDA_PROBE_RESULT, _FP16_PROBE_RESULT, _CUDA_VRAM_GB
     if enabled:
         os.environ["AUTOFANCAM_FORCE_CPU"] = "1"
     else:
         os.environ.pop("AUTOFANCAM_FORCE_CPU", None)
     _CUDA_PROBE_RESULT = None
+    _FP16_PROBE_RESULT = None
+    _CUDA_VRAM_GB = None
 
 
 def safe_cuda_available(min_vram_gb: float = 1.5) -> tuple[bool, str]:
     """Safely verify CUDA GPU availability, kernel execution, and minimum VRAM."""
-    global _CUDA_PROBE_RESULT
+    global _CUDA_PROBE_RESULT, _CUDA_VRAM_GB
     if is_force_cpu():
         return False, "CPU Fallback (--force-cpu)"
 
@@ -299,6 +304,7 @@ def safe_cuda_available(min_vram_gb: float = 1.5) -> tuple[bool, str]:
 
         props = torch.cuda.get_device_properties(0)
         vram_gb = float(props.total_memory) / float(1024**3)
+        _CUDA_VRAM_GB = vram_gb
         if vram_gb < min_vram_gb:
             _CUDA_PROBE_RESULT = (
                 False,
@@ -316,6 +322,96 @@ def safe_cuda_available(min_vram_gb: float = 1.5) -> tuple[bool, str]:
         _CUDA_PROBE_RESULT = (False, f"CPU Fallback ({type(exc).__name__})")
 
     return _CUDA_PROBE_RESULT
+
+
+def get_cuda_vram_gb() -> float | None:
+    """Return total VRAM in GiB for CUDA device 0, or None when CUDA is unavailable."""
+    global _CUDA_VRAM_GB
+    cuda_ok, _ = safe_cuda_available()
+    if not cuda_ok:
+        return None
+    if _CUDA_VRAM_GB is not None:
+        return _CUDA_VRAM_GB
+    try:
+        import torch
+
+        props = torch.cuda.get_device_properties(0)
+        _CUDA_VRAM_GB = float(props.total_memory) / float(1024**3)
+        return _CUDA_VRAM_GB
+    except Exception:
+        return None
+
+
+def check_gpu_fp16_policy(gpu_name: str, major: int, minor: int) -> tuple[bool, str]:
+    """Static architecture policy for CUDA FP16 numerical safety."""
+    name_str = str(gpu_name or "").strip() or "Unknown GPU"
+    maj = int(major)
+    min_ = int(minor)
+    if maj < 7:
+        return (
+            False,
+            f"{name_str} (sm_{maj}{min_}) lacks native FP16 Tensor Cores",
+        )
+    if maj == 7 and min_ == 5 and (
+        "gtx 16" in name_str.lower()
+        or re.search(r"\bgtx\s*16\d{2}\b", name_str, re.IGNORECASE) is not None
+    ):
+        return (
+            False,
+            f"{name_str} (TU116/TU117 sm_75, no Tensor Cores) has known PyTorch/cuDNN FP16 NaN issues",
+        )
+    return True, f"{name_str} (sm_{maj}{min_})"
+
+
+def safe_fp16_available() -> tuple[bool, str]:
+    """Verify whether CUDA FP16 inference is safe on the active GPU (policy + kernel check)."""
+    global _FP16_PROBE_RESULT
+    if is_force_cpu():
+        return False, "CPU Fallback (--force-cpu)"
+
+    if _FP16_PROBE_RESULT is not None:
+        return _FP16_PROBE_RESULT
+
+    cuda_ok, cuda_label = safe_cuda_available()
+    if not cuda_ok:
+        _FP16_PROBE_RESULT = (False, cuda_label)
+        return _FP16_PROBE_RESULT
+
+    try:
+        import torch
+        import torch.nn.functional as F
+
+        props = torch.cuda.get_device_properties(0)
+        gpu_name = str(getattr(props, "name", "") or torch.cuda.get_device_name(0))
+        major = int(props.major)
+        minor = int(props.minor)
+
+        policy_ok, policy_reason = check_gpu_fp16_policy(gpu_name, major, minor)
+        if not policy_ok:
+            _FP16_PROBE_RESULT = (False, policy_reason)
+            return _FP16_PROBE_RESULT
+
+        with torch.inference_mode():
+            x = torch.linspace(
+                -2.0, 2.0, 2 * 3 * 16 * 16, device="cuda:0", dtype=torch.float16
+            ).view(2, 3, 16, 16)
+            w = torch.full((16, 3, 3, 3), 0.1, device="cuda:0", dtype=torch.float16)
+            y = F.silu(F.conv2d(x, w, padding=1))
+            finite_ok = bool(torch.isfinite(y).all().item())
+            torch.cuda.synchronize()
+
+        if not finite_ok:
+            _FP16_PROBE_RESULT = (
+                False,
+                f"{gpu_name} (sm_{major}{minor}) produced non-finite FP16 conv output",
+            )
+            return _FP16_PROBE_RESULT
+
+        _FP16_PROBE_RESULT = (True, f"FP16 ({gpu_name}, sm_{major}{minor})")
+    except Exception as exc:
+        _FP16_PROBE_RESULT = (False, f"FP16 probe failed ({type(exc).__name__})")
+
+    return _FP16_PROBE_RESULT
 
 
 def _get_total_ram_gb() -> float | None:
@@ -346,6 +442,7 @@ def _get_total_ram_gb() -> float | None:
 def collect_system_info() -> str:
     """Gather concise OS, GPU, RAM, Python, and bundled binary diagnostics for logs."""
     cuda_ok, mode_label = safe_cuda_available()
+    fp16_ok, fp16_reason = safe_fp16_available() if cuda_ok else (False, "CUDA unavailable")
     ram_gb = _get_total_ram_gb()
     ram_str = f"{ram_gb:.1f} GB" if ram_gb is not None else "unknown"
 
@@ -366,6 +463,7 @@ def collect_system_info() -> str:
         f"Python     : {platform.python_version()}",
         f"CPU/RAM    : {os.cpu_count()} cores | {ram_str} RAM",
         f"Mode       : {mode_label} (cuda_ok={cuda_ok})",
+        f"FP16       : {'enabled' if fp16_ok else 'disabled'} ({fp16_reason})",
         f"ORT        : {ort_provs}",
         f"FFmpeg     : {ff_bin or 'not bundled'}",
         f"FFprobe    : {fp_bin or 'not bundled'}",
@@ -418,6 +516,16 @@ def setup_logging() -> logging.Logger:
     if sys.stderr is None:
         sys.stderr = _LoggerStream(logger, logging.ERROR)  # type: ignore[assignment]
     return logger
+
+
+def flush_app_logs() -> None:
+    """Flush all handlers attached to the primary 'autofancam' logger."""
+    logger = logging.getLogger("autofancam")
+    for handler in logger.handlers:
+        try:
+            handler.flush()
+        except Exception:
+            pass
 
 
 def _show_crash_dialog(exc_summary: str, log_path: Path) -> None:

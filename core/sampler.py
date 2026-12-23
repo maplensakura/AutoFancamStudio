@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -12,7 +13,9 @@ import cv2
 import numpy as np
 import torch
 
-from .paths import resolve_yolo_model_path, safe_cuda_available
+from .paths import is_frozen, resolve_yolo_model_path, safe_cuda_available, safe_fp16_available
+
+logger = logging.getLogger("autofancam.sampler")
 from .reid import AppearanceReIDExtractor, BodyFeature, _l2_normalize
 from .segments import (
     clamp_timestamp_to_ranges,
@@ -84,7 +87,16 @@ class YOLOPersonDetector:
             self.device = "cuda:0" if cuda_ok else "cpu"
         else:
             self.device = device
-        self.use_fp16 = bool(use_fp16 and self.device != "cpu" and cuda_ok)
+        if bool(use_fp16 and self.device != "cpu" and cuda_ok):
+            fp16_ok, fp16_reason = safe_fp16_available()
+            self.use_fp16 = bool(fp16_ok)
+            if not fp16_ok:
+                msg = f"[YOLO] Auto-disabled FP16 ({fp16_reason}); using FP32."
+                logger.info(msg)
+                if not is_frozen():
+                    print(msg, flush=True)
+        else:
+            self.use_fp16 = False
         self._fp16_kwargs: dict[str, object] = self._build_fp16_kwargs()
         self.model = YOLO(resolved_model)
 
@@ -93,11 +105,36 @@ class YOLOPersonDetector:
             return {}
         return {"quantize": "fp16"} if self._supports_quantize else {"half": True}
 
+    def _fallback_to_fp32(self, reason: str) -> None:
+        self.use_fp16 = False
+        self._fp16_kwargs = {}
+        try:
+            if hasattr(self.model, "predictor"):
+                self.model.predictor = None
+            inner = getattr(self.model, "model", None)
+            if inner is not None and hasattr(inner, "float"):
+                inner.float()
+        except Exception:
+            pass
+        msg = f"[YOLO] {reason}; switching to FP32 permanently."
+        logger.warning(msg)
+        if not is_frozen():
+            print(msg, flush=True)
+
     @property
     def device_summary(self) -> str:
         """Human-readable device and precision label."""
         prec = "FP16" if self.use_fp16 else "FP32"
         return f"{self.device} ({prec})"
+
+    @staticmethod
+    def _result_has_nonfinite(result: object) -> bool:
+        boxes = getattr(result, "boxes", None)
+        if boxes is None or len(boxes) == 0:
+            return False
+        xyxy = boxes.xyxy.detach().cpu().numpy()
+        confs = boxes.conf.detach().cpu().numpy()
+        return not (bool(np.all(np.isfinite(xyxy))) and bool(np.all(np.isfinite(confs))))
 
     @staticmethod
     def _parse_result(result: object, sx: float, sy: float) -> list[PersonDetection]:
@@ -109,20 +146,42 @@ class YOLOPersonDetector:
         xyxy = boxes.xyxy.detach().cpu().numpy()
         confs = boxes.conf.detach().cpu().numpy()
 
-        # Sort left-to-right for deterministic UI indexing [0], [1], ...
-        order = np.argsort(xyxy[:, 0])
-        for det_idx, orig_i in enumerate(order):
+        valid_rows: list[tuple[float, float, float, float, float]] = []
+        for orig_i in range(len(xyxy)):
             x1, y1, x2, y2 = xyxy[orig_i]
-            bx1 = float(x1 * sx)
-            by1 = float(y1 * sy)
-            bx2 = float(x2 * sx)
-            by2 = float(y2 * sy)
+            conf_val = float(confs[orig_i])
+            if not (
+                math.isfinite(float(x1))
+                and math.isfinite(float(y1))
+                and math.isfinite(float(x2))
+                and math.isfinite(float(y2))
+                and math.isfinite(conf_val)
+            ):
+                continue
+            bx1 = float(x1) * sx
+            by1 = float(y1) * sy
+            bx2 = float(x2) * sx
+            by2 = float(y2) * sy
+            if not (
+                math.isfinite(bx1)
+                and math.isfinite(by1)
+                and math.isfinite(bx2)
+                and math.isfinite(by2)
+            ):
+                continue
+            if bx2 <= bx1 or by2 <= by1:
+                continue
+            valid_rows.append((bx1, by1, bx2, by2, conf_val))
+
+        # Sort left-to-right for deterministic UI indexing [0], [1], ...
+        valid_rows.sort(key=lambda row: row[0])
+        for det_idx, (bx1, by1, bx2, by2, conf_val) in enumerate(valid_rows):
             area = max(0.0, bx2 - bx1) * max(0.0, by2 - by1)
             detections.append(
                 PersonDetection(
                     det_id=det_idx,
                     bbox=(bx1, by1, bx2, by2),
-                    confidence=float(confs[orig_i]),
+                    confidence=conf_val,
                     area=area,
                 )
             )
@@ -150,6 +209,17 @@ class YOLOPersonDetector:
                 verbose=False,
                 **self._fp16_kwargs,
             )
+            if self.use_fp16 and any(self._result_has_nonfinite(r) for r in results):
+                self._fallback_to_fp32(
+                    f"Non-finite (NaN/Inf) YOLO detections detected under FP16 on {self.device}"
+                )
+                results = self.model.predict(
+                    source=src_list,
+                    classes=[0],
+                    conf=score_thresh,
+                    device=self.device,
+                    verbose=False,
+                )
         except Exception as exc:
             if self.device != "cpu" and ("CUDA" in str(exc).upper() or "OUT OF MEMORY" in str(exc).upper()):
                 if torch.cuda.is_available():
@@ -321,6 +391,8 @@ def draw_keyframe_detections(keyframe: SampledKeyframe) -> np.ndarray:
     ]
 
     for det in keyframe.detections:
+        if len(det.bbox) < 4 or not all(math.isfinite(float(v)) for v in det.bbox[:4]):
+            continue
         color = palette[det.det_id % len(palette)]
         x1, y1, x2, y2 = [int(round(v)) for v in det.bbox]
         cv2.rectangle(vis, (x1, y1), (x2, y2), color, thickness)
@@ -590,9 +662,18 @@ class IdentityBank:
         if not self.face_embeddings:
             return 0.0
         q = _l2_normalize(face_emb)
-        sims = sorted((float(np.dot(q, ref)) for ref in self.face_embeddings), reverse=True)
+        sims = [
+            s
+            for ref in self.face_embeddings
+            if math.isfinite(s := float(np.dot(q, ref)))
+        ]
+        if not sims:
+            return 0.0
+        sims.sort(reverse=True)
         k = min(top_k, len(sims))
         score = sum(sims[:k]) / float(k)
+        if not math.isfinite(score):
+            return 0.0
         return max(0.0, min(1.0, score))
 
     def match_negative_face(self, face_emb: np.ndarray, top_k: int = 2) -> float:
@@ -600,11 +681,18 @@ class IdentityBank:
         if not self.negative_face_embeddings:
             return 0.0
         q = _l2_normalize(face_emb)
-        sims = sorted(
-            (float(np.dot(q, ref)) for ref in self.negative_face_embeddings), reverse=True
-        )
+        sims = [
+            s
+            for ref in self.negative_face_embeddings
+            if math.isfinite(s := float(np.dot(q, ref)))
+        ]
+        if not sims:
+            return 0.0
+        sims.sort(reverse=True)
         k = min(top_k, len(sims))
         score = sum(sims[:k]) / float(k)
+        if not math.isfinite(score):
+            return 0.0
         return max(0.0, min(1.0, score))
 
     @staticmethod

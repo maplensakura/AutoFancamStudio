@@ -31,7 +31,7 @@ from .color_grade import (
     write_cube_lut,
 )
 from .env_check import ffmpeg_supports_encoder, find_ffmpeg
-from .paths import safe_cuda_available, subprocess_no_window_kwargs
+from .paths import safe_cuda_available, safe_fp16_available, subprocess_no_window_kwargs
 from .segments import (
     ExportMode,
     SegmentPlan,
@@ -1097,7 +1097,16 @@ class GPUFrameRenderer:
         self.grade_params = grade_params
         self.watermark_cfg = watermark_cfg
         self.apply_grade_on_gpu = bool(apply_grade_on_gpu)
-        self.use_fp16_lut = bool(use_fp16_lut)
+        if use_fp16_lut:
+            fp16_ok, fp16_reason = safe_fp16_available()
+            self.use_fp16_lut = bool(fp16_ok)
+            if not fp16_ok:
+                logging.getLogger("autofancam.exporter").info(
+                    "[GPUFrameRenderer] Auto-disabled FP16 LUT path (%s); using FP32.",
+                    fp16_reason,
+                )
+        else:
+            self.use_fp16_lut = False
         self.profile_gpu_events = bool(profile_gpu_events)
         self.out_w = max(2, int(transform_params.output_width))
         self.out_h = max(2, int(transform_params.output_height))
@@ -1217,17 +1226,9 @@ class GPUFrameRenderer:
                 self._wm_alpha16_chw = self._wm_alpha16.permute(2, 0, 1).unsqueeze(0).contiguous()
                 self._wm_1m_alpha16_chw = self._wm_1m_alpha16.permute(2, 0, 1).unsqueeze(0).contiguous()
 
-        # Reusable contiguous pinned staging buffers (flat capacity -> zero realloc on dynamic ROI)
-        self._pin_in: torch.Tensor | None = None
-        self._pin_y_flat: torch.Tensor | None = None
-        self._pin_u_flat: torch.Tensor | None = None
-        self._pin_v_flat: torch.Tensor | None = None
-        self._pin_uv_flat: torch.Tensor | None = None
-        self._nv12_gpu_buf: torch.Tensor | None = None
-        if self.out_w % 2 == 0 and self.out_h % 2 == 0:
-            self._nv12_gpu_buf = torch.empty(
-                (self.out_h * 3 // 2, self.out_w), dtype=torch.uint8, device=self.device
-            )
+        # 3-slot CUDA-Event synchronized pinned upload rings (prevents CPU overwrite of in-flight H2D DMA)
+        self._pin_ring_size: int = 3
+        self._pin_rings: dict[str, list] = {}
 
         # Dedicated D2H copy stream for asynchronous GPU->pinned-RAM overlap
         self._d2h_stream = torch.cuda.Stream(device=self.device)
@@ -1238,28 +1239,46 @@ class GPUFrameRenderer:
         self._ev3 = torch.cuda.Event(enable_timing=True) if self.profile_gpu_events else None
 
     def _pinned_upload(self, arr: np.ndarray):
-        import torch
-
-        arr_c = np.ascontiguousarray(arr)
-        pin = self._pin_in
-        if pin is None or tuple(pin.shape) != arr_c.shape or pin.dtype != torch.uint8:
-            pin = torch.empty(arr_c.shape, dtype=torch.uint8, pin_memory=True)
-            self._pin_in = pin
-        np.copyto(pin.numpy(), arr_c, casting="no")
-        return pin.to(self.device, non_blocking=True)
+        """Copy full uint8 frame into an event-synchronized pinned ring slot & upload asynchronously."""
+        return self._pinned_upload_flat("_pin_in", arr)
 
     def _pinned_upload_flat(self, attr: str, arr: np.ndarray):
-        """Copy contiguous or strided 2D/3D ROI slice into reusable flat pinned buffer & upload."""
+        """Copy contiguous or strided 2D/3D uint8 slice into event-synced pinned ring & upload."""
         import torch
 
+        if arr.dtype != np.uint8:
+            arr = np.asarray(arr, dtype=np.uint8)
+
+        ring = self._pin_rings.get(attr)
+        if ring is None:
+            # [next_slot_idx, [[buf_or_None, h2d_done_event_or_None], ...]]
+            ring = [0, [[None, None] for _ in range(self._pin_ring_size)]]
+            self._pin_rings[attr] = ring
+
+        slot_idx: int = ring[0]
+        ring[0] = (slot_idx + 1) % self._pin_ring_size
+        slot = ring[1][slot_idx]
+
+        # Wait for this slot's previous H2D DMA to finish before overwriting or reallocating its buffer
+        h2d_ev = slot[1]
+        if h2d_ev is not None:
+            h2d_ev.synchronize()
+
         nbytes = int(arr.size)
-        buf = getattr(self, attr)
+        buf = slot[0]
         if buf is None or int(buf.numel()) < nbytes:
             buf = torch.empty((max(nbytes, 1),), dtype=torch.uint8, pin_memory=True)
-            setattr(self, attr, buf)
+            slot[0] = buf
+
         view = buf[:nbytes].view(arr.shape)
         np.copyto(view.numpy(), arr, casting="no")
-        return view.to(self.device, non_blocking=True)
+        t_gpu = view.to(self.device, non_blocking=True)
+
+        if h2d_ev is None:
+            h2d_ev = torch.cuda.Event(enable_timing=False)
+            slot[1] = h2d_ev
+        h2d_ev.record(torch.cuda.current_stream(self.device))
+        return t_gpu
 
     def _compute_roi_aabb(
         self,

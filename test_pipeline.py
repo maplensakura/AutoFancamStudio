@@ -4664,6 +4664,8 @@ def run_self_test() -> int:
     run_v34a_tests()
     run_v30_polish_tests()
     run_timeline_pro_tests()
+    run_fp16_nan_tests()
+    run_gpu_async_export_tests()
     exporter = VideoExporter(ffmpeg_path=ffmpeg_path)
     export_transform = TransformParams.from_aspect(
         "9:16", zoom=1.10, rotation_deg=8.5, headroom_y=0.08
@@ -7099,7 +7101,8 @@ def run_v301_tests() -> None:
         flush=True,
     )
 
-    assert APP_VERSION == "3.0.1", f"Expected APP_VERSION '3.0.1', got {APP_VERSION!r}"
+    ver_tuple = tuple(int(p) for p in APP_VERSION.split("."))
+    assert ver_tuple >= (3, 0, 1), f"Expected APP_VERSION >= 3.0.1, got {APP_VERSION!r}"
 
     # Shared synthetic unit-vector embeddings
     def _unit(seed: int, dim: int = 16) -> np.ndarray:
@@ -7488,6 +7491,593 @@ def run_v301_tests() -> None:
     )
 
 
+def run_fp16_nan_tests() -> None:
+    """Offline tests for FP16 GPU policy, runtime NaN->FP32 fallback, NaN guards, VRAM cap & traceback logs."""
+    import logging
+    import os
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    import torch
+    import torch.nn as nn
+
+    import core.paths as paths_mod
+    from core.paths import check_gpu_fp16_policy, safe_fp16_available
+    from core.reid import AppearanceReIDExtractor, BodyFeature, _l2_normalize
+    from core.sampler import (
+        IdentityBank,
+        PersonDetection,
+        SampledKeyframe,
+        YOLOPersonDetector,
+        draw_keyframe_detections,
+    )
+    from core.tracker import (
+        FaceEmbeddingExtractor,
+        TrackFrame,
+        TrackerConfig,
+        _TargetGeometryBaseline,
+        _resolve_effective_batch_size,
+        _smooth_track_slice,
+    )
+    from core.video_io import VideoMetadata
+
+    print("\n[FP16/NaN] Testing GTX 16xx FP16 policy, runtime FP32 fallback, NaN guards & traceback logging...")
+
+    # 1) Static GPU FP16 architecture policy
+    ok_1660s, reason_1660s = check_gpu_fp16_policy("NVIDIA GeForce GTX 1660 SUPER", 7, 5)
+    assert not ok_1660s and "TU116" in reason_1660s, f"GTX 1660 SUPER must disable FP16: {(ok_1660s, reason_1660s)}"
+    ok_1650, _ = check_gpu_fp16_policy("NVIDIA GeForce GTX 1650", 7, 5)
+    assert not ok_1650, "GTX 1650 must disable FP16"
+    ok_1080ti, _ = check_gpu_fp16_policy("NVIDIA GeForce GTX 1080 Ti", 6, 1)
+    assert not ok_1080ti, "Pascal (sm_61) must disable FP16"
+    ok_2060, _ = check_gpu_fp16_policy("NVIDIA GeForce RTX 2060", 7, 5)
+    assert ok_2060, "RTX 2060 (TU106 with Tensor Cores) should allow FP16"
+    ok_3060, _ = check_gpu_fp16_policy("NVIDIA GeForce RTX 3060", 8, 6)
+    assert ok_3060, "RTX 3060 (sm_86) should allow FP16"
+
+    # Mocked safe_fp16_available() on GTX 1660 SUPER & on NaN-producing conv kernel
+    saved_fp16 = paths_mod._FP16_PROBE_RESULT
+    try:
+        paths_mod._FP16_PROBE_RESULT = None
+        fake_1660 = SimpleNamespace(name="NVIDIA GeForce GTX 1660 SUPER", major=7, minor=5, total_memory=6 * 1024**3)
+        with (
+            patch.object(paths_mod, "is_force_cpu", return_value=False),
+            patch.object(paths_mod, "safe_cuda_available", return_value=(True, "GPU (GTX 1660 SUPER, 6.0 GB)")),
+            patch("torch.cuda.get_device_properties", return_value=fake_1660),
+        ):
+            fp_ok, fp_msg = safe_fp16_available()
+            assert not fp_ok and "GTX 1660 SUPER" in fp_msg, f"Expected GTX 1660 SUPER FP16 block, got {(fp_ok, fp_msg)}"
+
+        paths_mod._FP16_PROBE_RESULT = None
+        fake_rtx = SimpleNamespace(name="NVIDIA GeForce RTX 3060", major=8, minor=6, total_memory=12 * 1024**3)
+        nan_conv_out = torch.full((2, 16, 16, 16), float("nan"), dtype=torch.float32)
+        zero_x = torch.zeros(2 * 3 * 16 * 16, dtype=torch.float32)
+        zero_w = torch.zeros((16, 3, 3, 3), dtype=torch.float32)
+        with (
+            patch.object(paths_mod, "is_force_cpu", return_value=False),
+            patch.object(paths_mod, "safe_cuda_available", return_value=(True, "GPU (RTX 3060, 12.0 GB)")),
+            patch("torch.cuda.get_device_properties", return_value=fake_rtx),
+            patch("torch.linspace", return_value=zero_x),
+            patch("torch.full", return_value=zero_w),
+            patch("torch.nn.functional.conv2d", return_value=nan_conv_out),
+            patch("torch.cuda.synchronize", return_value=None),
+        ):
+            fp_ok2, fp_msg2 = safe_fp16_available()
+            assert not fp_ok2 and "non-finite" in fp_msg2, f"Expected NaN kernel block, got {(fp_ok2, fp_msg2)}"
+    finally:
+        paths_mod._FP16_PROBE_RESULT = saved_fp16
+
+    # GPUFrameRenderer respects safe_fp16_available() when CUDA is present
+    if torch.cuda.is_available():
+        with patch("core.exporter.safe_fp16_available", return_value=(False, "GTX 1660 SUPER mock")):
+            g_rend = GPUFrameRenderer(
+                transform_params=TransformParams.from_aspect("9:16"),
+                grade_params=ColorGradeParams(contrast=10.0),
+                use_fp16_lut=True,
+            )
+            assert g_rend.use_fp16_lut is False, "GPUFrameRenderer must disable FP16 LUT when safe_fp16_available is False"
+            assert g_rend._lut_tensor is not None and g_rend._lut_tensor.dtype == torch.float32, (
+                f"Expected FP32 LUT tensor, got {getattr(g_rend._lut_tensor, 'dtype', None)}"
+            )
+
+    # 2) YOLO _parse_result NaN/Inf filtering & runtime FP16 -> FP32 retry
+    class _FakeBoxes:
+        def __init__(self, xyxy_np: np.ndarray, conf_np: np.ndarray) -> None:
+            self.xyxy = torch.from_numpy(xyxy_np.astype(np.float32))
+            self.conf = torch.from_numpy(conf_np.astype(np.float32))
+
+        def __len__(self) -> int:
+            return int(self.xyxy.shape[0])
+
+    mixed_boxes = _FakeBoxes(
+        np.array(
+            [
+                [float("nan"), 10.0, 100.0, 200.0],
+                [300.0, 40.0, 380.0, 240.0],
+                [float("inf"), 10.0, 120.0, 200.0],
+                [50.0, 20.0, 140.0, 220.0],
+                [200.0, 200.0, 180.0, 220.0],  # inverted x2 < x1
+            ],
+            dtype=np.float32,
+        ),
+        np.array([0.9, 0.85, 0.7, 0.92, 0.8], dtype=np.float32),
+    )
+    parsed = YOLOPersonDetector._parse_result(SimpleNamespace(boxes=mixed_boxes), sx=2.0, sy=2.0)
+    assert len(parsed) == 2, f"Expected 2 finite valid boxes, got {len(parsed)}"
+    assert [d.det_id for d in parsed] == [0, 1], f"det_id should be re-indexed contiguously: {parsed}"
+    assert parsed[0].bbox == (100.0, 40.0, 280.0, 440.0)
+
+    # Runtime YOLO FP16 -> FP32 fallback & retry
+    det_stub = YOLOPersonDetector.__new__(YOLOPersonDetector)
+    det_stub._supports_quantize = False
+    det_stub.conf = 0.30
+    det_stub.device = "cuda:0"
+    det_stub.use_fp16 = True
+    det_stub._fp16_kwargs = {"half": True}
+
+    class _FakeInnerModel:
+        def __init__(self) -> None:
+            self.float_called = False
+
+        def float(self) -> None:
+            self.float_called = True
+
+    class _FakeYOLO:
+        def __init__(self) -> None:
+            self.predictor = object()
+            self.model = _FakeInnerModel()
+            self.calls: list[dict[str, object]] = []
+
+        def predict(self, **kwargs):
+            self.calls.append(dict(kwargs))
+            if kwargs.get("half") or kwargs.get("quantize") == "fp16":
+                return [
+                    SimpleNamespace(
+                        boxes=_FakeBoxes(
+                            np.array([[float("nan"), 10.0, 80.0, 180.0]], dtype=np.float32),
+                            np.array([0.9], dtype=np.float32),
+                        )
+                    )
+                ]
+            return [
+                SimpleNamespace(
+                    boxes=_FakeBoxes(
+                        np.array([[20.0, 30.0, 100.0, 210.0]], dtype=np.float32),
+                        np.array([0.88], dtype=np.float32),
+                    )
+                )
+            ]
+
+    det_stub.model = _FakeYOLO()  # type: ignore[assignment]
+    dummy_frame = np.zeros((240, 320, 3), dtype=np.uint8)
+    retry_res = det_stub.detect_batch([dummy_frame])
+    assert det_stub.use_fp16 is False, "YOLO must switch permanently to FP32 after NaN output"
+    assert det_stub.model.predictor is None, "Ultralytics cached FP16 predictor must be cleared"
+    assert det_stub.model.model.float_called is True, "Inner YOLO model.float() must be called"
+    assert len(det_stub.model.calls) == 2, f"Expected 2 predict calls (FP16 + FP32 retry), got {len(det_stub.model.calls)}"
+    assert len(retry_res[0]) == 1 and retry_res[0][0].bbox == (20.0, 30.0, 100.0, 210.0)
+
+    # 3) Re-ID NaN box protection, runtime FP16 -> FP32 fallback, chunking equivalence, and similarity NaN safety
+    class _ToyReIDNet(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.conv = nn.Conv2d(3, 8, kernel_size=3, padding=1)
+            self.nan_on_fp16 = False
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            if self.nan_on_fp16 and x.dtype == torch.float16:
+                return torch.full((x.shape[0], 960), float("nan"), device=x.device, dtype=torch.float32)
+            v = self.conv(x.float()).mean(dim=(2, 3))
+            out = torch.zeros((x.shape[0], 960), device=x.device, dtype=torch.float32)
+            out[:, :8] = v
+            return torch.nn.functional.normalize(out, p=2, dim=1)
+
+    reid_stub = AppearanceReIDExtractor.__new__(AppearanceReIDExtractor)
+    reid_stub.input_size = (64, 32)
+    reid_stub.max_crops_per_forward = 64
+    reid_stub.device = torch.device("cpu")
+    reid_stub.use_fp16 = True
+    reid_stub._dtype = torch.float16
+    reid_stub._use_osnet = False
+    toy_net = _ToyReIDNet().eval()
+    toy_net.nan_on_fp16 = True
+    reid_stub.model = toy_net
+    reid_stub._mean = torch.tensor([0.485, 0.456, 0.406], dtype=torch.float16).view(1, 3, 1, 1)
+    reid_stub._std = torch.tensor([0.229, 0.224, 0.225], dtype=torch.float16).view(1, 3, 1, 1)
+
+    grad_frame = np.tile(np.linspace(20, 220, 320, dtype=np.uint8), (240, 1))
+    grad_bgr = np.stack([grad_frame, grad_frame // 2, 255 - grad_frame], axis=-1)
+    nan_and_ok_boxes = [
+        (float("nan"), 10.0, 100.0, 200.0),
+        (10.0, float("inf"), 100.0, 200.0),
+        (40.0, 20.0, 120.0, 200.0),
+    ]
+    reid_out = reid_stub.extract_batch([grad_bgr], [nan_and_ok_boxes])[0]
+    assert len(reid_out) == 3, "extract_batch must preserve 1:1 detection count"
+    assert reid_stub.use_fp16 is False and reid_stub._dtype == torch.float32, (
+        "Re-ID must permanently fall back to FP32 on NaN output"
+    )
+    assert float(np.linalg.norm(reid_out[0].deep_embedding)) == 0.0
+    assert float(np.linalg.norm(reid_out[1].deep_embedding)) == 0.0
+    assert np.all(np.isfinite(reid_out[2].deep_embedding)) and float(np.linalg.norm(reid_out[2].deep_embedding)) > 0.99
+
+    # Chunking equivalence test (70 crops: chunk=16 vs chunk=128)
+    many_boxes = [(float(10 + (i % 10) * 15), 20.0, float(70 + (i % 10) * 15), 200.0) for i in range(70)]
+    reid_stub.max_crops_per_forward = 128
+    feats_single = reid_stub.extract_batch([grad_bgr], [many_boxes])[0]
+    reid_stub.max_crops_per_forward = 16
+    feats_chunked = reid_stub.extract_batch([grad_bgr], [many_boxes])[0]
+    max_chunk_diff = max(
+        float(np.abs(a.deep_embedding - b.deep_embedding).max())
+        for a, b in zip(feats_single, feats_chunked)
+    )
+    assert max_chunk_diff < 1e-5, f"Chunked Re-ID mismatch: {max_chunk_diff}"
+
+    # _l2_normalize / compute_similarity / IdentityBank.match_face NaN must return 0.0 (never 1.0!)
+    nan_vec = np.array([float("nan"), 1.0, 0.0], dtype=np.float32)
+    unit_vec = np.array([1.0, 0.0, 0.0], dtype=np.float32)
+    assert float(np.linalg.norm(_l2_normalize(nan_vec))) == 0.0
+    sim_nan = AppearanceReIDExtractor.compute_similarity(
+        BodyFeature(nan_vec, nan_vec), BodyFeature(unit_vec, unit_vec)
+    )
+    assert sim_nan == 0.0, f"compute_similarity on NaN must be 0.0, got {sim_nan}"
+    bank_nan = IdentityBank()
+    bank_nan.face_embeddings.append(unit_vec)
+    bank_nan.negative_face_embeddings.append(unit_vec)
+    assert bank_nan.match_face(nan_vec) == 0.0, "match_face(NaN) must be 0.0"
+    assert bank_nan.match_negative_face(nan_vec) == 0.0, "match_negative_face(NaN) must be 0.0"
+
+    # 4) FaceEmbeddingExtractor, draw_keyframe_detections, _TargetGeometryBaseline, _smooth_track_slice NaN safety
+    face_stub = FaceEmbeddingExtractor.__new__(FaceEmbeddingExtractor)
+    face_stub._det_model = SimpleNamespace(
+        detect=lambda crop, max_num=0, metric="default": (
+            np.array([[float("nan"), 5.0, 40.0, 45.0, 0.9], [10.0, 5.0, 50.0, 45.0, 0.9]], dtype=np.float32),
+            np.array([[[float("nan"), 1.0]] * 5, [[20.0, 15.0], [40.0, 15.0], [30.0, 25.0], [22.0, 35.0], [38.0, 35.0]]], dtype=np.float32),
+        )
+    )
+    face_stub._rec_model = SimpleNamespace(
+        input_size=(112, 112),
+        get_feat=lambda imgs: np.full((len(imgs), 512), float("nan"), dtype=np.float32),
+    )
+    face_stub._face_align = SimpleNamespace(norm_crop=lambda crop, landmark, image_size: np.zeros((112, 112, 3), dtype=np.uint8))
+    face_stub._app = SimpleNamespace(get=lambda crop: [])
+    face_out = face_stub.extract_in_person_crops_batch(
+        grad_bgr,
+        [(float("nan"), 0.0, 100.0, 200.0), (40.0, 20.0, 160.0, 220.0)],
+    )
+    assert face_out == [None, None], f"NaN person box / NaN rec feat should safely return None: {face_out}"
+    assert face_stub._extract_single_fallback(grad_bgr, (float("inf"), 0.0, 100.0, 200.0)) is None
+
+    kf_nan = SampledKeyframe(
+        sample_index=0,
+        timestamp=0.0,
+        frame_bgr=grad_bgr,
+        detections=[
+            PersonDetection(0, (float("nan"), 10.0, 100.0, 200.0), 0.9, 1000.0),
+            PersonDetection(1, (40.0, 20.0, 120.0, 200.0), 0.9, 14400.0),
+        ],
+    )
+    vis = draw_keyframe_detections(kf_nan)
+    assert vis.shape == grad_bgr.shape
+
+    gb = _TargetGeometryBaseline()
+    gb.seed_from_boxes([(float("nan"), 0.0, 100.0, 200.0), (50.0, 20.0, 150.0, 220.0)], 320, 240)
+    gb.update((float("inf"), 0.0, 100.0, 200.0))
+    gb.seed_from_face_boxes([(float("nan"), 0.0, 30.0, 30.0), (70.0, 30.0, 110.0, 70.0)], 320, 240)
+    gb.update_face((float("nan"), 0.0, 30.0, 30.0), 320, 240)
+    assert gb.ref_h == 200.0 and gb.ref_face_w == 40.0
+
+    meta_sm = VideoMetadata(
+        path="s.mp4",
+        width=1920,
+        height=1080,
+        coded_width=1920,
+        coded_height=1080,
+        rotation=0,
+        fps=30.0,
+        duration=1.0,
+        time_base=1.0 / 30.0,
+        frame_count_estimate=6,
+    )
+    sm_frames = [
+        TrackFrame(i, i / 30.0, (float("nan"), 540.0) if i == 2 else (900.0 + i * 5.0, 540.0), (900.0, 540.0), None, "locked_body", 0.9, 0.0, 0.9)
+        for i in range(6)
+    ]
+    _smooth_track_slice(sm_frames, meta_sm, TrackerConfig(verbose=False))
+    assert all(
+        math.isfinite(tf.smoothed_center[0]) and math.isfinite(tf.smoothed_center[1])
+        for tf in sm_frames
+    ), "Smoothed trajectory must stay finite even if a raw_center was NaN"
+
+    # 5) VRAM-aware effective batch_size caps
+    assert _resolve_effective_batch_size(16, use_fp16=False, vram_gb=6.0)[0] == 8
+    assert _resolve_effective_batch_size(16, use_fp16=True, vram_gb=6.0)[0] == 16
+    assert _resolve_effective_batch_size(16, use_fp16=True, vram_gb=4.0)[0] == 4
+    assert _resolve_effective_batch_size(16, use_fp16=False, vram_gb=12.0)[0] == 16
+    assert _resolve_effective_batch_size(16, use_fp16=False, vram_gb=None)[0] == 16
+
+    # 6) Traceback logging verification in TrackingWorker -> "autofancam" logger
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication
+    from ui.workers import TrackingWorker
+
+    _app = QApplication.instance() or QApplication([])
+    captured_logs: list[str] = []
+
+    class _ListHandler(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            captured_logs.append(self.format(record))
+
+    app_logger = logging.getLogger("autofancam")
+    mem_handler = _ListHandler()
+    mem_handler.setFormatter(logging.Formatter("%(levelname)s %(message)s"))
+    app_logger.addHandler(mem_handler)
+    emitted_errors: list[str] = []
+    try:
+        worker = TrackingWorker(
+            video_path="nonexistent_test.mp4",
+            keyframes=[],
+            selections=[],
+            tracker_config=TrackerConfig(verbose=False),
+            detector=det_stub,  # type: ignore[arg-type]
+            reid_extractor=reid_stub,
+            enable_face=False,
+        )
+        worker.failed.connect(emitted_errors.append)
+        worker.run()
+    finally:
+        app_logger.removeHandler(mem_handler)
+
+    assert len(emitted_errors) == 1 and "No valid target samples" in emitted_errors[0]
+    joined_logs = "\n".join(captured_logs)
+    assert "TrackingWorker failed" in joined_logs and "Traceback (most recent call last):" in joined_logs, (
+        f"Expected full traceback in 'autofancam' logger, got:\n{joined_logs}"
+    )
+
+    print(
+        "    OK [FP16/NaN]: GTX 16xx FP16 policy, runtime YOLO/ReID FP32 fallback, full-chain NaN guards, "
+        "64-crop ReID chunking, 6GB VRAM batch cap & TrackingWorker traceback logging all passed.",
+        flush=True,
+    )
+
+
+def run_gpu_async_export_tests() -> None:
+    """Multi-frame async GPU export regression tests preventing H2D pinned DMA overwrite races."""
+    import tempfile
+    from unittest.mock import patch
+
+    import av
+    import torch
+
+    from core.env_check import find_ffmpeg
+    from core.exporter import ExportCodec, RateControlMode
+    from core.tracker import TrackFrame, TrackResult
+    from core.transform import compute_clamped_affine
+
+    print("  [GPU Async Export] Running multi-frame H2D ring-buffer parity tests...", flush=True)
+
+    if not torch.cuda.is_available():
+        print("    SKIP [GPU Async Export]: CUDA unavailable on this host.", flush=True)
+        return
+
+    ffmpeg_path = find_ffmpeg()
+    assert ffmpeg_path, "FFmpeg is required for GPU async export regression tests"
+
+    # 1) Structural & dynamic reallocation safety check on GPUFrameRenderer 3-slot ring
+    tp_roi = TransformParams(output_width=720, output_height=1280)
+    r_unit = GPUFrameRenderer(
+        transform_params=tp_roi,
+        grade_params=ColorGradeParams(),
+        watermark_cfg=None,
+    )
+    assert not hasattr(r_unit, "_nv12_gpu_buf"), "Unused _nv12_gpu_buf must be removed"
+    assert r_unit._pin_ring_size >= 3, f"Expected >=3 pinned ring slots, got {r_unit._pin_ring_size}"
+
+    # Upload 6 frames with alternating & growing shapes; verify every slot has a recorded CUDA Event
+    for step_i, (h_s, w_s) in enumerate([(128, 126), (128, 128), (128, 130), (140, 144), (128, 126), (160, 162)]):
+        arr_s = np.full((h_s, w_s), (step_i * 37 + 19) % 256, dtype=np.uint8)
+        t_dev = r_unit._pinned_upload_flat("_pin_y_flat", arr_s)
+        assert tuple(t_dev.shape) == (h_s, w_s)
+        assert int(t_dev.cpu().numpy().min()) == int(arr_s[0, 0])
+        assert int(t_dev.cpu().numpy().max()) == int(arr_s[0, 0])
+    ring_state = r_unit._pin_rings["_pin_y_flat"]
+    assert all(slot[0] is not None and slot[1] is not None for slot in ring_state[1]), (
+        "All ring slots must hold allocated pinned buffers and CUDA events"
+    )
+
+    # 2) Synthesize high-contrast 1920x1080 @ 60fps (75 frames) H.264 yuv420p video
+    # Sharp diagonal/vertical color bars + moving marker make any stride shear or DMA tear jump to MAE > 20
+    with tempfile.TemporaryDirectory(prefix="autofancam_gpu_async_") as tmp_dir:
+        tmp = Path(tmp_dir)
+        src_mp4 = tmp / "synth_1080p60.mp4"
+        src_w, src_h, src_fps, n_frames = 1920, 1080, 60.0, 75
+
+        enc_cmd = [
+            ffmpeg_path,
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "bgr24",
+            "-s",
+            f"{src_w}x{src_h}",
+            "-r",
+            f"{src_fps:.3f}",
+            "-i",
+            "-",
+            "-vf",
+            "scale=out_color_matrix=smpte170m:out_range=tv",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-crf",
+            "16",
+            "-pix_fmt",
+            "yuv420p",
+            "-color_primaries",
+            "smpte170m",
+            "-color_trc",
+            "smpte170m",
+            "-colorspace",
+            "smpte170m",
+            "-color_range",
+            "tv",
+            str(src_mp4),
+        ]
+        # Prebuild base high-frequency pattern (vertical stripes + horizontal color blocks)
+        xs = np.arange(src_w, dtype=np.int32)[None, :]
+        ys = np.arange(src_h, dtype=np.int32)[:, None]
+        base = np.zeros((src_h, src_w, 3), dtype=np.uint8)
+        base[:, :, 0] = (((xs // 48) % 2) * 180 + 35).astype(np.uint8)
+        base[:, :, 1] = (((ys // 60) % 2) * 170 + 40).astype(np.uint8)
+        base[:, :, 2] = ((((xs + ys) // 96) % 2) * 190 + 30).astype(np.uint8)
+
+        proc_in = subprocess.Popen(
+            enc_cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+        assert proc_in.stdin is not None
+        for i in range(n_frames):
+            fr = np.roll(base, shift=i * 11, axis=1)
+            # Draw moving high-contrast block & horizontal bar so cross-frame overwrite is obvious
+            bx = 520 + int(340 * math.sin(2.0 * math.pi * i / float(n_frames)))
+            by = 220 + int(180 * math.cos(2.0 * math.pi * i / float(n_frames)))
+            cv2.rectangle(fr, (bx, by), (bx + 220, by + 320), (245, 220, 40), -1)
+            cv2.rectangle(fr, (bx + 40, by + 60), (bx + 180, by + 260), (30, 40, 235), -1)
+            cv2.putText(
+                fr,
+                f"F{i:03d}",
+                (bx + 30, by + 180),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                2.2,
+                (250, 250, 250),
+                5,
+                cv2.LINE_AA,
+            )
+            proc_in.stdin.write(np.ascontiguousarray(fr).tobytes())
+        proc_in.stdin.close()
+        rc_in = proc_in.wait()
+        assert rc_in == 0, f"Synthetic video creation failed (rc={rc_in})"
+
+        meta = VideoReader.probe(src_mp4)
+        # Moving trajectory deliberately induces rw +- 2px ROI width transitions
+        tr_frames = []
+        for i in range(n_frames + 2):
+            pts = i / src_fps
+            cx = src_w * 0.5 + 140.0 * math.sin(2.0 * math.pi * i / 40.0)
+            cy = src_h * 0.5 + 30.0 * math.cos(2.0 * math.pi * i / 40.0)
+            tr_frames.append(
+                TrackFrame(
+                    frame_index=i,
+                    pts=pts,
+                    raw_center=(cx, cy),
+                    smoothed_center=(cx, cy),
+                    bbox=(cx - 120.0, cy - 220.0, cx + 120.0, cy + 220.0),
+                    state="locked_body",
+                    confidence=0.95,
+                    face_similarity=0.0,
+                    body_similarity=0.95,
+                )
+            )
+        tr_move = TrackResult(video_meta=meta, frames=tr_frames, warnings=[], config=TrackerConfig())
+
+        # Confirm ROI width genuinely fluctuates (rw +- 2px) during this trajectory
+        tp_916 = TransformParams(output_width=720, output_height=1280, zoom=1.05)
+        r_chk = GPUFrameRenderer(tp_916, ColorGradeParams(), None, color_meta=meta.color)
+        roi_widths = set()
+        for tf in tr_frames[:n_frames]:
+            mat, _ = compute_clamped_affine(src_w, src_h, tf.smoothed_center, tp_916)
+            box = r_chk._compute_roi_aabb(mat, src_w, src_h, align_even=True)
+            assert box is not None, "Expected active ROI box for 16:9 -> 9:16 crop"
+            roi_widths.add(box[2] - box[0])
+        assert len(roi_widths) >= 2, f"Expected dynamic ROI width jitter >=2 widths, got {roi_widths}"
+
+        def _decode_subset(video_file: Path, indices: set[int]) -> dict[int, np.ndarray]:
+            out_map: dict[int, np.ndarray] = {}
+            with av.open(str(video_file)) as c:
+                st = c.streams.video[0]
+                for idx, fr in enumerate(c.decode(st)):
+                    if idx in indices:
+                        out_map[idx] = fr.to_ndarray(format="bgr24")
+            return out_map
+
+        def _assert_parity(label: str, gpu_mp4: Path, cpu_mp4: Path, indices: set[int]) -> tuple[float, float]:
+            g_map = _decode_subset(gpu_mp4, indices)
+            c_map = _decode_subset(cpu_mp4, indices)
+            assert len(g_map) == len(indices) and len(c_map) == len(indices), (
+                f"{label}: decoded frame count mismatch gpu={len(g_map)} cpu={len(c_map)}"
+            )
+            worst_mae = 0.0
+            worst_out_pct = 0.0
+            for idx in sorted(indices):
+                diff = np.abs(g_map[idx].astype(np.float32) - c_map[idx].astype(np.float32))
+                mae = float(diff.mean())
+                out_pct = float((diff.max(axis=2) > 25.0).mean() * 100.0)
+                worst_mae = max(worst_mae, mae)
+                worst_out_pct = max(worst_out_pct, out_pct)
+                assert mae <= 6.5 and out_pct <= 4.0, (
+                    f"{label} frame {idx} corrupted: MAE={mae:.2f} (>6.5) or >25px={out_pct:.2f}% (>4.0%)"
+                )
+            return worst_mae, worst_out_pct
+
+        exporter = VideoExporter(ffmpeg_path=ffmpeg_path)
+        check_ids = {0, 12, 24, 36, 48, 60, 70}
+        cfg_gpu = ExportConfig(
+            codec=ExportCodec.H264_8BIT,
+            rate_control=RateControlMode.CONSTANT_QUALITY,
+            cq_value=18,
+            use_gpu_pipeline=True,
+            use_hw_decode=True,
+            verbose=False,
+        )
+        cfg_cpu = ExportConfig(
+            codec=ExportCodec.H264_8BIT,
+            rate_control=RateControlMode.CONSTANT_QUALITY,
+            cq_value=18,
+            use_gpu_pipeline=False,
+            use_hw_decode=False,
+            verbose=False,
+        )
+
+        # Case A: Moving ROI (rw +- 2px) FP16 NV12 fast path vs CPU
+        g_roi = tmp / "gpu_roi_fp16.mp4"
+        c_roi = tmp / "cpu_roi.mp4"
+        exporter.export(src_mp4, g_roi, tr_move, tp_916, ColorGradeParams(), None, cfg_gpu)
+        exporter.export(src_mp4, c_roi, tr_move, tp_916, ColorGradeParams(), None, cfg_cpu)
+        mae_a, out_a = _assert_parity("ROI-FP16-NV12", g_roi, c_roi, check_ids)
+
+        # Case B: Full-frame 16:9 -> 16:9 (roi_box=None -> _pinned_upload path) vs CPU
+        tp_full = TransformParams(output_width=1920, output_height=1080, zoom=1.0)
+        g_full = tmp / "gpu_full_169.mp4"
+        c_full = tmp / "cpu_full_169.mp4"
+        exporter.export(src_mp4, g_full, tr_move, tp_full, ColorGradeParams(), None, cfg_gpu)
+        exporter.export(src_mp4, c_full, tr_move, tp_full, ColorGradeParams(), None, cfg_cpu)
+        mae_b, out_b = _assert_parity("FullFrame-NoROI", g_full, c_full, check_ids)
+
+        # Case C: FP32 / GTX 1660 SUPER path (use_fp16_lut=False + active 33^3 LUT + moving ROI) vs CPU
+        grade_nonid = ColorGradeParams(exposure=0.15, contrast=12.0, saturation=15.0)
+        g_fp32 = tmp / "gpu_roi_fp32_lut.mp4"
+        c_fp32 = tmp / "cpu_roi_lut.mp4"
+        with patch("core.exporter.safe_fp16_available", return_value=(False, "GTX 1660 SUPER mock")):
+            exporter.export(src_mp4, g_fp32, tr_move, tp_916, grade_nonid, None, cfg_gpu)
+        exporter.export(src_mp4, c_fp32, tr_move, tp_916, grade_nonid, None, cfg_cpu)
+        mae_c, out_c = _assert_parity("ROI-FP32-LUT", g_fp32, c_fp32, check_ids)
+
+    print(
+        f"    OK [GPU Async Export]: 75f parity passed | "
+        f"ROI-FP16(widths={sorted(roi_widths)}, max_MAE={mae_a:.2f}, >25px={out_a:.2f}%) | "
+        f"FullFrame(max_MAE={mae_b:.2f}, >25px={out_b:.2f}%) | "
+        f"ROI-FP32-LUT(max_MAE={mae_c:.2f}, >25px={out_c:.2f}%).",
+        flush=True,
+    )
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="AutoFancam Studio Phase 1 Pipeline CLI")
     p.add_argument("--self-test", action="store_true", help="Run full automated self-test suite")
@@ -7575,6 +8165,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--test-v301",
         action="store_true",
         help="Run v3.0.1 regression tests (close-up Guard C2, multi-face LED guard, Re-Lock, cp950 UTF-8 & 4:2:2 decode)",
+    )
+    p.add_argument(
+        "--test-fp16-nan",
+        action="store_true",
+        help="Run GTX 16xx FP16 policy, runtime FP32 NaN fallback, NaN guards, VRAM batch cap & traceback logging tests",
+    )
+    p.add_argument(
+        "--test-gpu-async-export",
+        action="store_true",
+        help="Run multi-frame async GPU export H2D ring-buffer parity tests (ROI jitter, full-frame & FP32 LUT)",
     )
     p.add_argument("--video", type=str, help="Input video path")
     p.add_argument("--output", type=str, help="Output video path")
@@ -7691,6 +8291,14 @@ def main() -> int:
     if args.test_v301:
         run_v301_tests()
         print("\nV3.0.1 REGRESSION TESTS PASSED.")
+        return 0
+    if args.test_fp16_nan:
+        run_fp16_nan_tests()
+        print("\nFP16 / NAN SAFETY TESTS PASSED.")
+        return 0
+    if args.test_gpu_async_export:
+        run_gpu_async_export_tests()
+        print("\nGPU ASYNC EXPORT PARITY TESTS PASSED.")
         return 0
     if args.self_test:
         return run_self_test()

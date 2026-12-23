@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 import gc
+import logging
 import time
 from typing import Any
 from pathlib import Path
@@ -48,12 +49,15 @@ from core.paths import (
     APP_NAME,
     APP_VERSION,
     cleanup_input_cache,
+    flush_app_logs,
     get_log_file,
     get_presets_dir,
     release_cuda_cache,
     resolve_asset,
     safe_cuda_available,
 )
+
+logger = logging.getLogger("autofancam.ui.main_window")
 from core.sampler import IdentityBank, SampledKeyframe, YOLOPersonDetector
 from core.segments import (
     ExportMode,
@@ -2112,6 +2116,8 @@ class MainWindow(QMainWindow):
 
     def _on_relock_fail(self, err: str) -> None:
         self._reset_relock_ui()
+        logger.error("UI error dialog [Quick Re-Lock]: %s", err)
+        flush_app_logs()
         QMessageBox.critical(self, tr("dialog.relock_error_title"), err)
 
     # ------------------------------------------------------------------
@@ -2548,6 +2554,8 @@ class MainWindow(QMainWindow):
 
     def _on_export_fail(self, err: str) -> None:
         self._reset_export_ui()
+        logger.error("UI error dialog [Export]: %s", err)
+        flush_app_logs()
         QMessageBox.critical(self, tr("dialog.export_error_title"), err)
 
     def _on_cancel_export(self) -> None:

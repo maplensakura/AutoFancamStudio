@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import threading
 import time
 from typing import Sequence
@@ -13,7 +14,9 @@ from PySide6.QtCore import QThread, Signal
 from core.color_grade import ColorGradeParams
 from core.env_check import probe_export_capabilities
 from core.exporter import BatchExportResult, ExportConfig, ExportResult, VideoExporter
-from core.paths import release_cuda_cache
+from core.paths import flush_app_logs, release_cuda_cache
+
+logger = logging.getLogger("autofancam.workers")
 from core.preview_player import generate_preview_proxy
 from core.segments import ExportMode, SegmentPlan
 from core.reid import AppearanceReIDExtractor
@@ -85,6 +88,8 @@ class KeyframeExtractWorker(QThread):
             )
             self.finished_ok.emit(meta, keyframes, det)
         except Exception as exc:
+            logger.exception("KeyframeExtractWorker failed for %s", self.video_path)
+            flush_app_logs()
             self.failed.emit(str(exc))
 
 
@@ -212,6 +217,8 @@ class TrackingWorker(QThread):
         except InterruptedError:
             self.cancelled.emit()
         except Exception as exc:
+            logger.exception("TrackingWorker failed for %s", self.video_path)
+            flush_app_logs()
             self.failed.emit(str(exc))
         finally:
             release_cuda_cache()
@@ -340,6 +347,8 @@ class ExportWorker(QThread):
         except InterruptedError:
             self.cancelled.emit()
         except Exception as exc:
+            logger.exception("ExportWorker failed for %s -> %s", self.source_video, self.output_path)
+            flush_app_logs()
             self.failed.emit(str(exc))
         finally:
             release_cuda_cache()
@@ -385,6 +394,8 @@ class SingleFrameDetectWorker(QThread):
             )
             self.finished_ok.emit(dets)
         except Exception as exc:
+            logger.exception("SingleFrameDetectWorker failed")
+            flush_app_logs()
             self.failed.emit(str(exc))
 
 
@@ -504,6 +515,12 @@ class RelockTrackWorker(QThread):
         except InterruptedError:
             self.cancelled.emit()
         except Exception as exc:
+            logger.exception(
+                "RelockTrackWorker failed for %s at frame %d",
+                self.video_path,
+                self.frame_index,
+            )
+            flush_app_logs()
             self.failed.emit(str(exc))
         finally:
             release_cuda_cache()
@@ -588,6 +605,13 @@ class SingleKeyframeResampleWorker(QThread):
             self.finished_ok.emit(self.sample_index, kf, self.step_index, det)
         except Exception as exc:
             if not self._cancel_event.is_set():
+                logger.exception(
+                    "SingleKeyframeResampleWorker failed for %s (sample=%d, t=%.2fs)",
+                    self.video_path,
+                    self.sample_index,
+                    self.target_timestamp,
+                )
+                flush_app_logs()
                 self.failed.emit(self.sample_index, str(exc))
 
 
@@ -638,6 +662,8 @@ class PreviewProxyWorker(QThread):
             self.cancelled.emit()
         except Exception as exc:
             if not self._cancel_event.is_set():
+                logger.exception("PreviewProxyWorker failed for %s", self.source_video)
+                flush_app_logs()
                 self.failed.emit(str(exc))
 
 

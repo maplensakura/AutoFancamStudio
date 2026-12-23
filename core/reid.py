@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import logging
+import math
 from pathlib import Path
 from typing import Sequence
 
@@ -12,14 +14,19 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from .paths import resolve_reid_mobilenet_weights, safe_cuda_available
+from .paths import is_frozen, resolve_reid_mobilenet_weights, safe_cuda_available, safe_fp16_available
+
+logger = logging.getLogger("autofancam.reid")
 
 
 def _l2_normalize(vec: np.ndarray, eps: float = 1e-8) -> np.ndarray:
-    norm = float(np.linalg.norm(vec))
-    if norm < eps:
-        return np.zeros_like(vec, dtype=np.float32)
-    return (vec / norm).astype(np.float32)
+    arr = np.asarray(vec, dtype=np.float32)
+    if arr.size == 0 or not np.all(np.isfinite(arr)):
+        return np.zeros_like(arr, dtype=np.float32)
+    norm = float(np.linalg.norm(arr))
+    if (not math.isfinite(norm)) or norm < eps:
+        return np.zeros_like(arr, dtype=np.float32)
+    return (arr / norm).astype(np.float32)
 
 
 class _ConvBlock(nn.Module):
@@ -208,15 +215,26 @@ class AppearanceReIDExtractor:
         osnet_variant: str = "x1_0",
         input_size: tuple[int, int] = (256, 128),  # (H, W)
         use_fp16: bool = True,
+        max_crops_per_forward: int = 64,
     ) -> None:
         self.input_size = input_size
+        self.max_crops_per_forward = max(1, int(max_crops_per_forward))
         cuda_ok, _ = safe_cuda_available()
         if device == "auto":
             self.device = torch.device("cuda" if cuda_ok else "cpu")
         else:
             self.device = torch.device(device)
 
-        self.use_fp16 = bool(use_fp16 and self.device.type == "cuda" and cuda_ok)
+        if bool(use_fp16 and self.device.type == "cuda" and cuda_ok):
+            fp16_ok, fp16_reason = safe_fp16_available()
+            self.use_fp16 = bool(fp16_ok)
+            if not fp16_ok:
+                msg = f"[ReID] Auto-disabled FP16 ({fp16_reason}); using FP32."
+                logger.info(msg)
+                if not is_frozen():
+                    print(msg, flush=True)
+        else:
+            self.use_fp16 = False
         self._dtype = torch.float16 if self.use_fp16 else torch.float32
 
         self._use_osnet = weights_path is not None and Path(weights_path).is_file()
@@ -240,6 +258,17 @@ class AppearanceReIDExtractor:
             actual_dev = str(self.device)
         prec = "FP16" if self.use_fp16 else "FP32"
         return f"{actual_dev} ({prec})"
+
+    def _fallback_to_fp32(self, reason: str) -> None:
+        self.use_fp16 = False
+        self._dtype = torch.float32
+        self.model = self.model.float().to(self.device)
+        self._mean = self._mean.float().to(self.device)
+        self._std = self._std.float().to(self.device)
+        msg = f"[ReID] {reason}; switching to FP32 permanently."
+        logger.warning(msg)
+        if not is_frozen():
+            print(msg, flush=True)
 
     def _fallback_to_cpu(self) -> None:
         if torch.cuda.is_available():
@@ -293,16 +322,29 @@ class AppearanceReIDExtractor:
         return cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)
 
     def _forward_uint8_batch_async(self, crops_rgb_u8: list[np.ndarray]) -> torch.Tensor:
-        """Launch batched GPU Re-ID forward without synchronizing CPU, enabling CPU color overlap."""
+        """Launch batched GPU Re-ID forward without synchronizing CPU, chunked to cap VRAM."""
         arr = np.ascontiguousarray(np.stack(crops_rgb_u8, axis=0))
         cpu_t = torch.from_numpy(arr)
+        chunk = self.max_crops_per_forward
 
         def _run() -> torch.Tensor:
-            dev_t = cpu_t.to(self.device, non_blocking=(self.device.type == "cuda"))
-            x = dev_t.permute(0, 3, 1, 2).to(dtype=self._dtype).mul_(1.0 / 255.0)
-            x = (x - self._mean) / self._std
+            n_crops = int(cpu_t.shape[0])
             with torch.inference_mode():
-                return self.model(x).float()
+                if n_crops <= chunk:
+                    dev_t = cpu_t.to(self.device, non_blocking=(self.device.type == "cuda"))
+                    x = dev_t.permute(0, 3, 1, 2).to(dtype=self._dtype).mul_(1.0 / 255.0)
+                    x = (x - self._mean) / self._std
+                    return self.model(x).float()
+
+                outs: list[torch.Tensor] = []
+                for start in range(0, n_crops, chunk):
+                    sub = cpu_t[start : start + chunk].to(
+                        self.device, non_blocking=(self.device.type == "cuda")
+                    )
+                    x = sub.permute(0, 3, 1, 2).to(dtype=self._dtype).mul_(1.0 / 255.0)
+                    x = (x - self._mean) / self._std
+                    outs.append(self.model(x).float())
+                return torch.cat(outs, dim=0)
 
         try:
             return _run()
@@ -338,6 +380,9 @@ class AppearanceReIDExtractor:
             h_img, w_img = frame_bgr.shape[:2]
             frame_deep = [np.zeros(deep_dim, dtype=np.float32) for _ in bboxes]
             for d_idx, box in enumerate(bboxes):
+                if len(box) < 4 or not all(math.isfinite(float(v)) for v in box[:4]):
+                    crops_all.append((f_idx, frame_bgr[0:0, 0:0]))
+                    continue
                 x1 = max(0, min(w_img - 1, int(round(box[0]))))
                 y1 = max(0, min(h_img - 1, int(round(box[1]))))
                 x2 = max(x1 + 1, min(w_img, int(round(box[2]))))
@@ -360,6 +405,11 @@ class AppearanceReIDExtractor:
 
         if feats_gpu is not None:
             out = feats_gpu.detach().cpu().numpy().astype(np.float32)
+            if self.use_fp16 and not np.all(np.isfinite(out)):
+                self._fallback_to_fp32(
+                    f"Non-finite (NaN/Inf) Re-ID embeddings detected under FP16 on {self.device}"
+                )
+                out = self._forward_uint8_batch(all_crops_u8)
             for pos, (f_idx, d_idx) in enumerate(valid_coords):
                 per_frame_deep[f_idx][d_idx] = _l2_normalize(out[pos])
 
@@ -389,6 +439,10 @@ class AppearanceReIDExtractor:
         """Compute weighted cosine similarity in [0, 1] between two body features."""
         deep_sim = float(np.dot(feat_a.deep_embedding, feat_b.deep_embedding))
         color_sim = float(np.dot(feat_a.color_descriptor, feat_b.color_descriptor))
+        if not math.isfinite(deep_sim):
+            deep_sim = 0.0
+        if not math.isfinite(color_sim):
+            color_sim = 0.0
         # Clamp negatives to 0 for intuitive similarity score
         deep_sim = max(0.0, min(1.0, deep_sim))
         color_sim = max(0.0, min(1.0, color_sim))

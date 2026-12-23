@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 import queue
 import subprocess
@@ -19,6 +20,7 @@ import onnxruntime as ort
 from scipy.ndimage import gaussian_filter1d, median_filter
 
 from .paths import (
+    get_cuda_vram_gb,
     get_gpu_driver_signature,
     is_force_cpu,
     is_frozen,
@@ -28,6 +30,32 @@ from .paths import (
     subprocess_no_window_kwargs,
     write_hw_probe_cache,
 )
+
+logger = logging.getLogger("autofancam.tracker")
+
+
+def _is_finite_box(box: Sequence[float] | None) -> bool:
+    """Return True if box has at least 4 finite numeric coordinates."""
+    if box is None or len(box) < 4:
+        return False
+    return all(math.isfinite(float(v)) for v in box[:4])
+
+
+def _resolve_effective_batch_size(
+    cfg_batch_size: int,
+    use_fp16: bool,
+    vram_gb: float | None,
+) -> tuple[int, str | None]:
+    """Apply conservative VRAM-aware batch size caps to avoid GPU OOM -> CPU fallback."""
+    req = max(1, int(cfg_batch_size))
+    if vram_gb is None or not math.isfinite(float(vram_gb)):
+        return req, None
+    vram = float(vram_gb)
+    if vram <= 4.5 and req > 4:
+        return 4, f"VRAM {vram:.1f} GB <= 4.5 GB"
+    if vram <= 6.5 and (not use_fp16) and req > 8:
+        return 8, f"VRAM {vram:.1f} GB <= 6.5 GB with FP32"
+    return req, None
 from .reid import AppearanceReIDExtractor, BodyFeature, _l2_normalize
 from .sampler import IdentityBank, PersonDetection, YOLOPersonDetector
 from .segments import normalize_keep_ranges
@@ -537,6 +565,8 @@ class FaceEmbeddingExtractor:
         ] = []
 
         for idx, person_bbox in enumerate(person_bboxes):
+            if not _is_finite_box(person_bbox):
+                continue
             x1, y1, x2, y2 = [float(v) for v in person_bbox[:4]]
             bw = max(1.0, x2 - x1)
             bh = max(1.0, y2 - y1)
@@ -566,6 +596,8 @@ class FaceEmbeddingExtractor:
             ] = []
 
             for fi in range(bboxes.shape[0]):
+                if not np.all(np.isfinite(bboxes[fi, :5])):
+                    continue
                 lfx1, lfy1, lfx2, lfy2 = (
                     float(bboxes[fi, 0]),
                     float(bboxes[fi, 1]),
@@ -603,7 +635,7 @@ class FaceEmbeddingExtractor:
             # Keep Top-2 faces when multiple exist so batched ArcFace can disambiguate foreground vs background
             for gscore, is_over, fi, fbox, det_score in valid_faces[:2]:
                 kps = kpss[fi] if kpss is not None else None
-                if kps is None:
+                if kps is None or not np.all(np.isfinite(kps)):
                     continue
                 try:
                     aimg = face_align_mod.norm_crop(crop, landmark=kps, image_size=img_size)
@@ -633,7 +665,12 @@ class FaceEmbeddingExtractor:
             try:
                 feats = rec_model.get_feat(aligned_imgs)
                 for pos, (idx, gscore, is_over, fbox, is_frontal) in enumerate(pending_meta):
-                    emb = _l2_normalize(np.asarray(feats[pos], dtype=np.float32).ravel())
+                    raw_feat = np.asarray(feats[pos], dtype=np.float32).ravel()
+                    if not np.all(np.isfinite(raw_feat)):
+                        continue
+                    emb = _l2_normalize(raw_feat)
+                    if float(np.linalg.norm(emb)) <= 0.0:
+                        continue
                     per_person_cands.setdefault(idx, []).append(
                         (gscore, is_over, emb, fbox, is_frontal)
                     )
@@ -642,7 +679,12 @@ class FaceEmbeddingExtractor:
                 for pos, (idx, gscore, is_over, fbox, is_frontal) in enumerate(pending_meta):
                     try:
                         feat = rec_model.get_feat(aligned_imgs[pos])
-                        emb = _l2_normalize(np.asarray(feat, dtype=np.float32).ravel())
+                        raw_feat = np.asarray(feat, dtype=np.float32).ravel()
+                        if not np.all(np.isfinite(raw_feat)):
+                            continue
+                        emb = _l2_normalize(raw_feat)
+                        if float(np.linalg.norm(emb)) <= 0.0:
+                            continue
                         per_person_cands.setdefault(idx, []).append(
                             (gscore, is_over, emb, fbox, is_frontal)
                         )
@@ -695,6 +737,8 @@ class FaceEmbeddingExtractor:
         led_face_area_jump_ratio: float = 2.15,
     ) -> tuple[np.ndarray, tuple[float, float, float, float], bool] | None:
         """Fallback path using FaceAnalysis.get() when internal det/rec models are unavailable."""
+        if not _is_finite_box(person_bbox):
+            return None
         h_img, w_img = frame_bgr.shape[:2]
         x1, y1, x2, y2 = [float(v) for v in person_bbox[:4]]
         bw = max(1.0, x2 - x1)
@@ -723,6 +767,13 @@ class FaceEmbeddingExtractor:
             ):
                 continue
             lfx1, lfy1, lfx2, lfy2 = [float(v) for v in face.bbox]
+            if not (
+                math.isfinite(lfx1)
+                and math.isfinite(lfy1)
+                and math.isfinite(lfx2)
+                and math.isfinite(lfy2)
+            ):
+                continue
             fx1, fy1, fx2, fy2 = lfx1 + cx1, lfy1 + cy1, lfx2 + cx1, lfy2 + cy1
             fw = max(0.0, fx2 - fx1)
             fh = max(0.0, fy2 - fy1)
@@ -734,6 +785,8 @@ class FaceEmbeddingExtractor:
             if width_ratio < 0.08 or width_ratio > 0.85:
                 continue
             det_score = float(getattr(face, "det_score", 1.0))
+            if not math.isfinite(det_score):
+                continue
             fbox = (fx1, fy1, fx2, fy2)
             score, _ = self._score_face_candidate_geom(
                 fbox,
@@ -754,10 +807,13 @@ class FaceEmbeddingExtractor:
             emb = getattr(best_face, "embedding", None)
         if emb is None:
             return None
+        emb_arr = np.asarray(emb, dtype=np.float32)
+        if not np.all(np.isfinite(emb_arr)):
+            return None
         det_score = float(getattr(best_face, "det_score", 1.0))
         fw = max(1.0, best_box[2] - best_box[0])
         kps = getattr(best_face, "kps", None)
-        if kps is not None and len(kps) >= 3:
+        if kps is not None and len(kps) >= 3 and np.all(np.isfinite(kps)):
             eye_dist = abs(float(kps[1][0]) - float(kps[0][0]))
             eye_ratio = eye_dist / fw
             min_ex = min(float(kps[0][0]), float(kps[1][0]))
@@ -767,7 +823,10 @@ class FaceEmbeddingExtractor:
             is_frontal_reliable = (det_score >= 0.60) and (eye_ratio >= 0.22) and nose_ok
         else:
             is_frontal_reliable = det_score >= 0.65
-        return _l2_normalize(np.asarray(emb, dtype=np.float32)), best_box, bool(is_frontal_reliable)
+        normed = _l2_normalize(emb_arr)
+        if float(np.linalg.norm(normed)) <= 0.0:
+            return None
+        return normed, best_box, bool(is_frontal_reliable)
 
     def extract_in_person_crop_detailed(
         self, frame_bgr: np.ndarray, person_bbox: Sequence[float]
@@ -985,6 +1044,17 @@ def _smooth_track_slice(
         return
     xs = np.array([tf.raw_center[0] for tf in sub_frames], dtype=np.float64)
     ys = np.array([tf.raw_center[1] for tf in sub_frames], dtype=np.float64)
+
+    if not (np.all(np.isfinite(xs)) and np.all(np.isfinite(ys))):
+        fallback_x = float(meta.width) * 0.5
+        fallback_y = float(meta.height) * 0.5
+        last_x, last_y = fallback_x, fallback_y
+        for i in range(len(sub_frames)):
+            if math.isfinite(float(xs[i])) and math.isfinite(float(ys[i])):
+                last_x, last_y = float(xs[i]), float(ys[i])
+            else:
+                xs[i], ys[i] = last_x, last_y
+                sub_frames[i].raw_center = (last_x, last_y)
 
     if len(sub_frames) >= 5:
         xs = median_filter(xs, size=5, mode="nearest")
@@ -1370,8 +1440,9 @@ class _TargetGeometryBaseline:
         src_h: int,
     ) -> None:
         for box in boxes:
-            if box is None or len(box) < 4:
+            if not _is_finite_box(box):
                 continue
+            assert box is not None
             x1, y1, x2, y2 = float(box[0]), float(box[1]), float(box[2]), float(box[3])
             bw = x2 - x1
             bh = y2 - y1
@@ -1390,8 +1461,9 @@ class _TargetGeometryBaseline:
         src_h: int,
     ) -> None:
         for box in face_boxes:
-            if box is None or len(box) < 4:
+            if not _is_finite_box(box):
                 continue
+            assert box is not None
             fx1, fy1, fx2, fy2 = float(box[0]), float(box[1]), float(box[2]), float(box[3])
             fw = fx2 - fx1
             fh = fy2 - fy1
@@ -1404,7 +1476,7 @@ class _TargetGeometryBaseline:
             self._face_areas.append(fw * fh)
 
     def update(self, bbox: Sequence[float]) -> None:
-        if len(bbox) < 4:
+        if not _is_finite_box(bbox):
             return
         bw = float(bbox[2]) - float(bbox[0])
         bh = float(bbox[3]) - float(bbox[1])
@@ -1432,8 +1504,9 @@ class _TargetGeometryBaseline:
         src_w: int,
         src_h: int,
     ) -> None:
-        if face_bbox is None or len(face_bbox) < 4:
+        if not _is_finite_box(face_bbox):
             return
+        assert face_bbox is not None
         fx1, fy1, fx2, fy2 = (
             float(face_bbox[0]),
             float(face_bbox[1]),
@@ -2811,7 +2884,27 @@ class DualLockTracker:
         frame_dt = 1.0 / fps
         src_w, src_h = meta.width, meta.height
         default_center = (src_w * 0.5, src_h * 0.5)
-        batch_size = max(1, int(cfg.batch_size))
+        uses_cuda = (
+            str(getattr(self.detector, "device", "cpu")) != "cpu"
+            or str(getattr(self.reid, "device", "cpu")) != "cpu"
+        )
+        eff_fp16 = bool(
+            getattr(self.detector, "use_fp16", False)
+            and getattr(self.reid, "use_fp16", False)
+        )
+        batch_size, batch_cap_reason = _resolve_effective_batch_size(
+            cfg.batch_size,
+            use_fp16=eff_fp16,
+            vram_gb=get_cuda_vram_gb() if uses_cuda else None,
+        )
+        if batch_cap_reason and cfg.verbose:
+            msg = (
+                f"[Tracker] Capped batch_size {cfg.batch_size} -> {batch_size} "
+                f"({batch_cap_reason})."
+            )
+            logger.info(msg)
+            if not is_frozen():
+                print(msg, flush=True)
         effective_hw_decode = bool(cfg.use_hw_decode and safe_cuda_available()[0])
 
         timing = TrackingTiming()
@@ -2938,6 +3031,17 @@ class DualLockTracker:
                         proxy_bgr = proxy_bgrs[d_idx]
                         proxy_dets = batch_dets[d_idx]
                         body_feats = batch_body_feats[d_idx]
+
+                        valid_pairs = [
+                            (d, bf)
+                            for d, bf in zip(proxy_dets, body_feats)
+                            if _is_finite_box(d.bbox)
+                            and math.isfinite(float(d.confidence))
+                            and math.isfinite(float(d.area))
+                        ]
+                        if len(valid_pairs) != len(proxy_dets):
+                            proxy_dets = [p[0] for p in valid_pairs]
+                            body_feats = [p[1] for p in valid_pairs]
 
                         ph, pw = proxy_bgr.shape[:2]
                         sx = src_w / float(max(1, pw))
@@ -3248,7 +3352,27 @@ class DualLockTracker:
         tracklet_mgr = _TrackletManager(max_age_sec=1.0)
         active_target_tid: int | None = None
         total_est = max(1, meta.frame_count_estimate)
-        batch_size = max(1, int(cfg.batch_size))
+        uses_cuda = (
+            str(getattr(self.detector, "device", "cpu")) != "cpu"
+            or str(getattr(self.reid, "device", "cpu")) != "cpu"
+        )
+        eff_fp16 = bool(
+            getattr(self.detector, "use_fp16", False)
+            and getattr(self.reid, "use_fp16", False)
+        )
+        batch_size, batch_cap_reason = _resolve_effective_batch_size(
+            cfg.batch_size,
+            use_fp16=eff_fp16,
+            vram_gb=get_cuda_vram_gb() if uses_cuda else None,
+        )
+        if batch_cap_reason and cfg.verbose:
+            msg = (
+                f"[Tracker] Capped batch_size {cfg.batch_size} -> {batch_size} "
+                f"({batch_cap_reason})."
+            )
+            logger.info(msg)
+            if not is_frozen():
+                print(msg, flush=True)
 
         # Eagerly initialize face extractor before timed tracking loop
         face_ext = self._get_face_extractor()
@@ -3345,6 +3469,17 @@ class DualLockTracker:
                     proxy_bgr = proxy_bgrs[d_idx]
                     proxy_dets = batch_dets[d_idx]
                     body_feats = batch_body_feats[d_idx]
+
+                    valid_pairs = [
+                        (d, bf)
+                        for d, bf in zip(proxy_dets, body_feats)
+                        if _is_finite_box(d.bbox)
+                        and math.isfinite(float(d.confidence))
+                        and math.isfinite(float(d.area))
+                    ]
+                    if len(valid_pairs) != len(proxy_dets):
+                        proxy_dets = [p[0] for p in valid_pairs]
+                        body_feats = [p[1] for p in valid_pairs]
 
                     ph, pw = proxy_bgr.shape[:2]
                     sx = src_w / float(max(1, pw))
@@ -3602,13 +3737,24 @@ class DualLockTracker:
         fps = float(meta.fps if meta.fps and meta.fps > 1e-3 else 30.0)
         cfg = self.config
         stride = resolve_detect_stride(fps, cfg.detect_stride)
+        sel_cx = float(selected_center[0])
+        sel_cy = float(selected_center[1])
+        if not (math.isfinite(sel_cx) and math.isfinite(sel_cy)):
+            sel_cx, sel_cy = src_w * 0.5, src_h * 0.5
         anchor_full = (
-            max(0.0, min(float(src_w - 1), float(selected_center[0]))),
-            max(0.0, min(float(src_h - 1), float(selected_center[1]))),
+            max(0.0, min(float(src_w - 1), sel_cx)),
+            max(0.0, min(float(src_h - 1), sel_cy)),
         )
 
         # Build full-res seed bounding box (clamp provided box or synthesize from median height)
         def _clamp_box(box: Sequence[float]) -> tuple[float, float, float, float]:
+            if not _is_finite_box(box):
+                return (
+                    max(0.0, anchor_full[0] - 0.07 * src_w),
+                    max(0.0, anchor_full[1] - 0.20 * src_h),
+                    min(float(src_w), anchor_full[0] + 0.07 * src_w),
+                    min(float(src_h), anchor_full[1] + 0.25 * src_h),
+                )
             bx1 = max(0.0, min(float(src_w - 1), float(box[0])))
             by1 = max(0.0, min(float(src_h - 1), float(box[1])))
             bx2 = max(bx1 + 2.0, min(float(src_w), float(box[2])))
@@ -3798,7 +3944,19 @@ class DualLockTracker:
         fwd_warnings: list[WarningMarker] = []
 
         if forward_end >= idx:
-            batch_size = max(1, int(cfg.batch_size))
+            uses_cuda_fwd = (
+                str(getattr(self.detector, "device", "cpu")) != "cpu"
+                or str(getattr(self.reid, "device", "cpu")) != "cpu"
+            )
+            eff_fp16_fwd = bool(
+                getattr(self.detector, "use_fp16", False)
+                and getattr(self.reid, "use_fp16", False)
+            )
+            batch_size, _ = _resolve_effective_batch_size(
+                cfg.batch_size,
+                use_fp16=eff_fp16_fwd,
+                vram_gb=get_cuda_vram_gb() if uses_cuda_fwd else None,
+            )
             effective_hw_decode = bool(cfg.use_hw_decode and safe_cuda_available()[0])
             total_fwd = max(1, forward_end - idx + 1)
             done_fwd = 0
@@ -3904,6 +4062,17 @@ class DualLockTracker:
                         proxy_bgr = proxy_bgrs[d_idx]
                         proxy_dets = batch_dets[d_idx]
                         body_feats = batch_body_feats[d_idx]
+
+                        valid_pairs = [
+                            (d, bf)
+                            for d, bf in zip(proxy_dets, body_feats)
+                            if _is_finite_box(d.bbox)
+                            and math.isfinite(float(d.confidence))
+                            and math.isfinite(float(d.area))
+                        ]
+                        if len(valid_pairs) != len(proxy_dets):
+                            proxy_dets = [p[0] for p in valid_pairs]
+                            body_feats = [p[1] for p in valid_pairs]
 
                         ph, pw = proxy_bgr.shape[:2]
                         sx = src_w / float(max(1, pw))

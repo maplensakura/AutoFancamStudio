@@ -47,6 +47,8 @@ def main() -> int:
         ("v3.5 2K Default, Smart Auto & Spotlight Tour", ["--test-v35"]),
         ("v3.0.0 Open-Source Release Prep", ["--test-release-prep"]),
         ("v3.0.1 Tracking, Re-Lock, UTF-8 & 4:2:2 Decode Fixes", ["--test-v301"]),
+        ("FP16 Compatibility, NaN Guards, VRAM Cap & Traceback Logging", ["--test-fp16-nan"]),
+        ("GPU Async Export H2D Ring-Buffer Parity", ["--test-gpu-async-export"]),
     ]
     if args.full:
         suites.append(("Full End-to-End Self-Test", ["--self-test"]))

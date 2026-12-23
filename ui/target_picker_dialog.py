@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from collections import deque
+import logging
+import math
 from typing import Sequence
 
 import cv2
@@ -26,6 +28,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from core.paths import flush_app_logs
 from core.sampler import SampledKeyframe, YOLOPersonDetector
 from core.segments import clamp_timestamp_to_ranges
 from core.tracker import IdentityBank, TrackResult, TrackerConfig
@@ -36,6 +39,8 @@ from ui.workers import (
     SingleKeyframeResampleWorker,
     TrackingWorker,
 )
+
+logger = logging.getLogger("autofancam.ui.target_picker")
 
 _TILE_REFRESH_OFFSETS: tuple[float, ...] = (1.5, -1.5, 3.0, -3.0, 0.0)
 
@@ -154,6 +159,8 @@ class _KeyframeTile(QWidget):
         painter.setFont(font)
 
         for det in self.keyframe.detections:
+            if len(det.bbox) < 4 or not all(math.isfinite(float(v)) for v in det.bbox[:4]):
+                continue
             x1 = det.bbox[0] * self._scale
             y1 = det.bbox[1] * self._scale
             x2 = det.bbox[2] * self._scale
@@ -654,6 +661,8 @@ class TargetPickerDialog(QDialog):
         self.progress_bar.setValue(0)
         self.lbl_status.setText(tr("picker.extract_failed"))
         self._set_busy(False)
+        logger.error("UI error dialog [Keyframe Extraction]: %s", err)
+        flush_app_logs()
         QMessageBox.critical(self, tr("picker.extract_error_title"), err)
 
     def _start_tracking(self) -> None:
@@ -741,6 +750,8 @@ class TargetPickerDialog(QDialog):
         self.progress_bar.setValue(0)
         self.lbl_status.setText(tr("picker.track_failed"))
         self._set_busy(False)
+        logger.error("UI error dialog [AI Tracking]: %s", err)
+        flush_app_logs()
         QMessageBox.critical(self, tr("picker.track_error_title"), err)
 
     def _on_cancel_clicked(self) -> None:

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+
 import cv2
 import numpy as np
 from PySide6.QtCore import Qt
@@ -98,6 +100,8 @@ class _ReLockCanvas(QWidget):
         p.setFont(QFont("Segoe UI", 9, QFont.Weight.Bold))
 
         for d in self.detections:
+            if len(d.bbox) < 4 or not all(math.isfinite(float(v)) for v in d.bbox[:4]):
+                continue
             x1 = d.bbox[0] * self._sx_to_disp
             y1 = d.bbox[1] * self._sy_to_disp
             x2 = d.bbox[2] * self._sx_to_disp
