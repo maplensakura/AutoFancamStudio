@@ -8,7 +8,7 @@
 
 **AI-powered local Windows desktop studio for concert & stage fancam production** — turning wide horizontal footage (4K60 / 10-bit / VFR) into rock-steady vertical or custom-aspect fancams with Dual-Lock AI tracking, Anti-LED Jumbotron protection, multi-segment waveform trimming, DaVinci-style color scopes & 33³ LUT grading, and ultra-fast GPU export.
 
-> 🇹🇼/🇭🇰 [跳至繁體中文簡介（標準書面語）](#繁體中文簡介)
+> 🇹🇼/🇭🇰 [跳至繁體中文簡介](#繁體中文簡介)
 
 ---
 
