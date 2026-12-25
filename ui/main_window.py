@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections import OrderedDict
 import gc
 import logging
 import time
@@ -10,7 +9,7 @@ from typing import Any
 from pathlib import Path
 
 import numpy as np
-from PySide6.QtCore import QTimer, Qt
+from PySide6.QtCore import QTimer, Qt, Signal
 from PySide6.QtGui import QDragEnterEvent, QDropEvent, QIcon, QKeyEvent, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
@@ -67,6 +66,8 @@ from core.segments import (
 )
 from core.smart_cut import SmartCutSuggestion, analyze_track_for_smart_cuts
 from core.tracker import (
+    ExcludedImpostorEntry,
+    SessionImpostorExclusions,
     TrackResult,
     recompute_smoothing,
 )
@@ -84,6 +85,8 @@ from core.transform import (
 )
 from core.video_io import VideoMetadata, VideoReader, _demux_frame_pts
 from core.preview_player import (
+    AsyncFrameScrubber,
+    FrameLRUCache,
     PlaybackClock,
     PreviewAudioPlayer,
     PreviewVideoStream,
@@ -118,6 +121,7 @@ from ui.undo_manager import StudioUndoManager
 from ui.workers import (
     AudioWaveformWorker,
     EncoderProbeWorker,
+    ExcludeTrackWorker,
     ExportWorker,
     PreviewProxyWorker,
     RelockTrackWorker,
@@ -131,6 +135,8 @@ _UI_DEFAULT_RES_BY_ASPECT: dict[str, tuple[int, int]] = {
 
 class MainWindow(QMainWindow):
     """AutoFancam Studio PySide6 Desktop Window."""
+
+    _async_frame_ready = Signal(int, int, float, object, bool)  # gen, idx, pts, bgr, high_res
 
     def __init__(
         self,
@@ -151,6 +157,7 @@ class MainWindow(QMainWindow):
         self.video_meta: VideoMetadata | None = None
         self.track_result: TrackResult | None = None
         self.identity_bank: IdentityBank | None = None
+        self._session_exclusions = SessionImpostorExclusions()
         self.stabilization_states: list[str] = []
         self.keyframes: list[SampledKeyframe] = []
         self._keyframes_keep_ranges: list[tuple[float, float]] | None = None
@@ -166,14 +173,19 @@ class MainWindow(QMainWindow):
         self._playback_clock = PlaybackClock()
         self._demuxed_pts_table: list[float] | None = None
         self._last_played_frame: tuple[int, float, np.ndarray] | None = None
-        self._frame_cache: OrderedDict[int, tuple[float, np.ndarray]] = OrderedDict()
+        self._frame_cache = FrameLRUCache()
         self._hires_cache: tuple[int, float, np.ndarray] | None = None
-        self._cache_limit = 96
+        self._scrubber_async = AsyncFrameScrubber(
+            on_frame_ready=self._on_scrubber_thread_frame_ready,
+            normal_max_dim=1280,
+            hires_max_dim=1920,
+        )
         self._current_frame_idx = 0
         self._is_playing = False
 
         self._export_worker: ExportWorker | None = None
         self._relock_worker: RelockTrackWorker | None = None
+        self._exclude_worker: ExcludeTrackWorker | None = None
         self._probe_worker: EncoderProbeWorker | None = None
         self._proxy_worker: PreviewProxyWorker | None = None
         self._waveform_worker: AudioWaveformWorker | None = None
@@ -201,6 +213,10 @@ class MainWindow(QMainWindow):
         self._scrub_timer.setSingleShot(True)
         self._scrub_timer.timeout.connect(self._flush_scrub_seek)
         self._pending_scrub_idx: int | None = None
+
+        self._hires_settle_timer = QTimer(self)
+        self._hires_settle_timer.setSingleShot(True)
+        self._hires_settle_timer.timeout.connect(self._on_hires_settle_timeout)
 
         self._traj_timer = QTimer(self)
         self._traj_timer.setSingleShot(True)
@@ -478,9 +494,12 @@ class MainWindow(QMainWindow):
         )
         self.preview.proxy_button_clicked.connect(self._on_proxy_button_clicked)
         self.preview.compare_changed.connect(self._on_preview_compare_changed)
-        self.preview.high_res_needed_changed.connect(lambda _hi: self._render_current_frame())
+        self.preview.high_res_needed_changed.connect(self._on_high_res_needed_changed)
         self.preview.mute_toggled.connect(self._audio_player.set_muted)
         self.preview.volume_changed.connect(self._audio_player.set_volume)
+        self._async_frame_ready.connect(
+            self._on_async_frame_ready, Qt.ConnectionType.QueuedConnection
+        )
 
         self.inspector.framing_changed.connect(self._on_framing_changed)
         self.inspector.smoothing_changed.connect(self._on_smoothing_changed)
@@ -778,6 +797,16 @@ class MainWindow(QMainWindow):
                 w.wait()
             except RuntimeError:
                 pass
+        if self._exclude_worker is not None:
+            w_ex = self._exclude_worker
+            self._exclude_worker = None
+            try:
+                w_ex.request_cancel()
+                w_ex.wait()
+            except RuntimeError:
+                pass
+        self._hires_settle_timer.stop()
+        self._scrubber_async.configure(None)
         self._cleanup_preview_proxy()
         self._close_proxy_reader()
         self._frame_cache.clear()
@@ -788,6 +817,7 @@ class MainWindow(QMainWindow):
         self.preview.clear_cached_frames()
         self.track_result = None
         self.identity_bank = None
+        self._session_exclusions.clear()
         self._smart_cut_suggestion = None
         self.stabilization_states = []
         self.keyframes = []
@@ -809,6 +839,12 @@ class MainWindow(QMainWindow):
         self.video_meta = meta
         self.segment_plan = SegmentPlan.full_video(meta.duration)
         self._proxy_reader = VideoReader(self.video_path)
+        self._scrubber_async.configure(
+            source_path=self.video_path,
+            proxy_path=None,
+            proxy_enabled=False,
+            source_start_offset=float(getattr(meta, "video_start_time", 0.0) or 0.0),
+        )
         self._update_window_title()
         self.btn_pick_target.setEnabled(True)
         self.btn_export.setEnabled(False)
@@ -824,7 +860,7 @@ class MainWindow(QMainWindow):
         self._sync_export_context()
         self._undo_mgr.reset(self._capture_undo_state())
         self._refresh_undo_buttons()
-        self._render_current_frame()
+        self._render_current_frame(sync_fallback=True)
 
         if auto_open_picker:
             self.onboarding_banner.hide()
@@ -1067,6 +1103,7 @@ class MainWindow(QMainWindow):
             cleanup_preview_proxy(self._preview_proxy_path)
             self._preview_proxy_path = None
         self._preview_proxy_enabled = False
+        self._scrubber_async.set_proxy(None, False, 0.0)
         self.preview.set_proxy_state("disabled" if self.video_meta is None else "idle")
 
     def _on_proxy_button_clicked(self) -> None:
@@ -1078,9 +1115,21 @@ class MainWindow(QMainWindow):
         if self._preview_proxy_path and Path(self._preview_proxy_path).is_file():
             self._preview_proxy_enabled = not self._preview_proxy_enabled
             self.preview.set_proxy_state("active" if self._preview_proxy_enabled else "bypassed")
+            start_off = (
+                float(getattr(self.video_meta, "video_start_time", 0.0) or 0.0)
+                if self.video_meta is not None
+                else 0.0
+            )
+            self._scrubber_async.set_proxy(
+                self._preview_proxy_path, self._preview_proxy_enabled, start_off
+            )
+            self._frame_cache.clear(only_normal=True)
+            self._last_played_frame = None
             if self._is_playing:
                 self._stop_playback()
                 self._start_playback()
+            elif self.video_meta is not None:
+                self._render_current_frame()
             return
         if not self.video_path or self.video_meta is None:
             return
@@ -1105,11 +1154,21 @@ class MainWindow(QMainWindow):
         self._proxy_worker = None
         self._preview_proxy_path = proxy_path
         self._preview_proxy_enabled = True
+        start_off = (
+            float(getattr(self.video_meta, "video_start_time", 0.0) or 0.0)
+            if self.video_meta is not None
+            else 0.0
+        )
+        self._scrubber_async.set_proxy(proxy_path, True, start_off)
+        self._frame_cache.clear(only_normal=True)
+        self._last_played_frame = None
         self.preview.set_proxy_state("active")
         self.preview.show_warning_toast(tr("toast.proxy_ready"), duration_ms=2800)
         if self._is_playing:
             self._stop_playback()
             self._start_playback()
+        elif self.video_meta is not None:
+            self._render_current_frame()
 
     def _on_proxy_cancelled(self) -> None:
         self._proxy_worker = None
@@ -1304,6 +1363,7 @@ class MainWindow(QMainWindow):
             if dlg.face_extractor is not None:
                 self.face_extractor = dlg.face_extractor
             self.identity_bank = dlg.identity_bank
+            self._session_exclusions.clear()
             self.apply_track_result(dlg.track_result)
         else:
             if dlg.keyframes:
@@ -1316,6 +1376,11 @@ class MainWindow(QMainWindow):
         """Load a TrackResult into the studio UI and sync smoothing sliders."""
         self.track_result = track_result
         self.video_meta = track_result.video_meta
+        self._hires_settle_timer.stop()
+        self._scrubber_async.cancel_pending()
+        self._frame_cache.clear()
+        self._hires_cache = None
+        self._last_played_frame = None
         self.onboarding_banner.hide()
         if self.segment_plan is None:
             self.segment_plan = SegmentPlan.full_video(self.video_meta.duration)
@@ -1339,7 +1404,10 @@ class MainWindow(QMainWindow):
         self._sync_segment_ui()
         self._sync_export_context()
         self._refresh_smart_cut_suggestion(show_toast=True)
-        self.seek_to_frame(0)
+        self._current_frame_idx = 0
+        self._clear_preview_transition_state()
+        self.timeline.ensure_time_visible(self._pts_for_frame(0), playing=False)
+        self._render_current_frame(sync_fallback=True)
 
     def _refresh_smart_cut_suggestion(self, show_toast: bool = False) -> None:
         if self.track_result is None:
@@ -1677,51 +1745,121 @@ class MainWindow(QMainWindow):
             self._dissolve_dur = 0.0
         return None, None
 
-    def _cache_put(self, idx: int, pts: float, bgr: np.ndarray) -> None:
-        if idx in self._frame_cache:
-            self._frame_cache.move_to_end(idx)
-        self._frame_cache[idx] = (pts, bgr)
-        while len(self._frame_cache) > self._cache_limit:
-            self._frame_cache.popitem(last=False)
+    def _on_scrubber_thread_frame_ready(
+        self, gen: int, idx: int, pts: float, bgr: np.ndarray, high_res: bool
+    ) -> None:
+        self._async_frame_ready.emit(gen, idx, pts, bgr, high_res)
+
+    def _on_async_frame_ready(
+        self, gen: int, idx: int, pts: float, bgr: object, high_res: bool
+    ) -> None:
+        if not isinstance(bgr, np.ndarray) or self.video_meta is None:
+            return
+        if gen != self._scrubber_async.generation:
+            return
+        self._frame_cache.put(idx, pts, bgr, high_res=high_res)
+        if high_res:
+            self._hires_cache = (idx, pts, bgr)
+        if self._is_playing:
+            return
+        if high_res:
+            if (
+                idx != self._current_frame_idx
+                or self.timeline.scrubber._drag_mode == "seek"
+                or not self.preview.needs_high_res_preview()
+            ):
+                return
+            self._render_frame_bgr(idx, pts, bgr, is_hires=True, sync_playhead=True)
+            return
+        if idx == self._current_frame_idx:
+            self._render_frame_bgr(idx, pts, bgr, is_hires=False, sync_playhead=True)
+        elif self.timeline.scrubber._drag_mode == "seek":
+            self._render_frame_bgr(idx, pts, bgr, is_hires=False, sync_playhead=False)
+
+    def _on_high_res_needed_changed(self, need_hi: bool) -> None:
+        if self._is_playing or self.video_meta is None:
+            return
+        if need_hi:
+            if self.timeline.scrubber._drag_mode == "seek":
+                self._hires_settle_timer.start(150)
+            else:
+                self._request_hires_for_current()
+        else:
+            self._hires_settle_timer.stop()
+            self._scrubber_async.cancel_pending()
+            self._render_current_frame()
+
+    def _on_hires_settle_timeout(self) -> None:
+        if self._is_playing or self.video_meta is None:
+            return
+        if not self.preview.needs_high_res_preview():
+            return
+        if self.timeline.scrubber._drag_mode == "seek":
+            # User still holding mouse on scrubber; wait until settled
+            self._hires_settle_timer.start(120)
+            return
+        self._request_hires_for_current()
+
+    def _request_hires_for_current(self) -> None:
+        if self.video_meta is None or self._is_playing:
+            return
+        idx = self._current_frame_idx
+        cached_hi = self._frame_cache.get(idx, high_res=True)
+        if cached_hi is not None:
+            self._render_frame_bgr(idx, cached_hi[0], cached_hi[1], is_hires=True)
+            return
+        self._scrubber_async.request(idx, self._pts_for_frame(idx), high_res=True)
+
+    def _cache_put(self, idx: int, pts: float, bgr: np.ndarray, high_res: bool = False) -> None:
+        self._frame_cache.put(idx, pts, bgr, high_res=high_res)
 
     def _get_proxy_frame(self, idx: int) -> tuple[float, np.ndarray] | None:
-        if idx in self._frame_cache:
-            self._frame_cache.move_to_end(idx)
-            return self._frame_cache[idx]
+        cached = self._frame_cache.get(idx, high_res=False)
+        if cached is not None:
+            return cached
         if self._proxy_reader is None:
             return None
         pts = self._pts_for_frame(idx)
-        fdata = self._proxy_reader.read_frame_at_time(pts, proxy_max_dim=1280)
+        fdata = self._proxy_reader.read_frame_at_time(
+            pts, proxy_max_dim=1280, seek_back_margin=0.0, allow_sequential=True
+        )
         if fdata is None or fdata.bgr is None:
             return None
-        self._cache_put(idx, fdata.pts, fdata.bgr)
+        self._cache_put(idx, fdata.pts, fdata.bgr, high_res=False)
         return (fdata.pts, fdata.bgr)
 
     def _get_frame_for_preview(
         self, idx: int, high_res: bool
     ) -> tuple[float, np.ndarray] | None:
         if high_res and not self._is_playing:
+            cached_hi = self._frame_cache.get(idx, high_res=True)
+            if cached_hi is not None:
+                return cached_hi
             if self._hires_cache is not None and self._hires_cache[0] == idx:
                 return (self._hires_cache[1], self._hires_cache[2])
             if self._proxy_reader is not None:
                 pts = self._pts_for_frame(idx)
-                fdata = self._proxy_reader.read_frame_at_time(pts, proxy_max_dim=1920)
+                fdata = self._proxy_reader.read_frame_at_time(
+                    pts, proxy_max_dim=1920, seek_back_margin=0.0, allow_sequential=False
+                )
                 if fdata is not None and fdata.bgr is not None:
                     self._hires_cache = (idx, fdata.pts, fdata.bgr)
+                    self._cache_put(idx, fdata.pts, fdata.bgr, high_res=True)
                     return (fdata.pts, fdata.bgr)
         if self._last_played_frame is not None and self._last_played_frame[0] == idx:
             return (self._last_played_frame[1], self._last_played_frame[2])
         return self._get_proxy_frame(idx)
 
-    def _render_current_frame(self) -> None:
+    def _render_frame_bgr(
+        self,
+        idx: int,
+        pts: float,
+        bgr: np.ndarray,
+        is_hires: bool,
+        sync_playhead: bool = True,
+    ) -> None:
         if self.video_meta is None:
             return
-        idx = self._current_frame_idx
-        want_hires = (not self._is_playing) and self.preview.needs_high_res_preview()
-        item = self._get_frame_for_preview(idx, high_res=want_hires)
-        if item is None:
-            return
-        pts, bgr = item
         center, state = self._center_and_state_for_frame(idx)
         tp = self.get_transform_params(idx)
         try:
@@ -1746,7 +1884,7 @@ class MainWindow(QMainWindow):
             grade_params=self.inspector.get_color_params(),
             watermark_cfg=self.inspector.get_watermark_config(),
             frame_state=state,
-            proxy_max_dim_override=1080 if want_hires else 720,
+            proxy_max_dim_override=1080 if is_hires else 720,
             is_playing=False,
             transition_effect=trans_eff,
             dissolve_from_bgr=diss_bgr,
@@ -1754,8 +1892,51 @@ class MainWindow(QMainWindow):
         )
         self.inspector.update_scope(self.preview.last_graded_bgr)
         self._last_hist_update_t = time.perf_counter()
-        self.timeline.set_current_frame(idx, pts=pts)
-        self.inspector.refresh_trim_active_playhead(pts)
+        if sync_playhead:
+            self.timeline.set_current_frame(idx, pts=pts)
+            self.inspector.refresh_trim_active_playhead(pts)
+
+    def _render_current_frame(self, sync_fallback: bool = False) -> None:
+        if self.video_meta is None:
+            return
+        idx = self._current_frame_idx
+        actively_scrubbing = self.timeline.scrubber._drag_mode == "seek"
+        wb_active = bool(self.preview.display.eyedropper_active)
+        want_hires = (
+            (not self._is_playing)
+            and self.preview.needs_high_res_preview()
+            and (wb_active or not actively_scrubbing)
+        )
+        # Fast non-blocking cache lookup first
+        if want_hires:
+            cached_hi = self._frame_cache.get(idx, high_res=True)
+            if cached_hi is not None:
+                self._render_frame_bgr(idx, cached_hi[0], cached_hi[1], is_hires=True)
+                return
+            if not sync_fallback:
+                cached_lo = self._frame_cache.get(idx, high_res=False)
+                if cached_lo is not None:
+                    self._render_frame_bgr(idx, cached_lo[0], cached_lo[1], is_hires=False)
+                self._scrubber_async.request(idx, self._pts_for_frame(idx), high_res=True)
+                return
+        else:
+            cached_lo = self._frame_cache.get(idx, high_res=False)
+            if cached_lo is not None:
+                self._render_frame_bgr(idx, cached_lo[0], cached_lo[1], is_hires=False)
+                return
+            if self._last_played_frame is not None and self._last_played_frame[0] == idx:
+                self._render_frame_bgr(
+                    idx, self._last_played_frame[1], self._last_played_frame[2], is_hires=False
+                )
+                return
+            if not sync_fallback:
+                self._scrubber_async.request(idx, self._pts_for_frame(idx), high_res=False)
+                return
+
+        item = self._get_frame_for_preview(idx, high_res=want_hires)
+        if item is None:
+            return
+        self._render_frame_bgr(idx, item[0], item[1], is_hires=want_hires)
 
     def seek_to_frame(self, idx: int) -> None:
         total = self._total_frames()
@@ -1765,19 +1946,43 @@ class MainWindow(QMainWindow):
         self._current_frame_idx = clamped
         cur_pts = self._pts_for_frame(clamped)
         self.timeline.set_current_frame(clamped, pts=cur_pts)
-        if self.timeline.scrubber._drag_mode != "seek":
+        is_dragging = self.timeline.scrubber._drag_mode == "seek"
+        if not is_dragging:
             self.timeline.ensure_time_visible(cur_pts, playing=False)
         self.inspector.refresh_trim_active_playhead(cur_pts)
         if self._is_playing:
             self._stop_playback()
         else:
             self._clear_preview_transition_state()
-        if clamped in self._frame_cache:
-            self._render_current_frame()
+
+        # UX Refinement #1: During scrubbing (including zoom > 1.5x), always prioritize fast
+        # proxy frames so scrubbing stays silky-smooth; asynchronously fetch 4K after 150ms settle.
+        need_hi = self.preview.needs_high_res_preview()
+        wb_active = bool(self.preview.display.eyedropper_active)
+        if need_hi and (not is_dragging) and wb_active:
+            cached_hi = self._frame_cache.get(clamped, high_res=True)
+            if cached_hi is not None:
+                self._hires_settle_timer.stop()
+                self._scrubber_async.cancel_pending()
+                self._render_frame_bgr(clamped, cached_hi[0], cached_hi[1], is_hires=True)
+                return
+            cached_lo = self._frame_cache.get(clamped, high_res=False)
+            if cached_lo is not None:
+                self._render_frame_bgr(clamped, cached_lo[0], cached_lo[1], is_hires=False)
+            self._scrubber_async.request(clamped, cur_pts, high_res=True)
             return
-        self._pending_scrub_idx = clamped
-        if not self._scrub_timer.isActive():
-            self._scrub_timer.start(20)
+
+        cached_lo = self._frame_cache.get(clamped, high_res=False)
+        if cached_lo is not None:
+            self._scrubber_async.cancel_pending()
+            self._render_frame_bgr(clamped, cached_lo[0], cached_lo[1], is_hires=False)
+        else:
+            self._scrubber_async.request(clamped, cur_pts, high_res=False)
+
+        if need_hi:
+            self._hires_settle_timer.start(150)
+        else:
+            self._hires_settle_timer.stop()
 
     def _flush_scrub_seek(self) -> None:
         if self._pending_scrub_idx is None:
@@ -1798,6 +2003,8 @@ class MainWindow(QMainWindow):
     def _start_playback(self) -> None:
         if not self.video_path or self.video_meta is None:
             return
+        self._hires_settle_timer.stop()
+        self._scrubber_async.cancel_pending()
         if self._pending_scrub_idx is not None:
             if self._scrub_timer.isActive():
                 self._scrub_timer.stop()
@@ -1960,6 +2167,8 @@ class MainWindow(QMainWindow):
         idx = self._match_frame_index_for_pts(fdata.pts)
         self._current_frame_idx = idx
         self._last_played_frame = (idx, fdata.pts, fdata.bgr)
+        if (idx % 4) == 0:
+            self._frame_cache.put(idx, fdata.pts, fdata.bgr, high_res=False)
         # Detect contiguous enabled segment crossing to trigger Cross Dissolve without seeking
         if self.segment_plan is not None and self.segment_plan.segments:
             cur_seg = self.segment_plan.segments[self.segment_plan.segment_index_at(fdata.pts)]
@@ -2002,13 +2211,14 @@ class MainWindow(QMainWindow):
             not self.video_path
             or self.track_result is None
             or self._relock_worker is not None
+            or self._exclude_worker is not None
             or self._export_worker is not None
         ):
             return
         self._stop_playback()
         pts = self._pts_for_frame(frame_idx)
         with VideoReader(self.video_path) as vr:
-            fdata = vr.read_frame_at_time(pts, proxy_max_dim=None)
+            fdata = vr.read_frame_at_time(pts, proxy_max_dim=None, seek_back_margin=0.0)
         if fdata is None or fdata.bgr is None:
             QMessageBox.warning(
                 self,
@@ -2022,22 +2232,47 @@ class MainWindow(QMainWindow):
             if self.video_meta is not None
             else (fdata.bgr.shape[1], fdata.bgr.shape[0])
         )
+        clamped_idx = max(0, min(len(self.track_result.frames) - 1, int(frame_idx)))
+        cur_bbox = self.track_result.frames[clamped_idx].bbox if self.track_result.frames else None
         dlg = ReLockDialog(
             frame_bgr=fdata.bgr,
             frame_index=frame_idx,
             pts=pts,
             detector=self.detector,
             src_full_size=full_size,
+            current_tracked_bbox=cur_bbox,
+            exclusion_count=self._session_exclusions.count,
             parent=self,
         )
-        if dlg.exec() == ReLockDialog.DialogCode.Accepted and dlg.selected_center is not None:
-            self._start_relock_worker(
-                frame_idx=frame_idx,
-                frame_bgr=fdata.bgr,
-                selected_center=dlg.selected_center,
-                selected_bbox=dlg.selected_bbox,
-                frame_detections=dlg.detections,
-                mode=dlg.selected_mode,
+        if dlg.exec() == ReLockDialog.DialogCode.Accepted:
+            if dlg.action == "clear_exclusions":
+                self._on_clear_exclusions()
+                return
+            if dlg.action == "exclude":
+                self._start_exclude_worker(
+                    frame_idx=frame_idx,
+                    frame_bgr=fdata.bgr,
+                    excluded_bbox=dlg.excluded_bbox,
+                    frame_detections=dlg.detections,
+                    mode=dlg.selected_mode,
+                )
+                return
+            if dlg.selected_center is not None:
+                self._start_relock_worker(
+                    frame_idx=frame_idx,
+                    frame_bgr=fdata.bgr,
+                    selected_center=dlg.selected_center,
+                    selected_bbox=dlg.selected_bbox,
+                    frame_detections=dlg.detections,
+                    mode=dlg.selected_mode,
+                )
+
+    def _on_clear_exclusions(self) -> None:
+        cleared = self._session_exclusions.clear()
+        if cleared > 0:
+            self.preview.show_warning_toast(
+                tr("toast.exclude_cleared", n=cleared),
+                duration_ms=2600,
             )
 
     def _start_relock_worker(
@@ -2049,7 +2284,12 @@ class MainWindow(QMainWindow):
         frame_detections: list | None,
         mode: str,
     ) -> None:
-        if not self.video_path or self.track_result is None or self._relock_worker is not None:
+        if (
+            not self.video_path
+            or self.track_result is None
+            or self._relock_worker is not None
+            or self._exclude_worker is not None
+        ):
             return
         self.btn_export.setEnabled(False)
         self.btn_open.setEnabled(False)
@@ -2071,6 +2311,7 @@ class MainWindow(QMainWindow):
             selected_bbox=selected_bbox,
             frame_detections=frame_detections,
             mode=mode,
+            session_exclusions=self._session_exclusions if self._session_exclusions.count > 0 else None,
             detector=self.detector,
             reid_extractor=self.reid_extractor,
             face_extractor=self.face_extractor,
@@ -2084,6 +2325,54 @@ class MainWindow(QMainWindow):
         self._relock_worker = worker
         worker.start()
 
+    def _start_exclude_worker(
+        self,
+        frame_idx: int,
+        frame_bgr: np.ndarray,
+        excluded_bbox: tuple[float, float, float, float] | None,
+        frame_detections: list | None,
+        mode: str,
+    ) -> None:
+        if (
+            not self.video_path
+            or self.track_result is None
+            or self._relock_worker is not None
+            or self._exclude_worker is not None
+        ):
+            return
+        self.btn_export.setEnabled(False)
+        self.btn_open.setEnabled(False)
+        self.btn_pick_target.setEnabled(False)
+        self.timeline.btn_relock.setEnabled(False)
+        self.export_progress.setValue(0)
+        self.export_progress.show()
+        self.lbl_export_eta.setText(tr("status.excluding"))
+        self.lbl_export_eta.show()
+        self.btn_cancel_export.show()
+
+        worker = ExcludeTrackWorker(
+            video_path=self.video_path,
+            track_result=self.track_result,
+            identity_bank=self.identity_bank,
+            session_exclusions=self._session_exclusions,
+            frame_index=frame_idx,
+            frame_bgr=frame_bgr,
+            excluded_bbox=excluded_bbox,
+            frame_detections=frame_detections,
+            mode=mode,
+            detector=self.detector,
+            reid_extractor=self.reid_extractor,
+            face_extractor=self.face_extractor,
+            parent=self,
+        )
+        worker.progress.connect(self._on_relock_progress)
+        worker.finished_ok.connect(self._on_exclude_ok)
+        worker.cancelled.connect(self._on_exclude_cancelled)
+        worker.failed.connect(self._on_exclude_fail)
+        worker.finished.connect(worker.deleteLater)
+        self._exclude_worker = worker
+        worker.start()
+
     def _on_relock_progress(self, done: int, total: int, fps: float, eta: float) -> None:
         pct = min(100, int(round(100.0 * done / float(max(1, total)))))
         self.export_progress.setValue(pct)
@@ -2094,6 +2383,7 @@ class MainWindow(QMainWindow):
 
     def _reset_relock_ui(self) -> None:
         self._relock_worker = None
+        self._exclude_worker = None
         self.export_progress.hide()
         self.lbl_export_eta.hide()
         self.btn_cancel_export.hide()
@@ -2104,7 +2394,9 @@ class MainWindow(QMainWindow):
 
     def _on_relock_ok(self, new_track: TrackResult, new_bank: IdentityBank) -> None:
         worker = self._relock_worker
+        summary: dict = {}
         if worker is not None:
+            summary = dict(getattr(worker, "relock_summary", {}) or {})
             if worker.detector is not None:
                 self.detector = worker.detector
             if worker.reid_extractor is not None:
@@ -2123,10 +2415,69 @@ class MainWindow(QMainWindow):
         )
         self._refresh_smart_cut_suggestion(show_toast=False)
         self._render_current_frame()
-        self.preview.show_warning_toast(
-            tr("toast.relock_done", warnings=len(self.track_result.warnings)),
-            duration_ms=3200,
+        if summary.get("early_stopped"):
+            self.preview.show_warning_toast(
+                tr(
+                    "toast.relock_converged",
+                    tracked=float(summary.get("tracked_sec", 0.0)),
+                    saved=float(summary.get("saved_sec", 0.0)),
+                    warnings=len(self.timeline._red_warnings()),
+                ),
+                duration_ms=3600,
+            )
+        else:
+            self.preview.show_warning_toast(
+                tr("toast.relock_done", warnings=len(self.timeline._red_warnings())),
+                duration_ms=3200,
+            )
+
+    def _on_exclude_ok(
+        self, new_track: TrackResult, _entry: ExcludedImpostorEntry | None
+    ) -> None:
+        worker = self._exclude_worker
+        summary: dict = {}
+        if worker is not None:
+            summary = dict(getattr(worker, "relock_summary", {}) or {})
+            if worker.detector is not None:
+                self.detector = worker.detector
+            if worker.reid_extractor is not None:
+                self.reid_extractor = worker.reid_extractor
+            if worker.face_extractor is not None:
+                self.face_extractor = worker.face_extractor
+        self._reset_relock_ui()
+        self.track_result = new_track
+        self._recompute_trajectory()
+        self.timeline.set_track_result(
+            self.track_result,
+            len(self.track_result.frames),
+            self.track_result.video_meta.fps,
         )
+        self._refresh_smart_cut_suggestion(show_toast=False)
+        self._render_current_frame()
+        if summary.get("early_stopped"):
+            self.preview.show_warning_toast(
+                tr(
+                    "toast.exclude_done_converged",
+                    count=self._session_exclusions.count,
+                    tracked=float(summary.get("tracked_sec", 0.0)),
+                ),
+                duration_ms=3600,
+            )
+        else:
+            self.preview.show_warning_toast(
+                tr("toast.exclude_done", count=self._session_exclusions.count),
+                duration_ms=3200,
+            )
+
+    def _on_exclude_cancelled(self) -> None:
+        self._reset_relock_ui()
+        self.preview.show_warning_toast(tr("toast.relock_cancelled"), duration_ms=2600)
+
+    def _on_exclude_fail(self, err: str) -> None:
+        self._reset_relock_ui()
+        logger.error("UI error dialog [Exclude Target]: %s", err)
+        flush_app_logs()
+        QMessageBox.critical(self, tr("dialog.relock_error_title"), err)
 
     def _on_relock_cancelled(self) -> None:
         self._reset_relock_ui()
@@ -2583,6 +2934,10 @@ class MainWindow(QMainWindow):
             self.lbl_export_eta.setText(tr("status.cancelling"))
             self._relock_worker.request_cancel()
             return
+        if self._exclude_worker is not None:
+            self.lbl_export_eta.setText(tr("status.cancelling"))
+            self._exclude_worker.request_cancel()
+            return
         if self._export_worker is not None:
             self.lbl_export_eta.setText(tr("status.cancelling"))
             self._export_worker.request_cancel()
@@ -2694,6 +3049,19 @@ class MainWindow(QMainWindow):
                 w.wait()
             except RuntimeError:
                 pass
+        if self._exclude_worker is not None:
+            w_ex = self._exclude_worker
+            self._exclude_worker = None
+            try:
+                w_ex.request_cancel()
+                w_ex.wait()
+            except RuntimeError:
+                pass
+        self._hires_settle_timer.stop()
+        self._scrub_timer.stop()
+        self._traj_timer.stop()
+        self._undo_debounce_timer.stop()
+        self._scrubber_async.close()
         if self._export_worker is not None:
             w = self._export_worker
             self._export_worker = None

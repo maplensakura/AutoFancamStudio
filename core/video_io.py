@@ -491,6 +491,8 @@ class VideoReader:
         self._container: av.container.InputContainer | None = None
         self._stream: av.video.stream.VideoStream | None = None
         self._meta: VideoMetadata | None = None
+        self._scrub_iter: Iterator[av.VideoFrame] | None = None
+        self._scrub_last_pts: float | None = None
         self._open()
 
     def _open(self) -> None:
@@ -500,6 +502,8 @@ class VideoReader:
         self._stream = self._container.streams.video[0]
         # Enable multi-threaded decoding for high-res sources
         self._stream.thread_type = "AUTO"
+        self._scrub_iter = None
+        self._scrub_last_pts = None
 
     def __enter__(self) -> VideoReader:
         return self
@@ -508,6 +512,8 @@ class VideoReader:
         self.close()
 
     def close(self) -> None:
+        self._scrub_iter = None
+        self._scrub_last_pts = None
         if self._container is not None:
             try:
                 self._container.close()
@@ -748,6 +754,8 @@ class VideoReader:
         meta = self.metadata
 
         # Reopen container cleanly on start_time <= 0 to avoid multi-threaded seek stalls
+        self._scrub_iter = None
+        self._scrub_last_pts = None
         if start_time <= 0.0:
             self.close()
             self._open()
@@ -779,7 +787,11 @@ class VideoReader:
             idx += 1
 
     def read_frame_at_time(
-        self, target_time: float, proxy_max_dim: int | None = None
+        self,
+        target_time: float,
+        proxy_max_dim: int | None = None,
+        seek_back_margin: float = 1.0,
+        allow_sequential: bool = False,
     ) -> VideoFrameData | None:
         """Seek near target_time and decode forward to return the closest VFR-safe frame."""
         if self._container is None or self._stream is None:
@@ -789,35 +801,130 @@ class VideoReader:
         meta = self.metadata
         target_time = max(0.0, min(target_time, max(0.0, meta.duration)))
         tb = float(self._stream.time_base) if self._stream.time_base else meta.time_base
-
-        seek_sec = max(0.0, target_time - 1.0)
-        try:
-            if seek_sec > 0.0 and tb > 0:
-                self._container.seek(
-                    int(seek_sec / tb), stream=self._stream, backward=True, any_frame=False
-                )
-            else:
-                self._container.seek(0, any_frame=False, backward=True)
-        except Exception:
-            self._container.seek(0, any_frame=False, backward=True)
+        fps = meta.fps if meta.fps and meta.fps > 1e-3 else 30.0
+        margin = max(0.0, float(seek_back_margin))
 
         best_frame: av.VideoFrame | None = None
         best_pts = 0.0
         best_diff = float("inf")
 
-        for i, frame in enumerate(self._container.decode(self._stream)):
-            pts = self._frame_pts(frame, i)
-            diff = abs(pts - target_time)
-            if diff < best_diff:
-                best_diff = diff
-                best_frame = frame
-                best_pts = pts
-            if pts >= target_time and best_frame is not None:
-                # Once we pass target_time, no later frame can be closer
-                break
+        # Fast-path: when scrubbing forward within a short window, continue decoding without re-seeking
+        use_seq = bool(
+            allow_sequential
+            and self._scrub_iter is not None
+            and self._scrub_last_pts is not None
+            and (1e-4 < (target_time - self._scrub_last_pts) <= 0.60)
+        )
+
+        if use_seq:
+            assert self._scrub_iter is not None
+            last_pts = float(self._scrub_last_pts or 0.0)
+            reached_eof = True
+            try:
+                for i, frame in enumerate(self._scrub_iter):
+                    pts = self._frame_pts(frame, i)
+                    last_pts = pts
+                    diff = abs(pts - target_time)
+                    if diff < best_diff:
+                        best_diff = diff
+                        best_frame = frame
+                        best_pts = pts
+                    if pts >= target_time and best_frame is not None:
+                        reached_eof = False
+                        break
+                if reached_eof:
+                    self._scrub_iter = None
+                    self._scrub_last_pts = None
+                else:
+                    self._scrub_last_pts = last_pts
+            except Exception:
+                best_frame = None
+                self._scrub_iter = None
+                self._scrub_last_pts = None
 
         if best_frame is None:
+            def _seek_and_scan(
+                back_margin: float,
+            ) -> tuple[av.VideoFrame | None, float, float, float, bool]:
+                if self._container is None or self._stream is None:
+                    self._open()
+                assert self._container is not None and self._stream is not None
+                seek_sec = max(0.0, target_time - back_margin)
+                try:
+                    if seek_sec > 0.0 and tb > 0:
+                        self._container.seek(
+                            int(seek_sec / tb), stream=self._stream, backward=True, any_frame=False
+                        )
+                    else:
+                        self._container.seek(0, any_frame=False, backward=True)
+                except Exception:
+                    try:
+                        self._container.seek(0, any_frame=False, backward=True)
+                    except Exception:
+                        self._scrub_iter = None
+                        self._scrub_last_pts = None
+                        return None, 0.0, float("inf"), -1.0, True
+
+                b_frame: av.VideoFrame | None = None
+                b_pts = 0.0
+                b_diff = float("inf")
+                first_pts = -1.0
+                last_pts_local = 0.0
+                reached_eof = True
+                failed = False
+                try:
+                    dec_iter = self._container.decode(self._stream)
+                    self._scrub_iter = dec_iter
+                    for i, frame in enumerate(dec_iter):
+                        pts = self._frame_pts(frame, i)
+                        if i == 0:
+                            first_pts = pts
+                        last_pts_local = pts
+                        diff = abs(pts - target_time)
+                        if diff < b_diff:
+                            b_diff = diff
+                            b_frame = frame
+                            b_pts = pts
+                        if pts >= target_time and b_frame is not None:
+                            reached_eof = False
+                            break
+                except Exception:
+                    failed = True
+                    reached_eof = True
+                if reached_eof or b_frame is None:
+                    self._scrub_iter = None
+                    self._scrub_last_pts = None
+                else:
+                    self._scrub_last_pts = last_pts_local
+                return b_frame, b_pts, b_diff, first_pts, failed
+
+            best_frame, best_pts, best_diff, first_pts, decode_failed = _seek_and_scan(margin)
+            # Safety fallback for VFR/edit-list streams or EOF-drained containers
+            need_retry = (
+                decode_failed
+                or best_frame is None
+                or (
+                    margin < 0.25
+                    and target_time > 0.05
+                    and first_pts > target_time + max(0.05, 1.5 / fps)
+                )
+            )
+            if need_retry:
+                retry_margin = max(margin, 0.8)
+                if decode_failed or best_frame is None:
+                    # Reopen container cleanly to recover from PyAV EOF-drained decoder state
+                    self.close()
+                    self._open()
+                best_frame, best_pts, best_diff, _, _ = _seek_and_scan(retry_margin)
+
+        if best_frame is None:
+            self._scrub_iter = None
+            self._scrub_last_pts = None
             return None
+
+        if not allow_sequential:
+            self._scrub_iter = None
+            self._scrub_last_pts = None
 
         return VideoFrameData(
             index=0,

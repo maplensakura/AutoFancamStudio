@@ -4098,11 +4098,17 @@ def run_v34a_tests() -> None:
             detector=mock_det,  # type: ignore[arg-type]
             src_full_size=(3840, 2160),
         )
-        assert dlg.combo_mode.currentData() == "forward"
-        for code, _ in SUPPORTED_LANGUAGES:
-            set_language(code, persist=False)
-            dlg.retranslate_ui()
-        dlg.close()
+        try:
+            assert dlg.selected_mode == "smart_converge"
+            assert not dlg.chk_force_forward.isChecked()
+            dlg.chk_force_forward.setChecked(True)
+            assert dlg.selected_mode == "forward"
+            dlg.chk_force_forward.setChecked(False)
+            for code, _ in SUPPORTED_LANGUAGES:
+                set_language(code, persist=False)
+                dlg.retranslate_ui()
+        finally:
+            dlg.close()
         app.processEvents()
 
         mw = MainWindow()
@@ -4668,6 +4674,7 @@ def run_self_test() -> int:
     run_gpu_async_export_tests()
     run_v310_tests()
     run_v311_tests()
+    run_v320_tests()
     exporter = VideoExporter(ffmpeg_path=ffmpeg_path)
     export_transform = TransformParams.from_aspect(
         "9:16", zoom=1.10, rotation_deg=8.5, headroom_y=0.08
@@ -9053,6 +9060,671 @@ def run_v311_tests() -> None:
     )
 
 
+def run_v320_tests() -> None:
+    """Offline verification suite for v3.2.0:
+    1. Short-GOP (-g 15 -bf 0) NVENC/CPU preview proxy & fast zero-margin scrub latency.
+    2. RAM-adaptive FrameLRUCache & AsyncFrameScrubber coalescing + Zoom>1.5x proxy-during-scrub.
+    3. Localized Re-Track + Smart Converge Early-Stop (plus uniform anti-false-converge guard).
+    4. Two-tier Yellow/Red warning severity (including <0.8s impostor_veto refinement) & Red-only jump.
+    5. 'Not Target / Exclude' session exclusion (zero IdentityBank mutation, missing-target coast -> reacquire).
+    """
+    import json
+    import os
+    import subprocess
+    import tempfile
+    import threading
+    from unittest.mock import patch
+
+    from core.env_check import find_ffmpeg, find_ffprobe
+    from core.preview_player import (
+        AsyncFrameScrubber,
+        FrameLRUCache,
+        compute_adaptive_frame_cache_bytes,
+        generate_preview_proxy,
+    )
+    from core.reid import BodyFeature, _l2_normalize
+    from core.sampler import IdentityBank, IdentitySampleRecord, PersonDetection
+    from core.tracker import (
+        DualLockTracker,
+        SessionImpostorExclusions,
+        TrackFrame,
+        TrackResult,
+        TrackerConfig,
+        WarningMarker,
+        classify_warning_severity,
+    )
+    from core.video_io import ColorMetadata, VideoFrameData, VideoMetadata, VideoReader
+
+    print("  [v3.2.0] Running Proxy/Scrub, Smart-Converge Re-Lock, Two-Tier Warnings & Exclude tests...", flush=True)
+
+    # 1) Short-GOP (-g 15 -bf 0) preview proxy + fast scrub accuracy & speed
+    ffmpeg_path = find_ffmpeg()
+    ffprobe_path = find_ffprobe()
+    assert ffmpeg_path and ffprobe_path, "FFmpeg & FFprobe are required for v3.2.0 tests"
+
+    with tempfile.TemporaryDirectory(prefix="autofancam_v320_") as tmp_dir:
+        tmp = Path(tmp_dir)
+        src_mp4 = tmp / "src_1080p60.mp4"
+        proxy_mp4 = tmp / "proxy_720p_g15.mp4"
+        sw, sh, sfps, sn = 1920, 1080, 60.0, 180
+        enc_cmd = [
+            ffmpeg_path, "-y", "-hide_banner", "-loglevel", "error",
+            "-f", "rawvideo", "-pix_fmt", "bgr24", "-s", f"{sw}x{sh}", "-r", f"{sfps:.2f}",
+            "-i", "-", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "22",
+            "-g", "120", "-pix_fmt", "yuv420p", str(src_mp4),
+        ]
+        p_in = subprocess.Popen(enc_cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        assert p_in.stdin is not None
+        base_f = np.zeros((sh, sw, 3), dtype=np.uint8)
+        for fi in range(sn):
+            base_f[:, :, 0] = (fi * 3) % 256
+            base_f[:, :, 1] = (255 - fi) % 256
+            base_f[:, :, 2] = 128
+            p_in.stdin.write(base_f.tobytes())
+        p_in.stdin.close()
+        assert p_in.wait() == 0, "Failed to synthesize 1080p60 video"
+
+        meta_s = VideoReader.probe(src_mp4)
+        t_p0 = time.perf_counter()
+        out_p = generate_preview_proxy(
+            src_mp4, meta_s, output_path=proxy_mp4, proxy_max_dim=1280, prefer_nvenc=True, gop_size=15
+        )
+        proxy_elapsed = time.perf_counter() - t_p0
+        assert out_p.is_file() and out_p.stat().st_size > 0
+
+        # Inspect generated proxy frames via ffprobe: zero B-frames and max GOP <= 15
+        probe_out = subprocess.run(
+            [
+                ffprobe_path, "-v", "error", "-select_streams", "v:0",
+                "-show_entries", "frame=key_frame,pict_type", "-of", "json", str(out_p),
+            ],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", check=True,
+        )
+        frames_info = json.loads(probe_out.stdout).get("frames", [])
+        assert len(frames_info) >= sn - 2, f"Expected ~{sn} proxy frames, got {len(frames_info)}"
+        b_frames = [f for f in frames_info if str(f.get("pict_type", "")).upper() == "B"]
+        assert len(b_frames) == 0, f"Short-GOP proxy must have 0 B-frames, found {len(b_frames)}"
+        key_positions = [i for i, f in enumerate(frames_info) if int(f.get("key_frame", 0)) == 1]
+        assert len(key_positions) >= 10, f"Expected frequent keyframes (g=15), got {len(key_positions)}"
+        max_gop = max(
+            (key_positions[i + 1] - key_positions[i] for i in range(len(key_positions) - 1)),
+            default=len(frames_info),
+        )
+        assert max_gop <= 16, f"Expected GOP <= 15 (+1 tol), got max_gop={max_gop}"
+
+        # Benchmark old 1.0s-back original seek vs new 0.0s-margin short-GOP proxy seek
+        probe_ts = [0.6, 1.35, 2.1, 2.75, 1.05, 2.4]
+        with VideoReader(src_mp4) as vr_orig:
+            t_old0 = time.perf_counter()
+            for ts in probe_ts:
+                fd_o = vr_orig.read_frame_at_time(ts, proxy_max_dim=1280, seek_back_margin=1.0)
+                assert fd_o is not None and abs(fd_o.pts - ts) <= 0.05
+            old_ms = (time.perf_counter() - t_old0) * 1000.0 / len(probe_ts)
+
+        with VideoReader(out_p) as vr_prx:
+            t_new0 = time.perf_counter()
+            for ts in probe_ts:
+                fd_n = vr_prx.read_frame_at_time(
+                    ts, proxy_max_dim=1280, seek_back_margin=0.0, allow_sequential=True
+                )
+                assert fd_n is not None and abs(fd_n.pts - ts) <= 0.05
+            new_ms = (time.perf_counter() - t_new0) * 1000.0 / len(probe_ts)
+
+        # 2) RAM-adaptive FrameLRUCache + AsyncFrameScrubber coalescing & proxy/hires switching
+        gib = 1024 ** 3
+        assert compute_adaptive_frame_cache_bytes(32 * gib) == 1024 * 1024 * 1024
+        assert compute_adaptive_frame_cache_bytes(16 * gib) == 512 * 1024 * 1024
+        assert compute_adaptive_frame_cache_bytes(8 * gib) == 256 * 1024 * 1024
+
+        lru = FrameLRUCache(max_bytes=20 * 1024 * 1024)  # 20 MB cap
+        sample_arr = np.zeros((720, 1280, 3), dtype=np.uint8)  # ~2.76 MB each
+        for k in range(15):
+            lru.put(k, k * 0.03, sample_arr.copy(), high_res=False)
+        assert lru.used_bytes <= lru.max_bytes, f"LRU exceeded budget: {lru.used_bytes} > {lru.max_bytes}"
+        assert lru.get(0, high_res=False) is None, "Oldest entry must be evicted"
+        assert lru.get(14, high_res=False) is not None, "Newest entry must remain cached"
+
+        delivered: list[tuple[int, int, float, tuple[int, int], bool]] = []
+        done_evt = threading.Event()
+
+        def _on_ready(gen: int, fidx: int, pts: float, bgr: np.ndarray, hi: bool) -> None:
+            delivered.append((gen, fidx, pts, bgr.shape[:2], hi))
+            if fidx == 149 or hi:
+                done_evt.set()
+
+        scrubber = AsyncFrameScrubber(on_frame_ready=_on_ready, normal_max_dim=1280, hires_max_dim=1920)
+        try:
+            scrubber.configure(str(src_mp4), proxy_path=str(out_p), proxy_enabled=True, source_start_offset=0.0)
+            # Blast 50 rapid scrub seeks; coalescing must drop obsolete intermediate seeks
+            for k in range(100, 150):
+                scrubber.request(k, k / sfps, high_res=False)
+            assert done_evt.wait(timeout=5.0), "AsyncFrameScrubber did not deliver final coalesced frame"
+            assert scrubber.coalesced_count >= 20, f"Expected heavy coalescing, got {scrubber.coalesced_count}"
+            assert scrubber.decode_count < 30, f"Expected far fewer decodes than 50, got {scrubber.decode_count}"
+            assert delivered[-1][1] == 149 and delivered[-1][4] is False
+            assert scrubber.last_used_proxy is True
+
+            # Verify high_res=True bypasses proxy and reads 1920x1080 original
+            done_evt.clear()
+            scrubber.request(90, 90 / sfps, high_res=True)
+            assert done_evt.wait(timeout=5.0), "AsyncFrameScrubber did not deliver high-res frame"
+            assert delivered[-1][1] == 90 and delivered[-1][4] is True
+            assert delivered[-1][3] == (1080, 1920), f"Expected 1080x1920 hi-res, got {delivered[-1][3]}"
+            assert scrubber.last_used_proxy is False
+        finally:
+            scrubber.close()
+
+        # 3) Localized Re-Track + Smart Converge Early-Stop (plus uniform anti-false-converge guard)
+        target_face = _l2_normalize(np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32))
+        imp_face = _l2_normalize(np.array([0.0, 1.0, 0.0, 0.0], dtype=np.float32))
+        target_deep = _l2_normalize(np.array([1.0, 0.1, 0.0, 0.0], dtype=np.float32))
+        imp_deep = _l2_normalize(np.array([0.0, 0.1, 1.0, 0.0], dtype=np.float32))
+        uniform_col = _l2_normalize(np.array([0.6, 0.6, 0.5, 0.1], dtype=np.float32))
+
+        bank = IdentityBank()
+        bank.face_embeddings = [target_face.copy()]
+        bank.negative_face_embeddings = [imp_face.copy()]
+        bank.body_embeddings = [target_deep.copy()]
+        bank.color_descriptors = [uniform_col.copy()]
+        bank.samples = [
+            IdentitySampleRecord(
+                timestamp=0.0,
+                bbox=(1300.0, 200.0, 1500.0, 820.0),
+                angle_label="user",
+                has_face=True,
+                has_body=True,
+                face_bbox=(1365.0, 230.0, 1435.0, 310.0),
+            )
+        ]
+
+        box_target = (1300.0, 200.0, 1500.0, 820.0)
+        box_imp = (400.0, 200.0, 600.0, 820.0)
+        syn_meta = VideoMetadata(
+            path="syn_v320.mp4",
+            width=1920, height=1080, coded_width=1920, coded_height=1080,
+            rotation=0, fps=30.0, duration=10.0, frame_count_estimate=300,
+            time_base=1.0 / 30.0, color=ColorMetadata("bt709", "bt709", "bt709", "tv"),
+        )
+
+        class _MockDet:
+            device = "cpu"
+            use_fp16 = False
+
+            def __init__(self, missing_target_until_pts: float = -1.0) -> None:
+                self.missing_target_until_pts = missing_target_until_pts
+                self.calls = 0
+
+            def detect_batch(self, frames_bgr, conf=0.3, scale_to=None):
+                out = []
+                for fb in frames_bgr:
+                    self.calls += 1
+                    # Encode frame index inside pixel (0,0) as (fi // 256, fi % 256)
+                    fi = int(fb[0, 0, 0]) * 256 + int(fb[0, 0, 1])
+                    pts = fi / 30.0
+                    dets = [PersonDetection(0, box_imp, 0.92, 200.0 * 620.0)]
+                    if pts >= self.missing_target_until_pts:
+                        dets.append(PersonDetection(1, box_target, 0.94, 200.0 * 620.0))
+                    out.append(dets)
+                return out
+
+            def detect(self, frame_bgr, conf=0.3, scale_to=None):
+                return self.detect_batch([frame_bgr], conf=conf, scale_to=scale_to)[0]
+
+        class _MockReID:
+            device = "cpu"
+            use_fp16 = False
+
+            def extract(self, _bgr, boxes):
+                feats = []
+                for bx in boxes:
+                    cx = 0.5 * (bx[0] + bx[2])
+                    deep = target_deep if cx > 900.0 else imp_deep
+                    feats.append(BodyFeature(deep_embedding=deep.copy(), color_descriptor=uniform_col.copy()))
+                return feats
+
+            def extract_batch(self, frames_bgr, boxes_per_frame):
+                return [self.extract(fb, bxs) for fb, bxs in zip(frames_bgr, boxes_per_frame)]
+
+        class _MockFace:
+            device_summary = "mock"
+
+            def __init__(self, impostor_at_target_box: bool = False) -> None:
+                self.impostor_at_target_box = impostor_at_target_box
+
+            def extract_in_person_crop_with_box(self, _bgr, box):
+                cx = 0.5 * (box[0] + box[2])
+                fbox = (box[0] + 65.0, box[1] + 30.0, box[0] + 135.0, box[1] + 110.0)
+                if cx > 900.0:
+                    emb = imp_face if self.impostor_at_target_box else target_face
+                else:
+                    emb = imp_face
+                return emb.copy(), fbox
+
+            def extract_in_person_crop(self, bgr, box):
+                return self.extract_in_person_crop_with_box(bgr, box)[0]
+
+            def extract_in_person_crops_batch(self, bgr, boxes, **_kw):
+                res = []
+                for bx in boxes:
+                    emb, fbox = self.extract_in_person_crop_with_box(bgr, bx)
+                    res.append((emb, fbox, True))
+                return res
+
+        class _MockStreamReader:
+            decoded_frames = 0
+
+            def __init__(self, _path, start_time=0.0, end_time=None, decode_stride=2, **_kw):
+                self.start_time = float(start_time)
+                self.end_time = float(end_time) if end_time is not None else 10.0
+                self.stride = max(1, int(decode_stride))
+                self.backend = "mock"
+                self.proxy_size = (1920, 1080)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def iter_frames(self, verbose=False):
+                s_i = max(0, int(round(self.start_time * 30.0)))
+                e_i = min(299, int(round(self.end_time * 30.0)))
+                for k, fi in enumerate(range(s_i, e_i + 1)):
+                    _MockStreamReader.decoded_frames += 1
+                    bgr = None
+                    if k % self.stride == 0:
+                        bgr = np.zeros((1080, 1920, 3), dtype=np.uint8)
+                        bgr[0, 0, 0] = fi // 256
+                        bgr[0, 0, 1] = fi % 256
+                    yield VideoFrameData(index=fi, pts=fi / 30.0, dts=None, bgr=bgr)
+
+        def _make_base_track(downstream_imp: bool = False) -> TrackResult:
+            tfs = []
+            for fi in range(300):
+                if fi < 60:
+                    rc, bx, st, fsim, bsim = (500.0, 510.0), box_imp, "locked_body", 0.0, 0.72
+                else:
+                    if downstream_imp:
+                        rc, bx, st, fsim, bsim = (500.0, 510.0), box_imp, "locked_body", 0.05, 0.50
+                    else:
+                        rc, bx, st, fsim, bsim = (1400.0, 510.0), box_target, "locked_face", 0.85, 0.90
+                tfs.append(
+                    TrackFrame(
+                        frame_index=fi, pts=fi / 30.0, raw_center=rc, smoothed_center=rc,
+                        bbox=bx, state=st, confidence=0.85, face_similarity=fsim, body_similarity=bsim,
+                    )
+                )
+            tail_warn = WarningMarker(
+                start_frame=240, end_frame=275, start_pts=8.0, end_pts=9.17,
+                duration=1.17, reason="occlusion", min_confidence=0.1, severity="high",
+            )
+            return TrackResult(
+                video_meta=syn_meta, frames=tfs, warnings=[tail_warn],
+                config=TrackerConfig(verbose=False, detect_stride=2, batch_size=8),
+            )
+
+        # 3a) Smart Converge Early-Stop triggers well before frame 299 and keeps downstream warning intact
+        tr_conv = _make_base_track(downstream_imp=False)
+        _MockStreamReader.decoded_frames = 0
+        tracker_conv = DualLockTracker(
+            config=tr_conv.config, detector=_MockDet(), reid_extractor=_MockReID(),
+            face_extractor=_MockFace(), enable_face=True,
+        )
+        with patch("core.tracker.FFmpegProxyReader", _MockStreamReader):
+            tr_conv, _ = tracker_conv.relock_and_retrack(
+                video_path="syn_v320.mp4", track_result=tr_conv, identity_bank=bank,
+                frame_index=20, frame_bgr=np.zeros((1080, 1920, 3), dtype=np.uint8),
+                selected_center=(1400.0, 510.0), selected_bbox=box_target,
+                mode="smart_converge",
+            )
+        assert tracker_conv.last_relock_summary.get("early_stopped") is True, (
+            f"Smart converge should early-stop: {tracker_conv.last_relock_summary}"
+        )
+        assert _MockStreamReader.decoded_frames < 150, (
+            f"Expected early-stop decode savings (<150 frames), decoded {_MockStreamReader.decoded_frames}"
+        )
+        assert tracker_conv.last_relock_summary.get("saved_sec", 0.0) > 3.0
+        assert any(w.start_frame == 240 for w in tr_conv.warnings), "Downstream warning after splice must stay untouched"
+
+        # 3b) Uniform anti-false-converge: downstream is stuck on impostor -> MUST NOT falsely early-stop!
+        tr_no_conv = _make_base_track(downstream_imp=True)
+        _MockStreamReader.decoded_frames = 0
+        with patch("core.tracker.FFmpegProxyReader", _MockStreamReader):
+            tr_no_conv, _ = tracker_conv.relock_and_retrack(
+                video_path="syn_v320.mp4", track_result=tr_no_conv, identity_bank=bank,
+                frame_index=20, frame_bgr=np.zeros((1080, 1920, 3), dtype=np.uint8),
+                selected_center=(1400.0, 510.0), selected_bbox=box_target,
+                mode="smart_converge",
+            )
+        assert tracker_conv.last_relock_summary.get("early_stopped") is False, (
+            "Must NEVER early-stop when downstream trajectory is tracking a different person!"
+        )
+        assert tr_no_conv.frames[280].raw_center[0] > 1200.0, "Full tail should be repaired to real target"
+
+        # 3c) Backward compat: mode='forward' still runs to end without early-stop
+        tr_fwd = _make_base_track(downstream_imp=False)
+        _MockStreamReader.decoded_frames = 0
+        with patch("core.tracker.FFmpegProxyReader", _MockStreamReader):
+            tracker_conv.relock_and_retrack(
+                video_path="syn_v320.mp4", track_result=tr_fwd, identity_bank=bank,
+                frame_index=20, frame_bgr=np.zeros((1080, 1920, 3), dtype=np.uint8),
+                selected_center=(1400.0, 510.0), selected_bbox=box_target,
+                mode="forward",
+            )
+        assert tracker_conv.last_relock_summary.get("early_stopped") is False
+        assert _MockStreamReader.decoded_frames >= 270
+
+        # 4) Two-tier warning severity classification (including UX Refinement #2: <0.8s impostor_veto -> low)
+        sev_frames = [
+            TrackFrame(
+                frame_index=fi, pts=fi / 30.0, raw_center=(960.0, 540.0), smoothed_center=(960.0, 540.0),
+                bbox=(860.0, 200.0, 1060.0, 820.0), state="locked_face", confidence=0.9,
+                face_similarity=0.8, body_similarity=0.85,
+            )
+            for fi in range(150)
+        ]
+        # Brief 0.4s occlusion cleanly recovered -> low
+        w_brief = WarningMarker(10, 22, 10 / 30.0, 22 / 30.0, 0.40, "crossing_occlusion", 0.2)
+        assert classify_warning_severity(w_brief, sev_frames, 1920.0) == "low"
+        # Long 1.2s occlusion -> high
+        w_long = WarningMarker(30, 66, 1.0, 2.2, 1.20, "crossing_occlusion", 0.1)
+        assert classify_warning_severity(w_long, sev_frames, 1920.0) == "high"
+        # Brief impostor_veto (<0.8s) cleanly recovered without big jump -> low (Refinement #2!)
+        w_imp_short = WarningMarker(70, 83, 70 / 30.0, 83 / 30.0, 0.43, "impostor_veto", 0.1)
+        assert classify_warning_severity(w_imp_short, sev_frames, 1920.0) == "low"
+        # Longer impostor_veto (>=0.8s) -> high
+        w_imp_long = WarningMarker(70, 96, 70 / 30.0, 96 / 30.0, 0.87, "impostor_veto", 0.1)
+        assert classify_warning_severity(w_imp_long, sev_frames, 1920.0) == "high"
+        # Brief impostor_veto with huge spatial jump (>0.25*1920=480px) -> high
+        sev_jump = list(sev_frames)
+        sev_jump[84] = TrackFrame(
+            84, 84 / 30.0, (1600.0, 540.0), (1600.0, 540.0), (1500.0, 200.0, 1700.0, 820.0),
+            "locked_body", 0.8, 0.0, 0.8,
+        )
+        assert classify_warning_severity(w_imp_short, sev_jump, 1920.0) == "high"
+        # user_excluded -> high
+        w_excl = WarningMarker(10, 19, 10 / 30.0, 19 / 30.0, 0.30, "user_excluded", 0.0)
+        assert classify_warning_severity(w_excl, sev_frames, 1920.0) == "high"
+        # Unrecovered to end -> high
+        w_tail = WarningMarker(140, 149, 140 / 30.0, 149 / 30.0, 0.30, "occlusion", 0.1)
+        assert classify_warning_severity(w_tail, sev_frames, 1920.0) == "high"
+
+        # 5) End-to-End 'Not Target / Exclude': wrong person at frame 30, real target missing 0.5s, reappears at frame 45
+        tr_excl = _make_base_track(downstream_imp=False)
+        bank_pos_n = len(bank.face_embeddings)
+        bank_neg_n = len(bank.negative_face_embeddings)
+        bank_body_n = len(bank.body_embeddings)
+        sess_excl = SessionImpostorExclusions()
+        tracker_excl = DualLockTracker(
+            config=tr_excl.config,
+            detector=_MockDet(missing_target_until_pts=1.5),  # Target missing frames 30..44 (1.0s..1.47s)
+            reid_extractor=_MockReID(),
+            face_extractor=_MockFace(),
+            enable_face=True,
+        )
+        _MockStreamReader.decoded_frames = 0
+        with patch("core.tracker.FFmpegProxyReader", _MockStreamReader):
+            tr_excl, entry = tracker_excl.exclude_and_retrack(
+                video_path="syn_v320.mp4",
+                track_result=tr_excl,
+                identity_bank=bank,
+                session_exclusions=sess_excl,
+                frame_index=30,
+                frame_bgr=np.zeros((1080, 1920, 3), dtype=np.uint8),
+                excluded_bbox=box_imp,
+                mode="smart_converge",
+            )
+        # Original IdentityBank MUST remain 100% untouched!
+        assert len(bank.face_embeddings) == bank_pos_n
+        assert len(bank.negative_face_embeddings) == bank_neg_n
+        assert len(bank.body_embeddings) == bank_body_n
+        assert entry is not None and sess_excl.count == 1
+        # During frames 30..42 (real target missing), tracker MUST NOT lock onto excluded Teammate B (x=500)
+        for fi in range(30, 43):
+            assert tr_excl.frames[fi].state in ("occluded", "bridged"), (
+                f"Frame {fi} wrongly locked onto excluded teammate: state={tr_excl.frames[fi].state}, center={tr_excl.frames[fi].raw_center}"
+            )
+        # Once real target reappears at frame 46+, tracker locks back onto Target A (x=1400) and early-stops
+        assert tr_excl.frames[48].raw_center[0] > 1200.0 and tr_excl.frames[48].state in ("locked_face", "locked_body", "interpolated")
+        assert tracker_excl.last_relock_summary.get("early_stopped") is True
+        assert sess_excl.undo_last() is not None and sess_excl.count == 0
+        sess_excl.add_entry(entry)
+        assert sess_excl.clear() == 1 and sess_excl.count == 0
+
+        # 6) Headless PySide6 UI tests: TimelineBar two-tier red/yellow, ReLockDialog, MainWindow Zoom>1.5x proxy scrub
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtWidgets import QApplication
+        from ui.main_window import MainWindow
+        from ui.relock_dialog import ReLockDialog
+        from ui.timeline_bar import TimelineBar
+
+        app = QApplication.instance() or QApplication([])
+        tb = TimelineBar()
+        tr_ui = _make_base_track(downstream_imp=False)
+        tr_ui.warnings = [
+            WarningMarker(20, 28, 20 / 30.0, 28 / 30.0, 0.27, "crossing_occlusion", 0.2, severity="low"),
+            WarningMarker(60, 100, 2.0, 3.33, 1.33, "occlusion", 0.1, severity="high"),
+            WarningMarker(130, 140, 130 / 30.0, 140 / 30.0, 0.33, "impostor_veto", 0.2, severity="low"),
+            WarningMarker(200, 240, 200 / 30.0, 240 / 30.0, 1.33, "impostor_veto", 0.1, severity="high"),
+        ]
+        tb.set_track_result(tr_ui, len(tr_ui.frames), 30.0)
+        assert len(tb._red_warnings()) == 2 and len(tb._yellow_warnings()) == 2
+        assert tb.btn_prev_issue.isEnabled() and tb.btn_next_issue.isEnabled()
+        assert not tb.lbl_warn_hint.isHidden()
+
+        jumped: list[int] = []
+        tb.frame_seeked.connect(jumped.append)
+        tb.set_current_frame(0)
+        tb._jump_next_issue()
+        assert jumped[-1] == 80, f"Next Red should skip yellow(24) and jump to red(80), got {jumped[-1]}"
+        tb.set_current_frame(80)
+        tb._jump_next_issue()
+        assert jumped[-1] == 220, f"Next Red should skip yellow(135) and jump to red(220), got {jumped[-1]}"
+
+        # When 0 red warnings exist (only yellow), Red Jump buttons must disable cleanly
+        tr_ui.warnings = [tr_ui.warnings[0], tr_ui.warnings[2]]
+        tb.set_track_result(tr_ui, len(tr_ui.frames), 30.0)
+        assert len(tb._red_warnings()) == 0 and len(tb._yellow_warnings()) == 2
+        assert not tb.btn_prev_issue.isEnabled() and not tb.btn_next_issue.isEnabled()
+
+        # TimelineBar must no longer expose removed Not Target button
+        assert not hasattr(tb, "btn_exclude"), "TimelineBar must not expose removed btn_exclude"
+
+        # ReLockDialog: simplified checkbox (default smart_converge, checked=forward),
+        # bottom red Not Target button removed, right-click box exclude & conditional Clear kept
+        dlg_rl = ReLockDialog(
+            frame_bgr=np.zeros((360, 640, 3), dtype=np.uint8),
+            frame_index=10, pts=0.33, detector=_MockDet(),
+            src_full_size=(1920, 1080), current_tracked_bbox=box_imp, exclusion_count=2,
+        )
+        assert not hasattr(dlg_rl, "combo_mode"), "3-option combo_mode must be replaced by checkbox"
+        assert not hasattr(dlg_rl, "btn_exclude"), "Bottom red btn_exclude must be removed"
+        assert dlg_rl.selected_mode == "smart_converge"
+        dlg_rl.chk_force_forward.setChecked(True)
+        assert dlg_rl.selected_mode == "forward"
+        assert not dlg_rl.btn_clear_exclusions.isHidden()
+        # Verify right-click person box exclusion signal still triggers exclude action
+        imp_area = float((box_imp[2] - box_imp[0]) * (box_imp[3] - box_imp[1]))
+        dlg_rl.canvas.exclude_box_requested.emit(
+            PersonDetection(det_id=7, bbox=box_imp, confidence=0.9, area=imp_area)
+        )
+        assert dlg_rl.action == "exclude" and dlg_rl.excluded_bbox == box_imp
+        dlg_rl.close()
+
+        dlg_rl0 = ReLockDialog(
+            frame_bgr=np.zeros((360, 640, 3), dtype=np.uint8),
+            frame_index=10, pts=0.33, detector=_MockDet(),
+            src_full_size=(1920, 1080), exclusion_count=0,
+        )
+        assert dlg_rl0.btn_clear_exclusions.isHidden(), "Clear Exclusions must be hidden when count==0"
+        dlg_rl0.close()
+
+        # 7) End-to-end headless PySide6 MainWindow pixel verification:
+        #    Real video load -> paused scrub to EOF & back -> step frame -> Next Red jump ->
+        #    Proxy toggle -> Zoom 2.0x settle & cancel -> clean closeEvent shutdown.
+        def _wait_for_render(
+            win_obj: MainWindow,
+            target_idx: int,
+            expected_g: float | None = None,
+            prev_sig: tuple[float, float, float] | None = None,
+            expect_hires_h: int | None = None,
+            expected_status: str | None = None,
+            min_diff: float = 4.0,
+            timeout_s: float = 4.0,
+        ) -> tuple[float, float, float]:
+            t0 = time.perf_counter()
+            while (time.perf_counter() - t0) < timeout_s:
+                app.processEvents()
+                arr = win_obj.preview.last_rendered_bgr
+                pm = win_obj.preview.display._pixmap
+                if arr is not None and pm is not None and not pm.isNull():
+                    sig = (
+                        float(arr[:, :, 0].mean()),
+                        float(arr[:, :, 1].mean()),
+                        float(arr[:, :, 2].mean()),
+                    )
+                    hires_ok = (expect_hires_h is None) or (max(arr.shape[:2]) >= expect_hires_h)
+                    g_ok = (expected_g is None) or (abs(sig[1] - expected_g) <= 8.0)
+                    diff_ok = (prev_sig is None) or (
+                        max(abs(sig[c] - prev_sig[c]) for c in range(3)) >= min_diff
+                    )
+                    st_ok = (expected_status is None) or (
+                        win_obj.preview.display._tracking_status == expected_status
+                    )
+                    if win_obj._current_frame_idx == target_idx and hires_ok and g_ok and diff_ok and st_ok:
+                        # Also verify QPixmap actual pixel matches rendered BGR (R,G,B)
+                        qimg = pm.toImage()
+                        qc = qimg.pixelColor(qimg.width() // 2, qimg.height() // 2)
+                        assert abs(qc.green() - sig[1]) <= 12.0, (
+                            f"QPixmap green {qc.green()} diverged from rendered frame {sig[1]:.1f}"
+                        )
+                        return sig
+                time.sleep(0.01)
+            raise AssertionError(
+                f"MainWindow preview did not render frame {target_idx} "
+                f"(expected_g={expected_g}, prev={prev_sig}, hires_h={expect_hires_h}, "
+                f"expected_status={expected_status}, actual_status={win_obj.preview.display._tracking_status!r})"
+            )
+
+        win = MainWindow(suppress_tutorial=True, suppress_model_setup=True)
+        try:
+            win.load_video(str(src_mp4))
+            assert win._scrubber_async.is_alive, "AsyncFrameScrubber worker thread must remain alive after load_video()"
+            # Attach synthetic track result with locked & lost (EOF + mid red warning) states
+            tr_e2e_frames = []
+            for fi in range(sn):
+                is_lost = (120 <= fi <= 145) or (fi >= 165)
+                tr_e2e_frames.append(
+                    TrackFrame(
+                        frame_index=fi,
+                        pts=fi / sfps,
+                        raw_center=(sw * 0.5, sh * 0.5),
+                        smoothed_center=(sw * 0.5, sh * 0.5),
+                        bbox=(760.0, 140.0, 1160.0, 940.0) if not is_lost else None,
+                        confidence=0.1 if is_lost else 0.92,
+                        face_similarity=0.0 if is_lost else 0.72,
+                        body_similarity=0.0 if is_lost else 0.85,
+                        state="occluded" if is_lost else "locked_face",
+                    )
+                )
+            tr_e2e = TrackResult(
+                video_meta=meta_s,
+                config=TrackerConfig(),
+                frames=tr_e2e_frames,
+                warnings=[
+                    WarningMarker(120, 145, 120 / sfps, 145 / sfps, 25 / sfps, "occlusion", 0.1, severity="high"),
+                ],
+            )
+            win.apply_track_result(tr_e2e)
+            sig0 = _wait_for_render(win, 0, expected_g=255.0)
+            assert win.preview.display._tracking_status == "locked"
+
+            # Scrub to EOF (frame 179 -> green=76, status=lost)
+            win.seek_to_frame(sn - 1)
+            sig_eof = _wait_for_render(win, sn - 1, expected_g=float(255 - (sn - 1)), prev_sig=sig0)
+            assert win.preview.display._tracking_status == "lost", (
+                f"Expected 'lost' pill at EOF, got {win.preview.display._tracking_status!r}"
+            )
+
+            # Pull back from EOF to middle (frame 45 -> green=210, status=locked)
+            win.seek_to_frame(45)
+            sig_45 = _wait_for_render(win, 45, expected_g=float(255 - 45), prev_sig=sig_eof)
+            assert win.preview.display._tracking_status == "locked", (
+                f"Expected 'locked' pill after seeking back from EOF, got {win.preview.display._tracking_status!r}"
+            )
+
+            # Scrub to a 3rd position (frame 90 -> green=165) & step forward (+1 -> frame 91)
+            win.seek_to_frame(90)
+            sig_90 = _wait_for_render(win, 90, expected_g=float(255 - 90), prev_sig=sig_45)
+            win.step_frame(1)
+            sig_91 = _wait_for_render(win, 91, expected_g=float(255 - 91), prev_sig=sig_90, min_diff=1.5)
+            assert abs(sig_91[0] - sig_90[0]) >= 1.5, (
+                f"step_frame(+1) must update rendered canvas pixels: {sig_90} -> {sig_91}"
+            )
+
+            # Jump to Next Red issue (mid=132 -> green=123, status=lost)
+            win.timeline._jump_next_issue()
+            sig_red = _wait_for_render(win, 132, expected_g=float(255 - 132), prev_sig=sig_90)
+            assert win.preview.display._tracking_status == "lost"
+
+            # Enable proxy & verify paused scrub renders fresh frame via proxy, then toggle proxy OFF
+            win._on_proxy_ready(str(out_p))
+            win.seek_to_frame(60)
+            sig_prx = _wait_for_render(win, 60, expected_g=float(255 - 60), prev_sig=sig_red)
+            assert win.preview.display._tracking_status == "locked"
+            win._on_proxy_button_clicked()  # bypass proxy -> original
+            win.seek_to_frame(105)
+            _wait_for_render(win, 105, expected_g=float(255 - 105), prev_sig=sig_prx)
+            win._on_proxy_button_clicked()  # re-enable proxy
+
+            # Zoom 2.0x active scrub requests fast proxy (high_res=False), play cancels settle timer,
+            # and post-release settle upgrades rendered canvas to hi-res (1080px).
+            win.preview.display.set_view_zoom(2.0)
+            assert win.preview.needs_high_res_preview() is True
+            req_calls: list[tuple[int, float, bool]] = []
+            orig_req = win._scrubber_async.request
+
+            def _spy_req(fidx: int, pts: float, high_res: bool = False) -> int:
+                req_calls.append((fidx, pts, high_res))
+                return orig_req(fidx, pts, high_res=high_res)
+
+            win._scrubber_async.request = _spy_req  # type: ignore[method-assign]
+            win.timeline.scrubber._drag_mode = "seek"
+            win.seek_to_frame(75)
+            assert req_calls and req_calls[-1][2] is False, (
+                f"Active scrub at Zoom 2.0x must request fast proxy (high_res=False), got {req_calls}"
+            )
+            assert win._hires_settle_timer.isActive(), "Settle timer must be armed for post-scrub 4K upgrade"
+            _wait_for_render(win, 75, expected_g=float(255 - 75))
+
+            # Starting playback before 150ms must cancel the settle timer immediately
+            win._start_playback()
+            assert not win._hires_settle_timer.isActive(), "Playback start must cancel 150ms hi-res settle timer"
+            win._stop_playback()
+
+            # Seek to fresh frame 78, release mouse, trigger settle timeout -> renders 1080px hi-res frame
+            win.timeline.scrubber._drag_mode = "seek"
+            win.seek_to_frame(78)
+            assert win._hires_settle_timer.isActive()
+            win.timeline.scrubber._drag_mode = ""
+            win._on_hires_settle_timeout()
+            assert req_calls[-1][0] == 78 and req_calls[-1][2] is True, (
+                f"Settle timeout at Zoom 2.0x must request hi-res original (high_res=True), got {req_calls[-1]}"
+            )
+            _wait_for_render(win, 78, expected_g=float(255 - 78), expect_hires_h=1000)
+        finally:
+            win.close()
+            app.processEvents()
+        assert not win._scrubber_async.is_alive, "AsyncFrameScrubber thread must exit cleanly on closeEvent()"
+
+    print(
+        f"    OK [v3.2.0]: proxy(180f, g<={max_gop}, bf=0, {proxy_elapsed:.2f}s) | "
+        f"scrub_ms({old_ms:.1f}ms -> {new_ms:.1f}ms) | coalesced={scrubber.coalesced_count} | "
+        f"smart_converge=OK(anti_false_conv=OK) | yellow_red_tier=OK | exclude_reacquire=OK | zoom2x_settle=OK.",
+        flush=True,
+    )
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="AutoFancam Studio Phase 1 Pipeline CLI")
     p.add_argument("--self-test", action="store_true", help="Run full automated self-test suite")
@@ -9160,6 +9832,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--test-v311",
         action="store_true",
         help="Run v3.1.1 regression tests (arm-wave + face-dropout + kinematic clamp, wide-stage 1280p proxy, crossing immunity & post-crossing swap)",
+    )
+    p.add_argument(
+        "--test-v320",
+        action="store_true",
+        help="Run v3.2.0 tests (NVENC short-GOP proxy, async coalescing scrub + RAM LRU, Smart Converge Re-Lock, yellow/red warnings & Not Target Exclude)",
     )
     p.add_argument("--video", type=str, help="Input video path")
     p.add_argument("--output", type=str, help="Output video path")
@@ -9292,6 +9969,10 @@ def main() -> int:
     if args.test_v311:
         run_v311_tests()
         print("\nV3.1.1 TRACKING & ANTI-SWAY REGRESSION TESTS PASSED.")
+        return 0
+    if args.test_v320:
+        run_v320_tests()
+        print("\nV3.2.0 SMOOTH EDITING, SMART-CONVERGE & EXCLUDE TESTS PASSED.")
         return 0
     if args.self_test:
         return run_self_test()

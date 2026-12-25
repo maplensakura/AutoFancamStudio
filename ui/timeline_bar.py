@@ -23,9 +23,16 @@ from PySide6.QtWidgets import (
 )
 
 from core.segments import SegmentPlan, VideoSegment
-from core.tracker import TrackResult, WarningMarker
+from core.tracker import TrackResult, WarningMarker, classify_warning_severity
 from core.waveform import AudioWaveformData
 from ui.i18n import tip, tr
+
+
+def _resolve_warning_severity(warn: WarningMarker) -> str:
+    sev = str(getattr(warn, "severity", "") or "").strip().lower()
+    if sev in ("high", "low"):
+        return sev
+    return classify_warning_severity(warn, frames=None, src_w=0.0)
 
 
 def _fmt_timecode(sec: float) -> str:
@@ -524,17 +531,36 @@ class TimelineScrubber(QWidget):
                     p.setPen(pen_en_rms if is_enabled_col else pen_dis_rms)
                     p.drawLine(QPointF(mid_x, float(cy) - rh), QPointF(mid_x, float(cy) + rh))
 
-        # 4) Red occlusion warning spans (translucent body + crisp top/bottom bars so waveform stays visible)
+        # 4) Two-tier occlusion warning spans: low=subtle amber (auto-bridged), high=crisp red (inspect)
         p.setPen(Qt.PenStyle.NoPen)
+        low_warns: list[WarningMarker] = []
+        high_warns: list[WarningMarker] = []
         for warn in self.warnings:
+            if _resolve_warning_severity(warn) == "high":
+                high_warns.append(warn)
+            else:
+                low_warns.append(warn)
+
+        for warn in low_warns:
+            wx0 = self.time_to_x(self._frame_to_time(warn.start_frame))
+            wx1 = self.time_to_x(self._frame_to_time(warn.end_frame))
+            if wx1 < pad - 2 or wx0 > pad + w + 2:
+                continue
+            span_w = max(3.0, wx1 - wx0)
+            p.setBrush(QColor(245, 158, 11, 34))
+            p.drawRect(QRectF(wx0, float(y0), span_w, float(track_h)))
+            p.setBrush(QColor(245, 158, 11, 155))
+            p.drawRect(QRectF(wx0, float(y0 + track_h - 1), span_w, 2.0))
+
+        for warn in high_warns:
             wx0 = self.time_to_x(self._frame_to_time(warn.start_frame))
             wx1 = self.time_to_x(self._frame_to_time(warn.end_frame))
             if wx1 < pad - 2 or wx0 > pad + w + 2:
                 continue
             span_w = max(4.0, wx1 - wx0)
-            p.setBrush(QColor(239, 68, 68, 68))
+            p.setBrush(QColor(239, 68, 68, 72))
             p.drawRect(QRectF(wx0, float(y0), span_w, float(track_h)))
-            p.setBrush(QColor(239, 68, 68, 225))
+            p.setBrush(QColor(239, 68, 68, 230))
             p.drawRect(QRectF(wx0, float(y0 - 2), span_w, 3.0))
             p.drawRect(QRectF(wx0, float(y0 + track_h - 1), span_w, 3.0))
 
@@ -739,6 +765,12 @@ class TimelineBar(QFrame):
         ctrl.addWidget(self.btn_relock)
 
         root.addLayout(ctrl)
+
+        self.lbl_warn_hint = QLabel("")
+        self.lbl_warn_hint.setStyleSheet("color: #8B95A8; font-size: 11px; padding-left: 2px;")
+        self.lbl_warn_hint.hide()
+        root.addWidget(self.lbl_warn_hint)
+
         self.set_enabled_controls(False)
 
     # ------------------------------------------------------------------
@@ -794,6 +826,12 @@ class TimelineBar(QFrame):
     # State Sync
     # ------------------------------------------------------------------
 
+    def _red_warnings(self) -> list[WarningMarker]:
+        return [w for w in self._warnings if _resolve_warning_severity(w) == "high"]
+
+    def _yellow_warnings(self) -> list[WarningMarker]:
+        return [w for w in self._warnings if _resolve_warning_severity(w) != "high"]
+
     def set_enabled_controls(self, enabled: bool) -> None:
         for w in (
             self.btn_prev_frame,
@@ -812,8 +850,9 @@ class TimelineBar(QFrame):
         ):
             w.setEnabled(enabled)
         if enabled:
-            self.btn_prev_issue.setEnabled(len(self._warnings) > 0)
-            self.btn_next_issue.setEnabled(len(self._warnings) > 0)
+            n_red = len(self._red_warnings())
+            self.btn_prev_issue.setEnabled(n_red > 0)
+            self.btn_next_issue.setEnabled(n_red > 0)
             self.btn_relock.setEnabled(self._has_track_result)
             self._refresh_toggle_seg_button()
 
@@ -863,13 +902,26 @@ class TimelineBar(QFrame):
         if self._segment_plan is None and self._total_frames > 1:
             self.scrubber.duration_sec = (self._total_frames - 1) / max(1e-3, self._fps)
         self.scrubber.set_track_data(self._total_frames, self._warnings, manual)
-        n_warn = len(self._warnings)
-        self.lbl_issues.setText(tr("timeline.red_markers", n=n_warn))
-        self.lbl_issues.setStyleSheet(
-            "color: #EF4444; font-weight: 700;" if n_warn > 0 else "color: #22C55E; font-weight: 600;"
-        )
+        self._refresh_issues_label()
+        self.lbl_warn_hint.setVisible(self._has_track_result)
         self.set_enabled_controls(self._total_frames > 0)
         self.set_current_frame(self._current_frame)
+
+    def _refresh_issues_label(self) -> None:
+        if not self._has_track_data:
+            self.lbl_issues.setText(tr("timeline.issues_zero"))
+            self.lbl_issues.setStyleSheet("")
+            return
+        n_red = len(self._red_warnings())
+        n_yellow = len(self._yellow_warnings())
+        if n_yellow > 0:
+            self.lbl_issues.setText(tr("timeline.issues_split", red=n_red, yellow=n_yellow))
+        else:
+            self.lbl_issues.setText(tr("timeline.red_markers", n=n_red))
+        if n_red > 0:
+            self.lbl_issues.setStyleSheet("color: #EF4444; font-weight: 700;")
+        else:
+            self.lbl_issues.setStyleSheet("color: #22C55E; font-weight: 600;")
 
     def set_current_frame(self, idx: int, pts: float | None = None) -> None:
         self._current_frame = max(0, min(max(0, self._total_frames - 1), int(idx)))
@@ -914,6 +966,7 @@ class TimelineBar(QFrame):
         self.btn_prev_issue.setText(tr("timeline.prev_issue"))
         self.btn_next_issue.setText(tr("timeline.next_issue"))
         self.btn_relock.setText(tr("timeline.relock"))
+        self.lbl_warn_hint.setText(tr("timeline.warn_guidance"))
 
         self.scrubber.setToolTip(tip("timeline.scrubber"))
         self.lbl_issues.setToolTip(tip("timeline.issues"))
@@ -922,24 +975,23 @@ class TimelineBar(QFrame):
         self.btn_next_issue.setToolTip(jump_tip)
         self.btn_relock.setToolTip(tip("timeline.relock"))
 
-        if self._has_track_data:
-            self.lbl_issues.setText(tr("timeline.red_markers", n=len(self._warnings)))
-        else:
-            self.lbl_issues.setText(tr("timeline.issues_zero"))
+        self._refresh_issues_label()
         self.set_current_frame(self._current_frame, pts=self._last_pts)
 
     def _jump_prev_issue(self) -> None:
-        if not self._warnings:
+        reds = self._red_warnings()
+        if not reds:
             return
-        mids = [(w.start_frame + w.end_frame) // 2 for w in self._warnings]
+        mids = [(w.start_frame + w.end_frame) // 2 for w in reds]
         prev_mids = [m for m in mids if m < self._current_frame - 2]
         target = prev_mids[-1] if prev_mids else mids[-1]
         self.frame_seeked.emit(target)
 
     def _jump_next_issue(self) -> None:
-        if not self._warnings:
+        reds = self._red_warnings()
+        if not reds:
             return
-        mids = [(w.start_frame + w.end_frame) // 2 for w in self._warnings]
+        mids = [(w.start_frame + w.end_frame) // 2 for w in reds]
         next_mids = [m for m in mids if m > self._current_frame + 2]
         target = next_mids[0] if next_mids else mids[0]
         self.frame_seeked.emit(target)

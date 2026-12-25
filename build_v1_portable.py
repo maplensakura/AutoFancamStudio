@@ -1,4 +1,4 @@
-"""Build portable offline Windows --onedir distribution for AutoFancam Studio v3.1.0."""
+"""Build portable offline Windows --onedir distribution for AutoFancam Studio v3.2.0."""
 
 from __future__ import annotations
 
@@ -45,14 +45,16 @@ README_TEXT = f"""==============================================================
    - 快捷鍵：I / O / S / Delete（停用段），具文字輸入框防誤觸保護。
    - 追蹤完成後提供 Smart Cut Advisor 智能剪輯建議（非破壞式預覽與套用）。
 
-3. 目標追蹤、防誤鎖與實時修復 (Adaptive 1280p Tracking, Crossing State Machine & Quick Re-Lock):
+3. 目標追蹤、防誤鎖、局部橋接重鎖與兩級警告 (Adaptive 1280p Tracking, Smart Converge Re-Lock & Two-Tier Warnings):
    - 遠近鏡自適應 1280p 追蹤代理：偵測到全景遠鏡小臉時自動升級至 1280p 推論並結合服裝分離度加權，大幅減少制服群舞場掉軌。
    - 三態交錯滑行狀態機（TRACKING / OCCLUDED_COAST / REACQUIRE）＋ 交錯後快速複核＆Sibling Swap ＋ 黃燈即時複核排程，嚴防交錯誤殺與靜默換人。
    - 內建舞台 LED 大螢幕防誤鎖（Anti-LED Jumbotron Guard）：體型突變過濾、同幀雙重命中留守真人與懸空門檻保護。
-   - 每格縮圖右上角「↻」可獨立重抽附近時間點；偏差處可按「Re-Lock」執行真正前向／局部區段重追並強化 IdentityBank。
+   - 兩級黃／紅時間軸警告分級：自動區分已平滑接回的短暫黃色提示與需人工檢視的高風險紅色警告，支援一鍵跳轉紅位。
+   - 每格縮圖右上角「↻」可獨立重抽附近時間點；「Re-Lock」預設啟用 Smart Converge 局部橋接早停（自動與後方健康軌跡無縫拼接，亦可勾選強制重追蹤至段落結尾），並支援於畫布右鍵排斥非目標人物（可隨時清除還原，不污染原始 IdentityBank）。
 
-4. 實時 4K60 聲畫同步預覽與 60 步 Undo/Redo:
-   - 80ms 低延遲音訊緩衝與 Pause 即時靜音，支援 720p 流暢預覽代理（一鍵建置／切換／關閉自動清理）、GPU 33^3 LUT 快取、實時 4 種轉場預覽（Hard Cut / Cross Dissolve / Dip to Black / Dip to White）、右上角 LOCKED / FOLLOWING / LOST 狀態膠囊與全域 60 步 Undo/Redo（Ctrl+Z / Ctrl+Y / Ctrl+Shift+Z）。
+4. 絲滑 4K60 非同步拖軸、全 GPU 短 GOP 預覽代理與 60 步 Undo/Redo:
+   - 4 級硬體優先 720p 短 GOP 預覽代理（NVDEC + scale_cuda + h264_nvenc 全顯存生成，一鍵建置／切換／關閉自動清理），結合背景非同步合併解碼器與 RAM 自適應 LRU 影格快取，4K60 時間軸拖曳延遲大幅降低；放大檢視（>1.5x）拖動時維持流暢代理並於放手停定後自動背景補讀高清原片。
+   - 80ms 低延遲音訊緩衝與 Pause 即時靜音，支援 GPU 33^3 LUT 快取、實時 4 種轉場預覽（Hard Cut / Cross Dissolve / Dip to Black / Dip to White）、右上角 LOCKED / FOLLOWING / LOST 狀態膠囊與全域 60 步 Undo/Redo（Ctrl+Z / Ctrl+Y / Ctrl+Shift+Z）。
 
 5. 構圖、防揮手抽動物理限幅、專業調色與浮水印 (Framing / Color / Watermark):
    - 升級版 Smart Core（單邊揮手不對稱抑制＋掉臉偏移保持）與 Stationary Lock 零相位速度／加速度物理限幅，有效消除大幅揮手與短縫隙鏡頭抽動。

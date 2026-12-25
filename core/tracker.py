@@ -943,7 +943,7 @@ class TrackFrame:
 
 @dataclass
 class WarningMarker:
-    """Red timeline warning marker emitted for occlusion/low-confidence intervals."""
+    """Timeline warning marker emitted for occlusion/low-confidence intervals."""
 
     start_frame: int
     end_frame: int
@@ -952,6 +952,174 @@ class WarningMarker:
     duration: float
     reason: str
     min_confidence: float
+    severity: str = ""  # "high" (red, inspect) | "low" (amber, brief auto-bridged)
+
+
+def classify_warning_severity(
+    warn: WarningMarker,
+    frames: Sequence[TrackFrame] | None = None,
+    src_w: float = 0.0,
+) -> str:
+    """Classify a WarningMarker as 'high' (red, inspect) or 'low' (amber, auto-bridged).
+
+    Rules (anti-OCD balance):
+      - 'high' if duration >= 1.0s
+      - 'high' if reason is 'user_excluded' / 'manual_exclude'
+      - 'high' if unrecovered to the end of the active segment/video
+      - For reason == 'impostor_veto': 'low' if brief crossing flash (< 0.8s) that cleanly
+        re-locks within 1.0s without a large spatial jump (> 0.25 * src_w); else 'high'
+      - For other brief gaps (< 1.0s): 'high' only if gap >= 0.5s with a large unverified
+        spatial jump (> 0.25 * src_w and not locked_face); otherwise 'low'
+    """
+    reason = str(getattr(warn, "reason", "") or "").strip().lower()
+    dur = max(0.0, float(getattr(warn, "duration", 0.0) or 0.0))
+
+    if reason in ("user_excluded", "manual_exclude"):
+        return "high"
+    if dur >= 1.0:
+        return "high"
+
+    if not frames:
+        if reason == "impostor_veto" and dur >= 0.8:
+            return "high"
+        return "low"
+
+    n = len(frames)
+    s_idx = max(0, min(n - 1, int(warn.start_frame)))
+    e_idx = max(s_idx, min(n - 1, int(warn.end_frame)))
+
+    healthy_states = ("locked_face", "locked_body", "locked_manual", "interpolated")
+    prev_f: TrackFrame | None = None
+    for k in range(s_idx - 1, -1, -1):
+        st = frames[k].state
+        if st == "untracked_disabled":
+            break
+        if st in healthy_states:
+            prev_f = frames[k]
+            break
+
+    next_f: TrackFrame | None = None
+    end_pts = float(warn.end_pts)
+    for k in range(e_idx + 1, n):
+        st = frames[k].state
+        if st == "untracked_disabled":
+            break
+        if st in healthy_states:
+            if (float(frames[k].pts) - end_pts) <= 1.05:
+                next_f = frames[k]
+            break
+
+    # Unrecovered to end of segment/video -> red
+    if next_f is None:
+        return "high"
+
+    jump_ratio = 0.0
+    if prev_f is not None and src_w > 1.0:
+        jump_px = math.hypot(
+            float(next_f.raw_center[0]) - float(prev_f.raw_center[0]),
+            float(next_f.raw_center[1]) - float(prev_f.raw_center[1]),
+        )
+        jump_ratio = jump_px / float(src_w)
+
+    if reason == "impostor_veto":
+        if dur < 0.8 and jump_ratio <= 0.25:
+            return "low"
+        return "high"
+
+    if dur >= 0.5 and jump_ratio > 0.25 and next_f.state != "locked_face":
+        return "high"
+
+    return "low"
+
+
+@dataclass
+class ExcludedImpostorEntry:
+    """One user-marked 'Not Target / Exclude' distractor sample (session-scoped, reversible)."""
+
+    frame_index: int
+    pts: float
+    bbox: tuple[float, float, float, float]
+    face_embedding: np.ndarray | None = None
+    body_feature: BodyFeature | None = None
+    label: str = ""
+
+
+class SessionImpostorExclusions:
+    """Session-only reversible exclusion list for wrongly locked distractors.
+
+    Kept strictly separate from IdentityBank so original target samples are never mutated
+    and users can undo or clear exclusions cleanly at any time.
+    """
+
+    def __init__(self) -> None:
+        self.entries: list[ExcludedImpostorEntry] = []
+
+    @property
+    def count(self) -> int:
+        return len(self.entries)
+
+    @property
+    def has_face_exclusions(self) -> bool:
+        return any(e.face_embedding is not None for e in self.entries)
+
+    @property
+    def has_body_exclusions(self) -> bool:
+        return any(e.body_feature is not None for e in self.entries)
+
+    def add_entry(self, entry: ExcludedImpostorEntry) -> None:
+        self.entries.append(entry)
+
+    def undo_last(self) -> ExcludedImpostorEntry | None:
+        if not self.entries:
+            return None
+        return self.entries.pop()
+
+    def clear(self) -> int:
+        n = len(self.entries)
+        self.entries.clear()
+        return n
+
+    def match_face(self, face_emb: np.ndarray, top_k: int = 2) -> float:
+        refs = [e.face_embedding for e in self.entries if e.face_embedding is not None]
+        if not refs:
+            return 0.0
+        q = _l2_normalize(face_emb)
+        sims = [
+            s
+            for ref in refs
+            if ref.shape == q.shape and math.isfinite(s := float(np.dot(q, ref)))
+        ]
+        if not sims:
+            return 0.0
+        sims.sort(reverse=True)
+        k = min(max(1, int(top_k)), len(sims))
+        score = sum(sims[:k]) / float(k)
+        return max(0.0, min(1.0, score)) if math.isfinite(score) else 0.0
+
+    def match_body(
+        self,
+        body_feat: BodyFeature,
+        deep_weight: float = 0.65,
+        color_weight: float = 0.35,
+        top_k: int = 2,
+    ) -> float:
+        refs = [e.body_feature for e in self.entries if e.body_feature is not None]
+        if not refs:
+            return 0.0
+        sims: list[float] = []
+        for ref in refs:
+            if ref.deep_embedding.shape != body_feat.deep_embedding.shape:
+                continue
+            sims.append(
+                AppearanceReIDExtractor.compute_similarity(
+                    body_feat, ref, deep_weight=deep_weight, color_weight=color_weight
+                )
+            )
+        if not sims:
+            return 0.0
+        sims.sort(reverse=True)
+        k = min(max(1, int(top_k)), len(sims))
+        return float(sum(sims[:k]) / float(k))
 
 
 @dataclass
@@ -1030,9 +1198,13 @@ class TrackResult:
                 duration=float(w["duration"]),
                 reason=str(w["reason"]),
                 min_confidence=float(w["min_confidence"]),
+                severity=str(w.get("severity", "") or ""),
             )
             for w in payload.get("warnings", [])
         ]
+        for w in warnings:
+            if w.severity not in ("high", "low"):
+                w.severity = classify_warning_severity(w, frames=frames, src_w=float(meta.width or 0))
         raw_ranges = payload.get("tracked_ranges")
         tracked_ranges: list[tuple[float, float]] | None = None
         if isinstance(raw_ranges, list):
@@ -1299,6 +1471,7 @@ class _Tracklet:
     led_veto_hits: int = 0
     led_last_veto_pts: float = -1e9
     body_feat: BodyFeature | None = None
+    user_excluded: bool = False
 
 
 class _TrackletManager:
@@ -1876,6 +2049,7 @@ class DualLockTracker:
         )
         self.face_extractor = face_extractor
         self.enable_face = enable_face
+        self.last_relock_summary: dict[str, Any] = {}
 
     def _get_face_extractor(self) -> FaceEmbeddingExtractor | None:
         if not self.enable_face:
@@ -2002,6 +2176,8 @@ class DualLockTracker:
         state_machine: _TrackingStateMachine | None = None,
         reid_weights: tuple[float, float] = (0.65, 0.35),
         outfit_separability: float = 0.50,
+        session_exclusions: SessionImpostorExclusions | None = None,
+        exclusion_anchor_pts: float | None = None,
     ) -> tuple[
         int | None,
         float,
@@ -2491,6 +2667,9 @@ class DualLockTracker:
             zip(proxy_dets, full_dets, body_sims, det_tids)
         ):
             tr = tracklets[tid]
+            if tr.user_excluded:
+                vetoed_count += 1
+                continue
             was_impostor = tr.is_impostor_confirmed
             is_crossing_sibling = bool(post_verify_active and tid in sibling_tids and tid != active_target_tid)
 
@@ -2746,6 +2925,14 @@ class DualLockTracker:
 
                 face_sim = identity_bank.match_face(femb)
                 neg_face_sim = identity_bank.match_negative_face(femb)
+                if session_exclusions is not None and session_exclusions.has_face_exclusions:
+                    excl_face_sim = session_exclusions.match_face(femb)
+                    if excl_face_sim >= 0.42 and excl_face_sim > (face_sim + 0.05):
+                        tr.is_target_confirmed = False
+                        tr.is_impostor_confirmed = True
+                        vetoed_count += 1
+                        continue
+                    neg_face_sim = max(neg_face_sim, excl_face_sim)
 
                 neg_beats_pos = bool(
                     identity_bank.negative_face_embeddings
@@ -2995,6 +3182,20 @@ class DualLockTracker:
                 conf = min(1.0, body_sim + continuity_bonus * 0.5)
             # Tier 3: Body-only candidate strictly inside anti-teleportation / coast prediction gate
             else:
+                if (
+                    session_exclusions is not None
+                    and session_exclusions.has_body_exclusions
+                    and (
+                        exclusion_anchor_pts is None
+                        or abs(current_pts - exclusion_anchor_pts) <= 3.0
+                    )
+                ):
+                    excl_body_sim = session_exclusions.match_body(
+                        body_feats[i], deep_weight=deep_w, color_weight=color_w
+                    )
+                    if excl_body_sim >= 0.84 and excl_body_sim > (static_body_sim + 0.05):
+                        vetoed_count += 1
+                        continue
                 if not within_gate or not scale_ok:
                     continue
                 if identity_bank.negative_body_embeddings:
@@ -3134,7 +3335,7 @@ class DualLockTracker:
         )
 
     def _bridge_occlusions(
-        self, frames: list[TrackFrame], reasons: list[str]
+        self, frames: list[TrackFrame], reasons: list[str], src_w: float = 0.0
     ) -> list[WarningMarker]:
         """Smoothstep-bridge occluded gaps between confident anchors and emit warning markers."""
         warnings: list[WarningMarker] = []
@@ -3187,22 +3388,23 @@ class DualLockTracker:
             min_conf = min(frames[k].confidence for k in range(start, end + 1))
             start_pts = frames[start].pts
             end_pts = frames[end].pts
-            warnings.append(
-                WarningMarker(
-                    start_frame=frames[start].frame_index,
-                    end_frame=frames[end].frame_index,
-                    start_pts=start_pts,
-                    end_pts=end_pts,
-                    duration=max(0.0, end_pts - start_pts),
-                    reason=reason,
-                    min_confidence=float(min_conf),
-                )
+            wm = WarningMarker(
+                start_frame=frames[start].frame_index,
+                end_frame=frames[end].frame_index,
+                start_pts=start_pts,
+                end_pts=end_pts,
+                duration=max(0.0, end_pts - start_pts),
+                reason=reason,
+                min_confidence=float(min_conf),
             )
+            wm.severity = classify_warning_severity(wm, frames=frames, src_w=src_w)
+            warnings.append(wm)
             logger.info(
-                "[TrackerWarn] %.2fs..%.2fs (dur=%.2fs, frames=%d..%d, reason=%s, min_conf=%.2f)",
+                "[TrackerWarn] %.2fs..%.2fs (dur=%.2fs, sev=%s, frames=%d..%d, reason=%s, min_conf=%.2f)",
                 start_pts,
                 end_pts,
                 max(0.0, end_pts - start_pts),
+                wm.severity,
                 frames[start].frame_index,
                 frames[end].frame_index,
                 reason,
@@ -3844,7 +4046,7 @@ class DualLockTracker:
                     timing.decoder_backend = reader.backend
 
             self._interpolate_strided_frames(seg_frames, seg_detect_flags, seg_occ_reasons)
-            seg_warnings = self._bridge_occlusions(seg_frames, seg_occ_reasons)
+            seg_warnings = self._bridge_occlusions(seg_frames, seg_occ_reasons, src_w=float(src_w))
             seg_results.append((seg_frames, seg_warnings))
             if cfg.verbose:
                 print(
@@ -3898,6 +4100,7 @@ class DualLockTracker:
                         duration=w.duration,
                         reason=w.reason,
                         min_confidence=w.min_confidence,
+                        severity=w.severity,
                     )
                 )
             cursor_pts = seg_frames[-1].pts + frame_dt
@@ -4368,7 +4571,7 @@ class DualLockTracker:
 
         t_post0 = time.perf_counter()
         self._interpolate_strided_frames(frames, is_detect_frame, occ_reasons)
-        warnings = self._bridge_occlusions(frames, occ_reasons)
+        warnings = self._bridge_occlusions(frames, occ_reasons, src_w=float(src_w))
 
         result = TrackResult(
             video_meta=meta,
@@ -4415,10 +4618,28 @@ class DualLockTracker:
         lookback_sec: float = 2.0,
         progress_callback: Callable[[int, int], None] | None = None,
         cancel_event: threading.Event | None = None,
+        session_exclusions: SessionImpostorExclusions | None = None,
+        converge_min_warmup_sec: float = 1.0,
+        converge_hold_sec: float = 1.2,
+        converge_iou_threshold: float = 0.70,
     ) -> tuple[TrackResult, IdentityBank]:
-        """Enrich IdentityBank at frame_index and re-track the affected segment in-place."""
+        """Enrich IdentityBank at frame_index and re-track the affected segment in-place.
+
+        Modes:
+          - 'smart_converge': forward re-track with identity-guarded early-stop once converged
+            continuously with the healthy downstream trajectory (fast localized bridge).
+          - 'forward': force forward re-track to segment end (or next locked_manual anchor).
+          - 'local_warning': bound re-track strictly to matched warning + 1.0s (or +2.0s).
+        """
         frames = track_result.frames
         bank = identity_bank if identity_bank is not None else IdentityBank()
+        self.last_relock_summary = {
+            "mode": str(mode or "forward"),
+            "early_stopped": False,
+            "converge_pts": None,
+            "tracked_sec": 0.0,
+            "saved_sec": 0.0,
+        }
         if not frames:
             return track_result, bank
 
@@ -4637,6 +4858,29 @@ class DualLockTracker:
         fwd_detect_flags: list[bool] = []
         fwd_occ_reasons: list[str] = []
         fwd_warnings: list[WarningMarker] = []
+        use_smart_converge = (str(mode or "").strip().lower() == "smart_converge")
+        orig_downstream: list[tuple[float, str, tuple[float, float, float, float] | None, float, float]] = (
+            [
+                (
+                    float(frames[k].pts),
+                    str(frames[k].state),
+                    frames[k].bbox,
+                    float(frames[k].face_similarity),
+                    float(frames[k].body_similarity),
+                )
+                for k in range(idx + 1, forward_end + 1)
+            ]
+            if (use_smart_converge and forward_end > idx)
+            else []
+        )
+        early_stop_pts: float | None = None
+        conv_orig_ptr = 0
+        conv_start_pts: float | None = None
+        conv_steps = 0
+        conv_had_face_or_manual = False
+        min_conv_pts = float(frames[idx].pts) + max(0.25, float(converge_min_warmup_sec))
+        if matched_warn is not None:
+            min_conv_pts = max(min_conv_pts, float(matched_warn.end_pts) + 0.25)
 
         if forward_end >= idx:
             uses_cuda_fwd = (
@@ -4699,11 +4943,12 @@ class DualLockTracker:
                 online_body_gallery.append(anchor_body_feat)
             online_update_counter = 0
 
-            def _flush_fwd_batch(batch_items: list[object]) -> None:
+            def _flush_fwd_batch(batch_items: list[object]) -> bool:
                 nonlocal active_target_tid, last_confident_bbox, last_confident_pts
                 nonlocal last_confident_center, has_causal_lock, frames_since_face, online_update_counter, done_fwd
+                nonlocal early_stop_pts, conv_orig_ptr, conv_start_pts, conv_steps, conv_had_face_or_manual
                 if not batch_items:
-                    return
+                    return False
 
                 det_positions: list[int] = []
                 proxy_bgrs: list[np.ndarray] = []
@@ -4820,6 +5065,8 @@ class DualLockTracker:
                                 state_machine=state_machine_fwd,
                                 reid_weights=reid_weights_fwd,
                                 outfit_separability=outfit_sep_fwd,
+                                session_exclusions=session_exclusions,
+                                exclusion_anchor_pts=frames[idx].pts,
                             )
                         )
                         if timing.face_frames_run > face_runs_before:
@@ -4916,7 +5163,80 @@ class DualLockTracker:
                                 )
                             )
                             fwd_occ_reasons.append("")
+
+                            # Smart Converge Early-Stop check (requires sustained IoU >= 0.70 + identity verification)
+                            if use_smart_converge and orig_downstream and pts_val >= min_conv_pts:
+                                n_orig = len(orig_downstream)
+                                while (
+                                    conv_orig_ptr + 1 < n_orig
+                                    and abs(orig_downstream[conv_orig_ptr + 1][0] - pts_val)
+                                    <= abs(orig_downstream[conv_orig_ptr][0] - pts_val)
+                                ):
+                                    conv_orig_ptr += 1
+                                o_pts, o_state, o_bbox, o_fsim, o_bsim = orig_downstream[conv_orig_ptr]
+                                o_healthy = bool(
+                                    o_state in ("locked_face", "locked_body", "interpolated", "locked_manual")
+                                    and o_bbox is not None
+                                    and abs(o_pts - pts_val) <= max(0.15, 2.5 / fps)
+                                )
+                                tr_conv = (
+                                    tracklet_mgr.tracklets.get(active_target_tid)
+                                    if active_target_tid is not None
+                                    else None
+                                )
+                                tr_clean = bool(
+                                    tr_conv is not None
+                                    and tr_conv.is_target_confirmed
+                                    and not tr_conv.is_impostor_confirmed
+                                    and tr_conv.consecutive_impostor_hits == 0
+                                    and not state_machine_fwd.is_post_crossing_verify_active(pts_val)
+                                )
+                                spatial_ok = bool(
+                                    o_healthy
+                                    and o_bbox is not None
+                                    and _bbox_iou(chosen_box, o_bbox) >= float(converge_iou_threshold)
+                                )
+                                face_or_manual_ok = bool(
+                                    o_state == "locked_manual"
+                                    or (status == "locked_face" and face_sim >= cfg.face_lock_threshold)
+                                    or (o_state == "locked_face" and o_fsim >= cfg.face_lock_threshold)
+                                )
+                                body_only_ok = bool(
+                                    body_sim >= cfg.body_lock_threshold
+                                    and o_bsim >= (cfg.body_lock_threshold - 0.02)
+                                )
+                                if spatial_ok and tr_clean and (face_or_manual_ok or body_only_ok):
+                                    if conv_start_pts is None:
+                                        conv_start_pts = pts_val
+                                        conv_steps = 1
+                                        conv_had_face_or_manual = face_or_manual_ok
+                                    else:
+                                        conv_steps += 1
+                                        if face_or_manual_ok:
+                                            conv_had_face_or_manual = True
+                                    held_sec = pts_val - conv_start_pts
+                                    req_hold = (
+                                        float(converge_hold_sec)
+                                        if conv_had_face_or_manual
+                                        else (float(converge_hold_sec) + 0.4)
+                                    )
+                                    req_steps = 4 if conv_had_face_or_manual else 6
+                                    if held_sec >= req_hold and conv_steps >= req_steps:
+                                        early_stop_pts = pts_val
+                                        fwd_detect_flags.append(True)
+                                        done_fwd += 1
+                                        if progress_callback is not None:
+                                            progress_callback(total_fwd, total_fwd)
+                                        return True
+                                else:
+                                    conv_start_pts = None
+                                    conv_steps = 0
+                                    conv_had_face_or_manual = False
                         else:
+                            if use_smart_converge:
+                                conv_start_pts = None
+                                conv_steps = 0
+                                conv_had_face_or_manual = False
                             act_tr_lost_f = (
                                 tracklet_mgr.tracklets.get(active_target_tid)
                                 if active_target_tid is not None
@@ -4957,6 +5277,7 @@ class DualLockTracker:
                     done_fwd += 1
                     if progress_callback is not None:
                         progress_callback(min(done_fwd, total_fwd), total_fwd)
+                return False
 
             start_t = float(frames[idx].pts)
             end_t = float(frames[forward_end].pts) + 0.5 / fps
@@ -4971,6 +5292,7 @@ class DualLockTracker:
                 frame_iter = reader.iter_frames(verbose=cfg.verbose)
                 batch_items: list[object] = []
                 batch_detect_cnt = 0
+                stopped_early = False
 
                 while True:
                     if cancel_event is not None and cancel_event.is_set():
@@ -4983,16 +5305,58 @@ class DualLockTracker:
                     if fdata.bgr is not None:
                         batch_detect_cnt += 1
                         if batch_detect_cnt >= batch_size:
-                            _flush_fwd_batch(batch_items)
+                            if _flush_fwd_batch(batch_items):
+                                stopped_early = True
+                                batch_items.clear()
+                                break
                             batch_items.clear()
                             batch_detect_cnt = 0
-                if batch_items:
+                if batch_items and not stopped_early:
                     _flush_fwd_batch(batch_items)
                     batch_items.clear()
 
             if fwd_frames:
                 self._interpolate_strided_frames(fwd_frames, fwd_detect_flags, fwd_occ_reasons)
-                fwd_warnings = self._bridge_occlusions(fwd_frames, fwd_occ_reasons)
+                fwd_warnings = self._bridge_occlusions(fwd_frames, fwd_occ_reasons, src_w=float(src_w))
+
+        # Apply Smart Converge early-stop splice boundary so downstream frames & warnings stay untouched
+        orig_forward_end = forward_end
+        if early_stop_pts is not None and forward_end > idx:
+            lo_e, hi_e = idx + 1, forward_end
+            while lo_e < hi_e:
+                mid_e = (lo_e + hi_e) // 2
+                if frames[mid_e].pts < early_stop_pts:
+                    lo_e = mid_e + 1
+                else:
+                    hi_e = mid_e
+            if lo_e > (idx + 1) and abs(frames[lo_e - 1].pts - early_stop_pts) <= abs(
+                frames[lo_e].pts - early_stop_pts
+            ):
+                lo_e -= 1
+            forward_end = max(idx + 1, min(orig_forward_end, lo_e))
+            tracked_sec = max(0.0, float(frames[forward_end].pts) - float(frames[idx].pts))
+            saved_sec = max(0.0, float(frames[orig_forward_end].pts) - float(frames[forward_end].pts))
+            self.last_relock_summary = {
+                "mode": str(mode),
+                "early_stopped": True,
+                "converge_pts": float(frames[forward_end].pts),
+                "tracked_sec": tracked_sec,
+                "saved_sec": saved_sec,
+            }
+            logger.info(
+                "[Tracker] Re-Lock smart-converge early-stop at %.2fs (tracked=%.2fs, saved=%.2fs)",
+                float(frames[forward_end].pts),
+                tracked_sec,
+                saved_sec,
+            )
+        else:
+            self.last_relock_summary = {
+                "mode": str(mode),
+                "early_stopped": False,
+                "converge_pts": None,
+                "tracked_sec": max(0.0, float(frames[forward_end].pts) - float(frames[idx].pts)),
+                "saved_sec": 0.0,
+            }
 
         # 4) Write back manual anchor at idx
         manual_bbox = _clamp_box(selected_bbox) if selected_bbox is not None else None
@@ -5024,6 +5388,20 @@ class DualLockTracker:
                 frames[k].confidence = mf.confidence
                 frames[k].face_similarity = mf.face_similarity
                 frames[k].body_similarity = mf.body_similarity
+                frames[k].face_bbox = mf.face_bbox
+            # 3-frame micro-blend at early-stop splice point for sub-pixel smoothness
+            if early_stop_pts is not None and (forward_end + 1) <= orig_forward_end:
+                splice_ref = frames[forward_end + 1].raw_center
+                blend_n = min(3, forward_end - idx)
+                for b_i in range(blend_n):
+                    bk = forward_end - blend_n + 1 + b_i
+                    u_b = float(b_i + 1) / float(blend_n + 1)
+                    s_b = u_b * u_b * (3.0 - 2.0 * u_b)
+                    cur_c = frames[bk].raw_center
+                    frames[bk].raw_center = (
+                        cur_c[0] + (splice_ref[0] - cur_c[0]) * s_b * 0.5,
+                        cur_c[1] + (splice_ref[1] - cur_c[1]) * s_b * 0.5,
+                    )
 
         # 6) Backward repair [backward_start .. idx - 1] (clear stale distractor bboxes!)
         if backward_start < idx:
@@ -5094,19 +5472,821 @@ class DualLockTracker:
                     continue
                 sp = frames[g_start].pts
                 ep = frames[g_end].pts
-                rebuilt_warnings.append(
-                    WarningMarker(
-                        start_frame=g_start,
-                        end_frame=g_end,
-                        start_pts=sp,
-                        end_pts=ep,
-                        duration=max(0.0, ep - sp),
-                        reason=fw.reason,
-                        min_confidence=fw.min_confidence,
-                    )
+                wm_rebuilt = WarningMarker(
+                    start_frame=g_start,
+                    end_frame=g_end,
+                    start_pts=sp,
+                    end_pts=ep,
+                    duration=max(0.0, ep - sp),
+                    reason=fw.reason,
+                    min_confidence=fw.min_confidence,
                 )
+                wm_rebuilt.severity = classify_warning_severity(
+                    wm_rebuilt, frames=frames, src_w=float(src_w)
+                )
+                rebuilt_warnings.append(wm_rebuilt)
 
         rebuilt_warnings.sort(key=lambda w: (w.start_frame, w.end_frame))
         track_result.warnings = rebuilt_warnings
         recompute_smoothing(track_result)
         return track_result, bank
+
+    def exclude_and_retrack(
+        self,
+        video_path: str | Path,
+        track_result: TrackResult,
+        identity_bank: IdentityBank | None,
+        session_exclusions: SessionImpostorExclusions,
+        frame_index: int,
+        frame_bgr: np.ndarray,
+        excluded_bbox: tuple[float, float, float, float] | None = None,
+        frame_detections: Sequence[PersonDetection] | None = None,
+        mode: str = "smart_converge",
+        lookback_sec: float = 2.0,
+        progress_callback: Callable[[int, int], None] | None = None,
+        cancel_event: threading.Event | None = None,
+        converge_min_warmup_sec: float = 1.0,
+        converge_hold_sec: float = 1.2,
+        converge_iou_threshold: float = 0.70,
+    ) -> tuple[TrackResult, ExcludedImpostorEntry | None]:
+        """Mark the wrongly locked person at frame_index as 'Not Target / Excluded' and re-track.
+
+        Extracts face/body features from the excluded person into session_exclusions (never
+        mutating identity_bank), hard-bans that tracklet immediately, and runs localized
+        re-tracking with Smart Converge Early-Stop to re-acquire the real target or coast
+        smoothly until the real target reappears.
+        """
+        frames = track_result.frames
+        bank = identity_bank if identity_bank is not None else IdentityBank()
+        self.last_relock_summary = {
+            "mode": str(mode or "smart_converge"),
+            "early_stopped": False,
+            "converge_pts": None,
+            "tracked_sec": 0.0,
+            "saved_sec": 0.0,
+            "action": "exclude",
+        }
+        if not frames:
+            return track_result, None
+
+        idx = max(0, min(len(frames) - 1, int(frame_index)))
+        if frames[idx].state == "untracked_disabled":
+            return track_result, None
+
+        meta = track_result.video_meta
+        src_w = max(1, int(meta.width))
+        src_h = max(1, int(meta.height))
+        fps = float(meta.fps if meta.fps and meta.fps > 1e-3 else 30.0)
+        cfg = self.config
+        stride = resolve_detect_stride(fps, cfg.detect_stride)
+
+        def _clamp_box_ex(box: Sequence[float]) -> tuple[float, float, float, float]:
+            bx1 = max(0.0, min(float(src_w - 1), float(box[0])))
+            by1 = max(0.0, min(float(src_h - 1), float(box[1])))
+            bx2 = max(bx1 + 2.0, min(float(src_w), float(box[2])))
+            by2 = max(by1 + 2.0, min(float(src_h), float(box[3])))
+            return (bx1, by1, bx2, by2)
+
+        # 1) Resolve the wrongly-locked bbox at frame_index
+        wrong_bbox_full: tuple[float, float, float, float] | None = None
+        if excluded_bbox is not None and _is_finite_box(excluded_bbox):
+            wrong_bbox_full = _clamp_box_ex(excluded_bbox)
+        elif frames[idx].bbox is not None and _is_finite_box(frames[idx].bbox):
+            wrong_bbox_full = _clamp_box_ex(frames[idx].bbox)  # type: ignore[arg-type]
+        else:
+            # Search nearby ±0.5s for a locked box
+            rad = max(1, int(round(0.5 * fps)))
+            for delta in range(1, rad + 1):
+                for cand_i in (idx - delta, idx + delta):
+                    if 0 <= cand_i < len(frames):
+                        fb = frames[cand_i].bbox
+                        if fb is not None and _is_finite_box(fb):
+                            wrong_bbox_full = _clamp_box_ex(fb)
+                            break
+                if wrong_bbox_full is not None:
+                    break
+        if wrong_bbox_full is None and frame_detections:
+            rcx, rcy = frames[idx].raw_center
+            best_det = min(
+                (d for d in frame_detections if _is_finite_box(d.bbox)),
+                key=lambda d: math.hypot(
+                    0.5 * (d.bbox[0] + d.bbox[2]) - rcx,
+                    0.5 * (d.bbox[1] + d.bbox[3]) - rcy,
+                ),
+                default=None,
+            )
+            if best_det is not None:
+                wrong_bbox_full = _clamp_box_ex(best_det.bbox)
+        if wrong_bbox_full is None:
+            rcx, rcy = frames[idx].raw_center
+            est_w = 0.14 * src_w
+            est_h = 0.45 * src_h
+            wrong_bbox_full = _clamp_box_ex(
+                (rcx - 0.5 * est_w, rcy - 0.42 * est_h, rcx + 0.5 * est_w, rcy + 0.58 * est_h)
+            )
+
+        # 2) Extract face & Re-ID features of the excluded person into session_exclusions
+        fh, fw = frame_bgr.shape[:2]
+        fx_scale = fw / float(src_w)
+        fy_scale = fh / float(src_h)
+        wx1 = max(0.0, min(float(fw - 1), wrong_bbox_full[0] * fx_scale))
+        wy1 = max(0.0, min(float(fh - 1), wrong_bbox_full[1] * fy_scale))
+        wx2 = max(wx1 + 1.0, min(float(fw), wrong_bbox_full[2] * fx_scale))
+        wy2 = max(wy1 + 1.0, min(float(fh), wrong_bbox_full[3] * fy_scale))
+        wrong_img_box = (wx1, wy1, wx2, wy2)
+
+        face_ext = self._get_face_extractor()
+        excl_face_emb: np.ndarray | None = None
+        if face_ext is not None:
+            try:
+                femb = face_ext.extract_in_person_crop(frame_bgr, wrong_img_box)
+                if femb is not None and float(np.linalg.norm(femb)) > 0.0:
+                    norm_f = _l2_normalize(femb)
+                    # Safety guard: avoid adding an extremely high-confidence match of the real target
+                    pos_sim = bank.match_face(norm_f, top_k=1) if bank.face_embeddings else 0.0
+                    if pos_sim < 0.72:
+                        excl_face_emb = norm_f
+                    else:
+                        logger.warning(
+                            "[TrackerExclude] Skipped face exclusion at frame %d (high pos_sim=%.2f); tracklet-only ban active.",
+                            idx,
+                            pos_sim,
+                        )
+            except Exception:
+                excl_face_emb = None
+
+        excl_body_feat: BodyFeature | None = None
+        if self.reid is not None:
+            try:
+                bfeats = self.reid.extract(frame_bgr, [wrong_img_box])
+                if bfeats and float(np.linalg.norm(bfeats[0].deep_embedding)) > 0.0:
+                    excl_body_feat = BodyFeature(
+                        deep_embedding=_l2_normalize(bfeats[0].deep_embedding),
+                        color_descriptor=_l2_normalize(bfeats[0].color_descriptor),
+                    )
+            except Exception:
+                excl_body_feat = None
+
+        entry = ExcludedImpostorEntry(
+            frame_index=idx,
+            pts=float(frames[idx].pts),
+            bbox=wrong_bbox_full,
+            face_embedding=excl_face_emb,
+            body_feature=excl_body_feat,
+            label=f"f{idx}@{frames[idx].pts:.2f}s",
+        )
+        session_exclusions.add_entry(entry)
+
+        # 3) Determine contiguous active segment [seg_lo .. seg_hi] & backward wrong-lock extent
+        seg_lo = idx
+        while seg_lo > 0 and frames[seg_lo - 1].state != "untracked_disabled":
+            seg_lo -= 1
+        seg_hi = idx
+        while seg_hi + 1 < len(frames) and frames[seg_hi + 1].state != "untracked_disabled":
+            seg_hi += 1
+
+        max_lookback = max(0, int(round(max(0.0, float(lookback_sec)) * fps)))
+        backward_start = idx
+        ref_wrong_box = wrong_bbox_full
+        probe_i = idx - 1
+        while probe_i >= seg_lo and (idx - probe_i) <= max_lookback:
+            pf = frames[probe_i]
+            if pf.state == "locked_manual":
+                break
+            if pf.state in ("occluded", "bridged"):
+                backward_start = probe_i
+                probe_i -= 1
+                continue
+            if pf.bbox is not None and _bbox_iou(pf.bbox, ref_wrong_box) >= 0.25:
+                # Stop if we hit a clean high-confidence face lock far back that wasn't the wrong box
+                if pf.state == "locked_face" and pf.face_similarity >= (cfg.face_lock_threshold + 0.08):
+                    break
+                backward_start = probe_i
+                ref_wrong_box = pf.bbox
+                probe_i -= 1
+                continue
+            break
+
+        forward_end = seg_hi
+        for k in range(idx + 1, seg_hi + 1):
+            if frames[k].state == "locked_manual":
+                forward_end = k - 1
+                break
+
+        # 4) Forward re-track from idx in REACQUIRE mode with wrong_bbox hard-banned
+        fwd_frames: list[TrackFrame] = []
+        fwd_detect_flags: list[bool] = []
+        fwd_occ_reasons: list[str] = []
+        fwd_warnings: list[WarningMarker] = []
+        use_smart_converge = (str(mode or "smart_converge").strip().lower() == "smart_converge")
+        orig_downstream: list[tuple[float, str, tuple[float, float, float, float] | None, float, float]] = (
+            [
+                (
+                    float(frames[k].pts),
+                    str(frames[k].state),
+                    frames[k].bbox,
+                    float(frames[k].face_similarity),
+                    float(frames[k].body_similarity),
+                )
+                for k in range(idx + 1, forward_end + 1)
+            ]
+            if (use_smart_converge and forward_end > idx)
+            else []
+        )
+        early_stop_pts: float | None = None
+        conv_orig_ptr = 0
+        conv_start_pts: float | None = None
+        conv_steps = 0
+        conv_had_face_or_manual = False
+        min_conv_pts = float(frames[idx].pts) + max(0.25, float(converge_min_warmup_sec))
+
+        # Anchor last_confident_center from the last healthy frame BEFORE the excluded segment
+        pre_good_idx = backward_start - 1
+        if (
+            pre_good_idx >= seg_lo
+            and frames[pre_good_idx].state not in ("occluded", "bridged", "untracked_disabled")
+        ):
+            last_confident_bbox: tuple[float, float, float, float] | None = frames[pre_good_idx].bbox
+            last_confident_pts: float | None = float(frames[pre_good_idx].pts)
+            last_confident_center: tuple[float, float] = frames[pre_good_idx].raw_center
+        else:
+            last_confident_bbox = bank.samples[0].bbox if bank.samples else None
+            last_confident_pts = None
+            last_confident_center = (
+                _tracking_anchor(last_confident_bbox)
+                if last_confident_bbox is not None
+                else frames[idx].raw_center
+            )
+
+        if forward_end >= idx:
+            uses_cuda_fwd = (
+                str(getattr(self.detector, "device", "cpu")) != "cpu"
+                or str(getattr(self.reid, "device", "cpu")) != "cpu"
+            )
+            eff_fp16_fwd = bool(
+                getattr(self.detector, "use_fp16", False)
+                and getattr(self.reid, "use_fp16", False)
+            )
+            batch_size, _ = _resolve_effective_batch_size(
+                cfg.batch_size,
+                use_fp16=eff_fp16_fwd,
+                vram_gb=get_cuda_vram_gb() if uses_cuda_fwd else None,
+            )
+            effective_hw_decode = bool(cfg.use_hw_decode and safe_cuda_available()[0])
+            eff_proxy_dim_fwd, _ = _resolve_adaptive_proxy_max_dim(cfg, bank, src_w, src_h)
+            outfit_sep_fwd, deep_w_fwd, color_w_fwd = _compute_outfit_separability(bank)
+            reid_weights_fwd = (deep_w_fwd, color_w_fwd)
+            total_fwd = max(1, forward_end - idx + 1)
+            done_fwd = 0
+            timing = TrackingTiming()
+
+            tracklet_mgr = _TrackletManager(max_age_sec=1.5)
+            state_machine_fwd = _TrackingStateMachine()
+            state_machine_fwd.mode = "REACQUIRE"
+
+            # Seed the excluded person's tracklet and permanently ban it in this re-track run
+            wrong_area = max(
+                1.0,
+                (wrong_bbox_full[2] - wrong_bbox_full[0]) * (wrong_bbox_full[3] - wrong_bbox_full[1]),
+            )
+            ban_tids = tracklet_mgr.update(
+                [PersonDetection(det_id=0, bbox=wrong_bbox_full, confidence=1.0, area=wrong_area)],
+                frames[idx].pts,
+                src_w,
+                src_h,
+                body_feats=[excl_body_feat] if excl_body_feat is not None else None,
+            )
+            ban_tr = tracklet_mgr.tracklets[ban_tids[0]]
+            ban_tr.is_impostor_confirmed = True
+            ban_tr.is_target_confirmed = False
+            ban_tr.user_excluded = True
+            ban_tr.impostor_hits = 99
+
+            active_target_tid: int | None = None
+            has_causal_lock = False
+            geom_baseline = _TargetGeometryBaseline()
+            geom_baseline.seed_from_boxes([s.bbox for s in bank.samples], src_w, src_h)
+            geom_baseline.seed_from_face_boxes(
+                [getattr(s, "face_bbox", None) for s in bank.samples], src_w, src_h
+            )
+            frames_since_face = max(0, int(cfg.face_check_interval))
+            online_body_gallery: deque[BodyFeature] = deque(
+                maxlen=max(1, int(cfg.online_appearance_maxlen))
+            )
+            online_update_counter = 0
+
+            def _flush_excl_batch(batch_items: list[object]) -> bool:
+                nonlocal active_target_tid, last_confident_bbox, last_confident_pts
+                nonlocal last_confident_center, has_causal_lock, frames_since_face, online_update_counter, done_fwd
+                nonlocal early_stop_pts, conv_orig_ptr, conv_start_pts, conv_steps, conv_had_face_or_manual
+                if not batch_items:
+                    return False
+
+                det_positions: list[int] = []
+                proxy_bgrs: list[np.ndarray] = []
+                for pos, fdata in enumerate(batch_items):
+                    if fdata.bgr is not None:  # type: ignore[attr-defined]
+                        det_positions.append(pos)
+                        proxy_bgrs.append(fdata.bgr)  # type: ignore[attr-defined]
+
+                batch_dets: list[list[PersonDetection]] = []
+                batch_body_feats: list[list[BodyFeature]] = []
+                if proxy_bgrs:
+                    if hasattr(self.detector, "detect_batch"):
+                        batch_dets = self.detector.detect_batch(
+                            proxy_bgrs, conf=cfg.yolo_conf, scale_to=None
+                        )
+                    else:
+                        batch_dets = [
+                            self.detector.detect(pb, conf=cfg.yolo_conf, scale_to=None)
+                            for pb in proxy_bgrs
+                        ]
+                    boxes_per_frame = [[d.bbox for d in dets] for dets in batch_dets]
+                    if hasattr(self.reid, "extract_batch"):
+                        batch_body_feats = self.reid.extract_batch(proxy_bgrs, boxes_per_frame)
+                    else:
+                        batch_body_feats = [
+                            self.reid.extract(pb, boxes)
+                            for pb, boxes in zip(proxy_bgrs, boxes_per_frame)
+                        ]
+
+                det_lookup = {pos: det_idx for det_idx, pos in enumerate(det_positions)}
+
+                for pos, fdata in enumerate(batch_items):
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise InterruptedError("Exclude re-track cancelled by user")
+
+                    pts_val = float(fdata.pts)  # type: ignore[attr-defined]
+                    if pos not in det_lookup:
+                        fwd_frames.append(
+                            TrackFrame(
+                                frame_index=len(fwd_frames),
+                                pts=pts_val,
+                                raw_center=last_confident_center,
+                                smoothed_center=last_confident_center,
+                                bbox=None,
+                                state="pending_interp",
+                                confidence=0.0,
+                                face_similarity=0.0,
+                                body_similarity=0.0,
+                            )
+                        )
+                        fwd_detect_flags.append(False)
+                        fwd_occ_reasons.append("")
+                    else:
+                        d_idx = det_lookup[pos]
+                        proxy_bgr = proxy_bgrs[d_idx]
+                        proxy_dets = batch_dets[d_idx]
+                        body_feats = batch_body_feats[d_idx]
+
+                        valid_pairs = [
+                            (d, bf)
+                            for d, bf in zip(proxy_dets, body_feats)
+                            if _is_finite_box(d.bbox)
+                            and math.isfinite(float(d.confidence))
+                            and math.isfinite(float(d.area))
+                        ]
+                        if len(valid_pairs) != len(proxy_dets):
+                            proxy_dets = [p[0] for p in valid_pairs]
+                            body_feats = [p[1] for p in valid_pairs]
+
+                        ph, pw = proxy_bgr.shape[:2]
+                        sx = src_w / float(max(1, pw))
+                        sy = src_h / float(max(1, ph))
+                        full_dets = [
+                            PersonDetection(
+                                det_id=d.det_id,
+                                bbox=(d.bbox[0] * sx, d.bbox[1] * sy, d.bbox[2] * sx, d.bbox[3] * sy),
+                                confidence=d.confidence,
+                                area=d.area * sx * sy,
+                            )
+                            for d in proxy_dets
+                        ]
+
+                        det_tids = tracklet_mgr.update(
+                            full_dets, pts_val, src_w, src_h, body_feats=body_feats
+                        )
+                        # On the first couple frames near exclusion anchor, ensure any box overlapping
+                        # wrong_bbox_full stays user_excluded even if tracker had a small shift
+                        if abs(pts_val - frames[idx].pts) <= 0.25:
+                            for fdet_c, tid_c in zip(full_dets, det_tids):
+                                if _bbox_iou(fdet_c.bbox, wrong_bbox_full) >= 0.45:
+                                    tracklet_mgr.tracklets[tid_c].user_excluded = True
+                                    tracklet_mgr.tracklets[tid_c].is_impostor_confirmed = True
+                                    tracklet_mgr.tracklets[tid_c].is_target_confirmed = False
+
+                        face_runs_before = timing.face_frames_run
+                        force_face = True if active_target_tid is None else self._should_force_face_check(
+                            frames_since_face,
+                            pts_val,
+                            state_machine_fwd,
+                            tracklet_mgr.tracklets,
+                            active_target_tid,
+                        )
+                        best_idx, score, face_sim, body_sim, status, face_box_full = (
+                            self._score_candidates(
+                                proxy_bgr=proxy_bgr,
+                                proxy_dets=proxy_dets,
+                                full_dets=full_dets,
+                                det_tids=det_tids,
+                                tracklets=tracklet_mgr.tracklets,
+                                active_target_tid=active_target_tid,
+                                identity_bank=bank,
+                                last_confident_bbox=last_confident_bbox,
+                                last_confident_pts=last_confident_pts,
+                                current_pts=pts_val,
+                                src_w=src_w,
+                                src_h=src_h,
+                                body_feats=body_feats,
+                                force_face_check=force_face,
+                                timing=timing,
+                                online_body_gallery=online_body_gallery,
+                                geom_baseline=geom_baseline,
+                                has_causal_lock=has_causal_lock,
+                                state_machine=state_machine_fwd,
+                                reid_weights=reid_weights_fwd,
+                                outfit_separability=outfit_sep_fwd,
+                                session_exclusions=session_exclusions,
+                                exclusion_anchor_pts=frames[idx].pts,
+                            )
+                        )
+                        if timing.face_frames_run > face_runs_before:
+                            if face_sim == 0.0:
+                                frames_since_face = max(0, int(cfg.face_check_interval) - 3)
+                            else:
+                                frames_since_face = 0
+                        else:
+                            frames_since_face += 1
+
+                        if best_idx is not None:
+                            prev_conf_bbox = last_confident_bbox
+                            chosen_box = full_dets[best_idx].bbox
+                            active_target_tid = det_tids[best_idx]
+                            verified_face_box = (
+                                (
+                                    float(face_box_full[0]),
+                                    float(face_box_full[1]),
+                                    float(face_box_full[2]),
+                                    float(face_box_full[3]),
+                                )
+                                if (
+                                    status == "locked_face"
+                                    and face_box_full is not None
+                                    and _is_finite_box(face_box_full)
+                                )
+                                else None
+                            )
+                            raw_center = _tracking_anchor(chosen_box, verified_face_box or face_box_full)
+                            last_confident_bbox = chosen_box
+                            last_confident_pts = pts_val
+                            last_confident_center = raw_center
+                            has_causal_lock = True
+                            state_machine_fwd.on_locked(
+                                current_pts=pts_val,
+                                chosen_idx=best_idx,
+                                full_dets=full_dets,
+                                det_tids=det_tids,
+                                tracklets=tracklet_mgr.tracklets,
+                                face_locked_clean=(status == "locked_face" and face_sim >= cfg.face_lock_threshold),
+                                post_verify_sec=cfg.post_crossing_verify_sec,
+                            )
+                            gallery_frozen_fwd = state_machine_fwd.is_gallery_frozen(pts_val)
+                            if not gallery_frozen_fwd:
+                                geom_baseline.update(chosen_box)
+                                if (
+                                    status == "locked_face"
+                                    and face_box_full is not None
+                                    and face_sim >= cfg.face_lock_threshold
+                                ):
+                                    geom_baseline.update_face(face_box_full, src_w, src_h)
+
+                            active_tr_now = tracklet_mgr.tracklets.get(active_target_tid)
+                            if (
+                                (not gallery_frozen_fwd)
+                                and bank.face_embeddings
+                                and active_tr_now is not None
+                                and active_tr_now.is_target_confirmed
+                                and not active_tr_now.is_impostor_confirmed
+                            ):
+                                isolated_now = not any(
+                                    j != best_idx and _bbox_iou(chosen_box, full_dets[j].bbox) > 0.08
+                                    for j in range(len(full_dets))
+                                )
+                                if isolated_now:
+                                    prev_iou = (
+                                        _bbox_iou(chosen_box, prev_conf_bbox)
+                                        if prev_conf_bbox is not None
+                                        else 0.0
+                                    )
+                                    clean_lock = status == "locked_face" or (
+                                        status == "locked_body" and body_sim >= 0.72 and prev_iou >= 0.50
+                                    )
+                                    if clean_lock:
+                                        online_update_counter += 1
+                                        interval = max(1, int(cfg.online_appearance_update_interval))
+                                        if not online_body_gallery or (
+                                            online_update_counter % interval == 0
+                                        ):
+                                            online_body_gallery.append(body_feats[best_idx])
+
+                            fwd_frames.append(
+                                TrackFrame(
+                                    frame_index=len(fwd_frames),
+                                    pts=pts_val,
+                                    raw_center=raw_center,
+                                    smoothed_center=raw_center,
+                                    bbox=chosen_box,
+                                    state=status,
+                                    confidence=score,
+                                    face_similarity=face_sim,
+                                    body_similarity=body_sim,
+                                    face_bbox=verified_face_box,
+                                )
+                            )
+                            fwd_occ_reasons.append("")
+
+                            if use_smart_converge and orig_downstream and pts_val >= min_conv_pts:
+                                n_orig = len(orig_downstream)
+                                while (
+                                    conv_orig_ptr + 1 < n_orig
+                                    and abs(orig_downstream[conv_orig_ptr + 1][0] - pts_val)
+                                    <= abs(orig_downstream[conv_orig_ptr][0] - pts_val)
+                                ):
+                                    conv_orig_ptr += 1
+                                o_pts, o_state, o_bbox, o_fsim, o_bsim = orig_downstream[conv_orig_ptr]
+                                o_healthy = bool(
+                                    o_state in ("locked_face", "locked_body", "interpolated", "locked_manual")
+                                    and o_bbox is not None
+                                    and abs(o_pts - pts_val) <= max(0.15, 2.5 / fps)
+                                )
+                                tr_clean = bool(
+                                    active_tr_now is not None
+                                    and active_tr_now.is_target_confirmed
+                                    and not active_tr_now.is_impostor_confirmed
+                                    and active_tr_now.consecutive_impostor_hits == 0
+                                    and not state_machine_fwd.is_post_crossing_verify_active(pts_val)
+                                )
+                                spatial_ok = bool(
+                                    o_healthy
+                                    and o_bbox is not None
+                                    and _bbox_iou(chosen_box, o_bbox) >= float(converge_iou_threshold)
+                                )
+                                face_or_manual_ok = bool(
+                                    o_state == "locked_manual"
+                                    or (status == "locked_face" and face_sim >= cfg.face_lock_threshold)
+                                    or (o_state == "locked_face" and o_fsim >= cfg.face_lock_threshold)
+                                )
+                                body_only_ok = bool(
+                                    body_sim >= cfg.body_lock_threshold
+                                    and o_bsim >= (cfg.body_lock_threshold - 0.02)
+                                )
+                                if spatial_ok and tr_clean and (face_or_manual_ok or body_only_ok):
+                                    if conv_start_pts is None:
+                                        conv_start_pts = pts_val
+                                        conv_steps = 1
+                                        conv_had_face_or_manual = face_or_manual_ok
+                                    else:
+                                        conv_steps += 1
+                                        if face_or_manual_ok:
+                                            conv_had_face_or_manual = True
+                                    held_sec = pts_val - conv_start_pts
+                                    req_hold = (
+                                        float(converge_hold_sec)
+                                        if conv_had_face_or_manual
+                                        else (float(converge_hold_sec) + 0.4)
+                                    )
+                                    req_steps = 4 if conv_had_face_or_manual else 6
+                                    if held_sec >= req_hold and conv_steps >= req_steps:
+                                        early_stop_pts = pts_val
+                                        fwd_detect_flags.append(True)
+                                        done_fwd += 1
+                                        if progress_callback is not None:
+                                            progress_callback(total_fwd, total_fwd)
+                                        return True
+                                else:
+                                    conv_start_pts = None
+                                    conv_steps = 0
+                                    conv_had_face_or_manual = False
+                        else:
+                            if use_smart_converge:
+                                conv_start_pts = None
+                                conv_steps = 0
+                                conv_had_face_or_manual = False
+                            act_tr_lost_e = (
+                                tracklet_mgr.tracklets.get(active_target_tid)
+                                if active_target_tid is not None
+                                else None
+                            )
+                            state_machine_fwd.on_lost(
+                                current_pts=pts_val,
+                                last_confident_bbox=last_confident_bbox,
+                                active_tr=act_tr_lost_e,
+                                coast_max_sec=cfg.coast_max_sec,
+                                reason=status,
+                            )
+                            fwd_frames.append(
+                                TrackFrame(
+                                    frame_index=len(fwd_frames),
+                                    pts=pts_val,
+                                    raw_center=last_confident_center,
+                                    smoothed_center=last_confident_center,
+                                    bbox=None,
+                                    state="occluded",
+                                    confidence=score,
+                                    face_similarity=face_sim,
+                                    body_similarity=body_sim,
+                                )
+                            )
+                            fwd_occ_reasons.append(
+                                "user_excluded" if status == "impostor_veto" else status
+                            )
+                        fwd_detect_flags.append(True)
+
+                    done_fwd += 1
+                    if progress_callback is not None:
+                        progress_callback(min(done_fwd, total_fwd), total_fwd)
+                return False
+
+            start_t = float(frames[idx].pts)
+            end_t = float(frames[forward_end].pts) + 0.5 / fps
+            with FFmpegProxyReader(
+                video_path,
+                proxy_max_dim=eff_proxy_dim_fwd,
+                decode_stride=stride,
+                start_time=start_t,
+                end_time=end_t,
+                use_hw_decode=effective_hw_decode,
+            ) as reader:
+                frame_iter = reader.iter_frames(verbose=cfg.verbose)
+                batch_items: list[object] = []
+                batch_detect_cnt = 0
+                stopped_early = False
+
+                while True:
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise InterruptedError("Exclude re-track cancelled by user")
+                    try:
+                        fdata = next(frame_iter)
+                    except StopIteration:
+                        break
+                    batch_items.append(fdata)
+                    if fdata.bgr is not None:
+                        batch_detect_cnt += 1
+                        if batch_detect_cnt >= batch_size:
+                            if _flush_excl_batch(batch_items):
+                                stopped_early = True
+                                batch_items.clear()
+                                break
+                            batch_items.clear()
+                            batch_detect_cnt = 0
+                if batch_items and not stopped_early:
+                    _flush_excl_batch(batch_items)
+                    batch_items.clear()
+
+            if fwd_frames:
+                self._interpolate_strided_frames(fwd_frames, fwd_detect_flags, fwd_occ_reasons)
+                fwd_warnings = self._bridge_occlusions(fwd_frames, fwd_occ_reasons, src_w=float(src_w))
+
+        orig_forward_end = forward_end
+        if early_stop_pts is not None and forward_end > idx:
+            lo_e, hi_e = idx + 1, forward_end
+            while lo_e < hi_e:
+                mid_e = (lo_e + hi_e) // 2
+                if frames[mid_e].pts < early_stop_pts:
+                    lo_e = mid_e + 1
+                else:
+                    hi_e = mid_e
+            if lo_e > (idx + 1) and abs(frames[lo_e - 1].pts - early_stop_pts) <= abs(
+                frames[lo_e].pts - early_stop_pts
+            ):
+                lo_e -= 1
+            forward_end = max(idx + 1, min(orig_forward_end, lo_e))
+            tracked_sec = max(0.0, float(frames[forward_end].pts) - float(frames[idx].pts))
+            saved_sec = max(0.0, float(frames[orig_forward_end].pts) - float(frames[forward_end].pts))
+            self.last_relock_summary = {
+                "mode": str(mode),
+                "early_stopped": True,
+                "converge_pts": float(frames[forward_end].pts),
+                "tracked_sec": tracked_sec,
+                "saved_sec": saved_sec,
+                "action": "exclude",
+            }
+        else:
+            self.last_relock_summary = {
+                "mode": str(mode),
+                "early_stopped": False,
+                "converge_pts": None,
+                "tracked_sec": max(0.0, float(frames[forward_end].pts) - float(frames[idx].pts)),
+                "saved_sec": 0.0,
+                "action": "exclude",
+            }
+
+        # 5) Write back [idx .. forward_end] from fwd_frames (including idx itself — never keep wrong lock!)
+        if fwd_frames:
+            m = 0
+            n_fwd = len(fwd_frames)
+            for k in range(idx, forward_end + 1):
+                target_pts = frames[k].pts
+                while (
+                    m + 1 < n_fwd
+                    and abs(fwd_frames[m + 1].pts - target_pts)
+                    <= abs(fwd_frames[m].pts - target_pts)
+                ):
+                    m += 1
+                mf = fwd_frames[m]
+                frames[k].raw_center = mf.raw_center
+                frames[k].bbox = None if mf.state in ("occluded", "bridged") else mf.bbox
+                frames[k].state = mf.state
+                frames[k].confidence = mf.confidence
+                frames[k].face_similarity = mf.face_similarity
+                frames[k].body_similarity = mf.body_similarity
+                frames[k].face_bbox = mf.face_bbox
+
+        # 6) Smoothly bridge backward wrong-lock gap [backward_start .. first healthy reacquired frame]
+        first_good_right: int | None = None
+        for k in range(idx, forward_end + 1):
+            if frames[k].state not in ("occluded", "bridged", "untracked_disabled"):
+                first_good_right = k
+                break
+        if backward_start < idx:
+            left_idx = backward_start - 1
+            has_left_good = (
+                left_idx >= seg_lo
+                and frames[left_idx].state not in ("occluded", "bridged", "untracked_disabled")
+            )
+            right_idx = first_good_right
+            if has_left_good and right_idx is not None:
+                p0 = frames[left_idx].raw_center
+                p1 = frames[right_idx].raw_center
+                t0 = frames[left_idx].pts
+                span = max(1e-6, frames[right_idx].pts - t0)
+                for k in range(backward_start, right_idx):
+                    if frames[k].state == "locked_manual":
+                        continue
+                    u = max(0.0, min(1.0, (frames[k].pts - t0) / span))
+                    s = u * u * (3.0 - 2.0 * u)
+                    frames[k].raw_center = (p0[0] + (p1[0] - p0[0]) * s, p0[1] + (p1[1] - p0[1]) * s)
+                    frames[k].state = "bridged"
+                    frames[k].bbox = None
+            elif has_left_good:
+                p0 = frames[left_idx].raw_center
+                for k in range(backward_start, idx):
+                    if frames[k].state == "locked_manual":
+                        continue
+                    frames[k].raw_center = p0
+                    frames[k].state = "bridged"
+                    frames[k].bbox = None
+            elif right_idx is not None:
+                p1 = frames[right_idx].raw_center
+                for k in range(backward_start, right_idx):
+                    if frames[k].state == "locked_manual":
+                        continue
+                    frames[k].raw_center = p1
+                    frames[k].state = "bridged"
+                    frames[k].bbox = None
+
+        # 7) Rebuild warnings for [backward_start .. forward_end]
+        rebuilt_warnings = [
+            w
+            for w in track_result.warnings
+            if w.end_frame < backward_start or w.start_frame > forward_end
+        ]
+
+        def _nearest_ex_idx(pts_query: float) -> int:
+            lo = idx
+            hi = forward_end
+            if lo >= hi:
+                return min(max(lo, 0), len(frames) - 1)
+            while lo < hi:
+                mid = (lo + hi) // 2
+                if frames[mid].pts < pts_query:
+                    lo = mid + 1
+                else:
+                    hi = mid
+            if lo > idx and abs(frames[lo - 1].pts - pts_query) <= abs(frames[lo].pts - pts_query):
+                return lo - 1
+            return lo
+
+        for fw in fwd_warnings:
+            g_start = _nearest_ex_idx(max(fw.start_pts, frames[idx].pts))
+            g_end = _nearest_ex_idx(fw.end_pts)
+            if g_end < g_start:
+                continue
+            sp = frames[g_start].pts
+            ep = frames[g_end].pts
+            wm_ex = WarningMarker(
+                start_frame=g_start,
+                end_frame=g_end,
+                start_pts=sp,
+                end_pts=ep,
+                duration=max(0.0, ep - sp),
+                reason=fw.reason,
+                min_confidence=fw.min_confidence,
+            )
+            wm_ex.severity = classify_warning_severity(wm_ex, frames=frames, src_w=float(src_w))
+            rebuilt_warnings.append(wm_ex)
+
+        rebuilt_warnings.sort(key=lambda w: (w.start_frame, w.end_frame))
+        track_result.warnings = rebuilt_warnings
+        recompute_smoothing(track_result)
+        return track_result, entry

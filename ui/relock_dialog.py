@@ -6,13 +6,14 @@ import math
 
 import cv2
 import numpy as np
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QColor, QFont, QImage, QMouseEvent, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
-    QComboBox,
+    QCheckBox,
     QDialog,
     QHBoxLayout,
     QLabel,
+    QMenu,
     QPushButton,
     QVBoxLayout,
     QWidget,
@@ -24,7 +25,9 @@ from ui.workers import SingleFrameDetectWorker
 
 
 class _ReLockCanvas(QWidget):
-    """Displays source frame + YOLO boxes and captures click-to-relock."""
+    """Displays source frame + YOLO boxes and captures click-to-relock or right-click exclude."""
+
+    exclude_box_requested = Signal(object)  # PersonDetection
 
     def __init__(
         self,
@@ -74,15 +77,25 @@ class _ReLockCanvas(QWidget):
         )
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
-        if event.button() != Qt.MouseButton.LeftButton:
-            return
         sx, sy = self.canvas_to_full_coords(event.position().x(), event.position().y())
-
         hits = [
             d
             for d in self.detections
             if d.bbox[0] <= sx <= d.bbox[2] and d.bbox[1] <= sy <= d.bbox[3]
         ]
+
+        if event.button() == Qt.MouseButton.RightButton:
+            if hits:
+                chosen = min(hits, key=lambda d: d.area)
+                menu = QMenu(self)
+                act_excl = menu.addAction(tr("relock.ctx_exclude_person", id=chosen.det_id))
+                if menu.exec(event.globalPosition().toPoint()) is act_excl:
+                    self.exclude_box_requested.emit(chosen)
+            return
+
+        if event.button() != Qt.MouseButton.LeftButton:
+            return
+
         if hits:
             chosen = min(hits, key=lambda d: d.area)
             self.selected_det = chosen
@@ -131,12 +144,18 @@ class ReLockDialog(QDialog):
         pts: float,
         detector: YOLOPersonDetector | None = None,
         src_full_size: tuple[int, int] | None = None,
+        current_tracked_bbox: tuple[float, float, float, float] | None = None,
+        exclusion_count: int = 0,
         parent=None,
     ) -> None:
         super().__init__(parent)
         self._frame_index = int(frame_index)
         self._pts = float(pts)
+        self._current_tracked_bbox = current_tracked_bbox
+        self._exclusion_count = max(0, int(exclusion_count))
         self._worker: SingleFrameDetectWorker | None = None
+        self.action: str = "relock"  # "relock" | "exclude" | "clear_exclusions"
+        self.excluded_bbox: tuple[float, float, float, float] | None = None
 
         root = QVBoxLayout(self)
         root.setContentsMargins(12, 12, 12, 12)
@@ -148,6 +167,7 @@ class ReLockDialog(QDialog):
         root.addWidget(self.lbl_info)
 
         self.canvas = _ReLockCanvas(frame_bgr, src_full_size=src_full_size)
+        self.canvas.exclude_box_requested.connect(self._on_exclude_box)
         root.addWidget(self.canvas, 0, Qt.AlignmentFlag.AlignCenter)
 
         bottom = QHBoxLayout()
@@ -155,12 +175,15 @@ class ReLockDialog(QDialog):
         self.lbl_status.setObjectName("MutedLabel")
         bottom.addWidget(self.lbl_status, 1)
 
-        self.lbl_mode = QLabel()
-        bottom.addWidget(self.lbl_mode)
-        self.combo_mode = QComboBox()
-        self.combo_mode.addItem("", "forward")
-        self.combo_mode.addItem("", "local_warning")
-        bottom.addWidget(self.combo_mode)
+        self.chk_force_forward = QCheckBox()
+        self.chk_force_forward.setChecked(False)
+        bottom.addWidget(self.chk_force_forward)
+
+        self.btn_clear_exclusions = QPushButton()
+        self.btn_clear_exclusions.setObjectName("GhostButton")
+        self.btn_clear_exclusions.clicked.connect(self._on_clear_exclusions)
+        self.btn_clear_exclusions.setVisible(self._exclusion_count > 0)
+        bottom.addWidget(self.btn_clear_exclusions)
 
         self.btn_cancel = QPushButton()
         self.btn_cancel.clicked.connect(self.reject)
@@ -193,19 +216,10 @@ class ReLockDialog(QDialog):
             tr("relock.window_title", frame=self._frame_index, pts=self._pts)
         )
         self.lbl_info.setText(tr("relock.info", frame=self._frame_index, pts=self._pts))
-        self.lbl_mode.setText(tr("relock.mode_label"))
-        self.lbl_mode.setToolTip(tip("relock.mode"))
-        self.combo_mode.setToolTip(tip("relock.mode"))
-        self.combo_mode.blockSignals(True)
-        mode_keys = {
-            "forward": "relock.mode_forward",
-            "local_warning": "relock.mode_local",
-        }
-        for i in range(self.combo_mode.count()):
-            data = str(self.combo_mode.itemData(i))
-            if data in mode_keys:
-                self.combo_mode.setItemText(i, tr(mode_keys[data]))
-        self.combo_mode.blockSignals(False)
+        self.chk_force_forward.setText(tr("relock.mode_forward"))
+        self.chk_force_forward.setToolTip(tip("relock.mode"))
+        self.btn_clear_exclusions.setText(tr("relock.clear_exclusions", n=self._exclusion_count))
+        self.btn_clear_exclusions.setToolTip(tip("relock.clear_exclusions"))
         self.btn_cancel.setText(tr("relock.cancel"))
         self.btn_apply.setText(tr("relock.apply"))
         self.btn_apply.setToolTip(tip("relock.apply"))
@@ -219,6 +233,17 @@ class ReLockDialog(QDialog):
         if self.canvas.manual_center is None:
             self.lbl_status.setText(tr("relock.click_first"))
             return
+        self.action = "relock"
+        self.accept()
+
+    def _on_exclude_box(self, det: object) -> None:
+        if isinstance(det, PersonDetection):
+            self.action = "exclude"
+            self.excluded_bbox = tuple(float(v) for v in det.bbox[:4])  # type: ignore[assignment]
+            self.accept()
+
+    def _on_clear_exclusions(self) -> None:
+        self.action = "clear_exclusions"
         self.accept()
 
     @property
@@ -231,7 +256,7 @@ class ReLockDialog(QDialog):
 
     @property
     def selected_mode(self) -> str:
-        return str(self.combo_mode.currentData() or "forward")
+        return "forward" if self.chk_force_forward.isChecked() else "smart_converge"
 
     @property
     def detections(self) -> list[PersonDetection]:

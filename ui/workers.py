@@ -30,7 +30,9 @@ from core.sampler import (
 )
 from core.tracker import (
     DualLockTracker,
+    ExcludedImpostorEntry,
     FaceEmbeddingExtractor,
+    SessionImpostorExclusions,
     TrackResult,
     TrackerConfig,
 )
@@ -418,7 +420,8 @@ class RelockTrackWorker(QThread):
         selected_center: tuple[float, float],
         selected_bbox: tuple[float, float, float, float] | None = None,
         frame_detections: Sequence[PersonDetection] | None = None,
-        mode: str = "forward",
+        mode: str = "smart_converge",
+        session_exclusions: SessionImpostorExclusions | None = None,
         detector: YOLOPersonDetector | None = None,
         reid_extractor: AppearanceReIDExtractor | None = None,
         face_extractor: FaceEmbeddingExtractor | None = None,
@@ -436,11 +439,13 @@ class RelockTrackWorker(QThread):
             tuple(float(v) for v in selected_bbox) if selected_bbox is not None else None  # type: ignore[assignment]
         )
         self.frame_detections = list(frame_detections) if frame_detections else None
-        self.mode = str(mode or "forward")
+        self.mode = str(mode or "smart_converge")
+        self.session_exclusions = session_exclusions
         self.detector = detector
         self.reid_extractor = reid_extractor
         self.face_extractor = face_extractor
         self.enable_face = bool(enable_face)
+        self.relock_summary: dict = {}
         self._cancel_event = threading.Event()
 
     def request_cancel(self) -> None:
@@ -510,13 +515,140 @@ class RelockTrackWorker(QThread):
                 mode=self.mode,
                 progress_callback=_on_prog,
                 cancel_event=self._cancel_event,
+                session_exclusions=self.session_exclusions,
             )
+            self.relock_summary = dict(getattr(tracker, "last_relock_summary", {}) or {})
             self.finished_ok.emit(updated_track, updated_bank)
         except InterruptedError:
             self.cancelled.emit()
         except Exception as exc:
             logger.exception(
                 "RelockTrackWorker failed for %s at frame %d",
+                self.video_path,
+                self.frame_index,
+            )
+            flush_app_logs()
+            self.failed.emit(str(exc))
+        finally:
+            release_cuda_cache()
+
+
+class ExcludeTrackWorker(QThread):
+    """Marks a wrongly locked person as 'Not Target / Excluded' and runs localized re-track."""
+
+    status = Signal(str)
+    progress = Signal(int, int, float, float)  # done, total, fps, eta_sec
+    finished_ok = Signal(object, object)  # TrackResult, ExcludedImpostorEntry | None
+    cancelled = Signal()
+    failed = Signal(str)
+
+    def __init__(
+        self,
+        video_path: str,
+        track_result: TrackResult,
+        identity_bank: IdentityBank | None,
+        session_exclusions: SessionImpostorExclusions,
+        frame_index: int,
+        frame_bgr: np.ndarray,
+        excluded_bbox: tuple[float, float, float, float] | None = None,
+        frame_detections: Sequence[PersonDetection] | None = None,
+        mode: str = "smart_converge",
+        detector: YOLOPersonDetector | None = None,
+        reid_extractor: AppearanceReIDExtractor | None = None,
+        face_extractor: FaceEmbeddingExtractor | None = None,
+        enable_face: bool = True,
+        parent=None,
+    ) -> None:
+        super().__init__(parent)
+        self.video_path = str(video_path)
+        self.track_result = track_result
+        self.identity_bank = identity_bank
+        self.session_exclusions = session_exclusions
+        self.frame_index = int(frame_index)
+        self.frame_bgr = frame_bgr
+        self.excluded_bbox = (
+            tuple(float(v) for v in excluded_bbox) if excluded_bbox is not None else None  # type: ignore[assignment]
+        )
+        self.frame_detections = list(frame_detections) if frame_detections else None
+        self.mode = str(mode or "smart_converge")
+        self.detector = detector
+        self.reid_extractor = reid_extractor
+        self.face_extractor = face_extractor
+        self.enable_face = bool(enable_face)
+        self.relock_summary: dict = {}
+        self._cancel_event = threading.Event()
+
+    def request_cancel(self) -> None:
+        self._cancel_event.set()
+
+    def run(self) -> None:
+        try:
+            cfg = self.track_result.config
+            reid = self.reid_extractor
+            if reid is None:
+                self.status.emit("Loading Appearance Re-ID model...")
+                reid = AppearanceReIDExtractor(device=cfg.device, use_fp16=cfg.use_fp16)
+            self.reid_extractor = reid
+
+            face_ext: FaceEmbeddingExtractor | None = None
+            if self.enable_face:
+                face_ext = self.face_extractor
+                if face_ext is None:
+                    self.status.emit("Loading InsightFace ArcFace model...")
+                    face_ext = FaceEmbeddingExtractor(
+                        device=cfg.face_device, verbose=cfg.verbose
+                    )
+                self.face_extractor = face_ext
+
+            det = self.detector or YOLOPersonDetector(
+                model_name=cfg.yolo_model,
+                conf=cfg.yolo_conf,
+                device=cfg.device,
+                use_fp16=cfg.use_fp16,
+            )
+            self.detector = det
+            tracker = DualLockTracker(
+                config=cfg,
+                detector=det,
+                reid_extractor=reid,
+                face_extractor=face_ext,
+                enable_face=self.enable_face,
+            )
+            self.status.emit("Excluding wrong person and re-acquiring target...")
+            t0 = time.perf_counter()
+            last_emit = t0
+
+            def _on_prog(done: int, total: int) -> None:
+                nonlocal last_emit
+                now = time.perf_counter()
+                if done < total and (now - last_emit) < 0.12:
+                    return
+                last_emit = now
+                elapsed = max(1e-6, now - t0)
+                fps = done / elapsed
+                eta = max(0, total - done) / max(1e-3, fps)
+                self.progress.emit(done, total, fps, eta)
+
+            updated_track, entry = tracker.exclude_and_retrack(
+                video_path=self.video_path,
+                track_result=self.track_result,
+                identity_bank=self.identity_bank,
+                session_exclusions=self.session_exclusions,
+                frame_index=self.frame_index,
+                frame_bgr=self.frame_bgr,
+                excluded_bbox=self.excluded_bbox,
+                frame_detections=self.frame_detections,
+                mode=self.mode,
+                progress_callback=_on_prog,
+                cancel_event=self._cancel_event,
+            )
+            self.relock_summary = dict(getattr(tracker, "last_relock_summary", {}) or {})
+            self.finished_ok.emit(updated_track, entry)
+        except InterruptedError:
+            self.cancelled.emit()
+        except Exception as exc:
+            logger.exception(
+                "ExcludeTrackWorker failed for %s at frame %d",
                 self.video_path,
                 self.frame_index,
             )

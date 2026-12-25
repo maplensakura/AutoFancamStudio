@@ -4,9 +4,13 @@ from __future__ import annotations
 
 import bisect
 import collections
+import ctypes
 import hashlib
+import logging
+import os
 import re
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -17,6 +21,8 @@ import numpy as np
 from .env_check import find_ffmpeg
 from .paths import get_preview_proxy_dir, subprocess_no_window_kwargs
 from .video_io import VideoFrameData, VideoMetadata, VideoReader, compute_proxy_size
+
+logger = logging.getLogger("autofancam.preview")
 
 # Bounded LRU cache of the fastest working decode backend per (path, proxy_w, proxy_h)
 # so resume/replay skips re-probing (e.g. 10-bit HEVC unsupported by scale_cuda).
@@ -220,10 +226,15 @@ def generate_preview_proxy(
     progress_callback: Callable[[int], None] | None = None,
     cancel_event: threading.Event | None = None,
     ffmpeg_path: str | None = None,
+    gop_size: int = 15,
 ) -> Path:
-    """Generate a lightweight 720p 8-bit H.264 video-only proxy for smooth real-time playback.
+    """Generate a lightweight 720p 8-bit short-GOP H.264 video-only proxy for fast playback & scrubbing.
 
-    Tries h264_nvenc first when prefer_nvenc=True and falls back cleanly to libx264.
+    Uses a 4-tier hardware-first ladder when prefer_nvenc=True:
+      1. cuda_gpu_scale_nvenc: end-to-end VRAM NVDEC -> scale_cuda -> h264_nvenc (rotation==0)
+      2. cuda_dec_nvenc: NVDEC -> CPU scale -> h264_nvenc (handles rotated phone clips)
+      3. cpu_dec_nvenc: CPU decode -> CPU scale -> h264_nvenc (handles 10-bit 4:2:2 / ProRes)
+      4. libx264: ultrafast CPU fallback with matching short GOP (-g 15 -bf 0)
     All subprocesses run with CREATE_NO_WINDOW on Windows.
     """
     ff = find_ffmpeg(ffmpeg_path)
@@ -235,9 +246,10 @@ def generate_preview_proxy(
         raise FileNotFoundError(f"Source video not found: {src}")
 
     pw, ph = compute_proxy_size(meta.width, meta.height, max(256, int(proxy_max_dim)))
+    gop = max(1, int(gop_size))
     if output_path is None:
         digest = hashlib.sha1(
-            f"{src.resolve()}|{time.time_ns()}|{pw}x{ph}".encode("utf-8", errors="ignore")
+            f"{src.resolve()}|{time.time_ns()}|{pw}x{ph}|g{gop}".encode("utf-8", errors="ignore")
         ).hexdigest()[:8]
         out_path = get_preview_proxy_dir() / f"proxy_{_sanitize_proxy_stem(src.stem)}_{digest}.mp4"
     else:
@@ -245,31 +257,56 @@ def generate_preview_proxy(
     out_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_out = out_path.with_suffix(".tmp.mp4")
 
-    candidates: list[tuple[str, list[str]]] = []
+    # (tier_name, input_args, vf_expr, enc_args)
+    candidates: list[tuple[str, list[str], str, list[str]]] = []
     if prefer_nvenc:
+        nvenc_base = [
+            "-c:v", "h264_nvenc",
+            "-preset", "p1",
+            "-tune", "ll",
+            "-rc", "constqp",
+            "-qp", "24",
+            "-g", str(gop),
+            "-bf", "0",
+        ]
+        hw_dec_ok = bool(meta.supports_cuda_hwdecode())
+        rot = int(getattr(meta, "rotation", 0) or 0)
+        if hw_dec_ok and rot == 0:
+            candidates.append(
+                (
+                    "cuda_gpu_scale_nvenc",
+                    ["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"],
+                    f"scale_cuda={pw}:{ph}:format=nv12,setpts=PTS-STARTPTS",
+                    nvenc_base,
+                )
+            )
+        if hw_dec_ok:
+            candidates.append(
+                (
+                    "cuda_dec_nvenc",
+                    ["-hwaccel", "cuda"],
+                    f"scale={pw}:{ph}:flags=fast_bilinear,setpts=PTS-STARTPTS",
+                    [*nvenc_base, "-pix_fmt", "yuv420p"],
+                )
+            )
         candidates.append(
             (
-                "h264_nvenc",
-                [
-                    "-c:v", "h264_nvenc",
-                    "-preset", "p1",
-                    "-tune", "ll",
-                    "-rc", "constqp",
-                    "-qp", "24",
-                    "-g", "30",
-                    "-bf", "0",
-                    "-pix_fmt", "yuv420p",
-                ],
+                "cpu_dec_nvenc",
+                [],
+                f"scale={pw}:{ph}:flags=fast_bilinear,setpts=PTS-STARTPTS",
+                [*nvenc_base, "-pix_fmt", "yuv420p"],
             )
         )
     candidates.append(
         (
             "libx264",
+            [],
+            f"scale={pw}:{ph}:flags=fast_bilinear,setpts=PTS-STARTPTS",
             [
                 "-c:v", "libx264",
                 "-preset", "ultrafast",
                 "-crf", "23",
-                "-g", "30",
+                "-g", str(gop),
                 "-bf", "0",
                 "-pix_fmt", "yuv420p",
             ],
@@ -279,22 +316,24 @@ def generate_preview_proxy(
     duration = max(0.1, float(meta.duration or 0.0))
     last_err = ""
 
-    for enc_name, enc_args in candidates:
+    for tier_name, input_args, vf_expr, enc_args in candidates:
         if cancel_event is not None and cancel_event.is_set():
             cleanup_preview_proxy(tmp_out)
             raise InterruptedError("Preview proxy generation cancelled.")
 
         cleanup_preview_proxy(tmp_out)
+        t_tier0 = time.perf_counter()
         cmd = [
             ff,
             "-y",
             "-hide_banner",
             "-loglevel",
             "error",
+            *input_args,
             "-i",
             str(src),
             "-vf",
-            f"scale={pw}:{ph}:flags=fast_bilinear,setpts=PTS-STARTPTS",
+            vf_expr,
             "-fps_mode",
             "passthrough",
             "-an",
@@ -321,7 +360,7 @@ def generate_preview_proxy(
                 **subprocess_no_window_kwargs(),
             )
         except Exception as exc:
-            last_err = f"{enc_name}: {exc}"
+            last_err = f"{tier_name}: {exc}"
             continue
 
         stderr_chunks: list[str] = []
@@ -382,7 +421,7 @@ def generate_preview_proxy(
         except Exception as exc:
             _terminate_proc(proc, wait_timeout=0.5)
             rc = -1
-            last_err = f"{enc_name}: {exc}"
+            last_err = f"{tier_name}: {exc}"
         finally:
             done_evt.set()
             if proc.stdout is not None:
@@ -400,15 +439,400 @@ def generate_preview_proxy(
 
         if rc == 0 and tmp_out.is_file() and tmp_out.stat().st_size > 0:
             tmp_out.replace(out_path)
+            elapsed = time.perf_counter() - t_tier0
+            logger.info(
+                "[PreviewProxy] Generated %s (%dx%d, g=%d, bf=0, tier=%s) in %.2fs",
+                out_path.name,
+                pw,
+                ph,
+                gop,
+                tier_name,
+                elapsed,
+            )
             if progress_callback is not None:
                 progress_callback(100)
             return out_path
 
         err_txt = "".join(stderr_chunks).strip()
-        last_err = f"{enc_name} exited with code {rc}: {err_txt[-400:]}"
+        last_err = f"{tier_name} exited with code {rc}: {err_txt[-400:]}"
+        logger.warning("[PreviewProxy] Tier %s failed, falling back: %s", tier_name, err_txt[-200:])
         cleanup_preview_proxy(tmp_out)
 
     raise RuntimeError(f"Failed to generate preview proxy: {last_err}")
+
+
+# =============================================================================
+# RAM-Adaptive Byte-Budgeted Frame LRU Cache & Async Coalescing Frame Scrubber
+# =============================================================================
+
+
+class _MEMORYSTATUSEX(ctypes.Structure):
+    _fields_ = [
+        ("dwLength", ctypes.c_ulong),
+        ("dwMemoryLoad", ctypes.c_ulong),
+        ("ullTotalPhys", ctypes.c_ulonglong),
+        ("ullAvailPhys", ctypes.c_ulonglong),
+        ("ullTotalPageFile", ctypes.c_ulonglong),
+        ("ullAvailPageFile", ctypes.c_ulonglong),
+        ("ullTotalVirtual", ctypes.c_ulonglong),
+        ("ullAvailVirtual", ctypes.c_ulonglong),
+        ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+    ]
+
+
+def detect_system_ram_bytes() -> int:
+    """Return total physical system RAM in bytes (defaults to 16 GiB on failure)."""
+    try:
+        if sys.platform == "win32":
+            stat = _MEMORYSTATUSEX()
+            stat.dwLength = ctypes.sizeof(_MEMORYSTATUSEX)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):  # type: ignore[attr-defined]
+                if stat.ullTotalPhys > 0:
+                    return int(stat.ullTotalPhys)
+        elif hasattr(os, "sysconf"):
+            pages = os.sysconf("SC_PHYS_PAGES")
+            page_size = os.sysconf("SC_PAGE_SIZE")
+            if pages > 0 and page_size > 0:
+                return int(pages * page_size)
+    except Exception:
+        pass
+    return 16 * (1024 ** 3)
+
+
+def compute_adaptive_frame_cache_bytes(total_ram_bytes: int | None = None) -> int:
+    """Choose a safe preview frame cache byte budget based on total physical RAM."""
+    ram = detect_system_ram_bytes() if total_ram_bytes is None else int(total_ram_bytes)
+    gib = 1024 ** 3
+    if ram >= 24 * gib:
+        return 1024 * 1024 * 1024  # 1024 MB (32 GB+ systems)
+    if ram >= 12 * gib:
+        return 512 * 1024 * 1024  # 512 MB (16 GB systems)
+    return 256 * 1024 * 1024  # 256 MB (8 GB systems)
+
+
+class FrameLRUCache:
+    """Thread-safe byte-budgeted LRU cache for decoded preview frames."""
+
+    def __init__(self, max_bytes: int | None = None) -> None:
+        self._max_bytes = max(
+            16 * 1024 * 1024,
+            int(compute_adaptive_frame_cache_bytes() if max_bytes is None else max_bytes),
+        )
+        self._data: collections.OrderedDict[tuple[int, bool], tuple[float, np.ndarray]] = (
+            collections.OrderedDict()
+        )
+        self._used_bytes: int = 0
+        self._lock = threading.Lock()
+
+    @property
+    def max_bytes(self) -> int:
+        return self._max_bytes
+
+    @property
+    def used_bytes(self) -> int:
+        with self._lock:
+            return self._used_bytes
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._data)
+
+    def __contains__(self, key: object) -> bool:
+        with self._lock:
+            if isinstance(key, int):
+                return (key, False) in self._data
+            return key in self._data
+
+    def get(self, frame_idx: int, high_res: bool = False) -> tuple[float, np.ndarray] | None:
+        key = (int(frame_idx), bool(high_res))
+        with self._lock:
+            val = self._data.get(key)
+            if val is not None:
+                self._data.move_to_end(key)
+            return val
+
+    def put(
+        self,
+        frame_idx: int,
+        pts: float,
+        bgr: np.ndarray,
+        high_res: bool = False,
+    ) -> None:
+        key = (int(frame_idx), bool(high_res))
+        nbytes = int(bgr.nbytes)
+        with self._lock:
+            old = self._data.pop(key, None)
+            if old is not None:
+                self._used_bytes = max(0, self._used_bytes - int(old[1].nbytes))
+            self._data[key] = (float(pts), bgr)
+            self._used_bytes += nbytes
+            while self._used_bytes > self._max_bytes and len(self._data) > 1:
+                _, evicted = self._data.popitem(last=False)
+                self._used_bytes = max(0, self._used_bytes - int(evicted[1].nbytes))
+
+    def clear(self, only_normal: bool = False) -> None:
+        with self._lock:
+            if not only_normal:
+                self._data.clear()
+                self._used_bytes = 0
+                return
+            keep: collections.OrderedDict[tuple[int, bool], tuple[float, np.ndarray]] = (
+                collections.OrderedDict()
+            )
+            used = 0
+            for k, v in self._data.items():
+                if k[1]:
+                    keep[k] = v
+                    used += int(v[1].nbytes)
+            self._data = keep
+            self._used_bytes = used
+
+
+class AsyncFrameScrubber:
+    """Single-worker async frame decoder with latest-request coalescing and proxy awareness.
+
+    Keeps PyAV VideoReader instances strictly owned by one background thread so scrubbing
+    never blocks the Qt UI thread. While scrubbing rapidly, obsolete intermediate seek
+    requests are discarded and only the latest target frame is decoded.
+    """
+
+    def __init__(
+        self,
+        on_frame_ready: Callable[[int, int, float, np.ndarray, bool], None],
+        normal_max_dim: int = 1280,
+        hires_max_dim: int = 1920,
+    ) -> None:
+        self._on_frame_ready = on_frame_ready
+        self._normal_max_dim = max(128, int(normal_max_dim))
+        self._hires_max_dim = max(256, int(hires_max_dim))
+
+        self._cond = threading.Condition()
+        self._stop = False
+        self._generation = 0
+        self._config_ver = 0
+        self._force_reopen = False
+        self._source_path: str | None = None
+        self._proxy_path: str | None = None
+        self._proxy_enabled: bool = False
+        self._source_start_offset: float = 0.0
+        # (generation, frame_idx, target_pts, high_res)
+        self._pending: tuple[int, int, float, bool] | None = None
+
+        self.decode_count: int = 0
+        self.coalesced_count: int = 0
+        self.last_used_proxy: bool = False
+
+        self._thread = threading.Thread(target=self._worker_loop, daemon=True)
+        self._thread.start()
+
+    @property
+    def is_alive(self) -> bool:
+        return self._thread.is_alive()
+
+    @property
+    def generation(self) -> int:
+        with self._cond:
+            return self._generation
+
+    def configure(
+        self,
+        source_path: str | None,
+        proxy_path: str | None = None,
+        proxy_enabled: bool = False,
+        source_start_offset: float = 0.0,
+    ) -> int:
+        with self._cond:
+            self._source_path = str(source_path) if source_path else None
+            self._proxy_path = str(proxy_path) if proxy_path else None
+            self._proxy_enabled = bool(proxy_enabled and self._proxy_path)
+            self._source_start_offset = float(source_start_offset or 0.0)
+            self._pending = None
+            self._force_reopen = True
+            self._generation += 1
+            self._config_ver += 1
+            self._cond.notify_all()
+            return self._generation
+
+    def set_proxy(
+        self,
+        proxy_path: str | None,
+        enabled: bool,
+        source_start_offset: float = 0.0,
+    ) -> int:
+        with self._cond:
+            self._proxy_path = str(proxy_path) if proxy_path else None
+            self._proxy_enabled = bool(enabled and self._proxy_path)
+            self._source_start_offset = float(source_start_offset or 0.0)
+            self._pending = None
+            self._force_reopen = True
+            self._generation += 1
+            self._config_ver += 1
+            self._cond.notify_all()
+            return self._generation
+
+    def cancel_pending(self) -> int:
+        with self._cond:
+            self._pending = None
+            self._generation += 1
+            self._cond.notify_all()
+            return self._generation
+
+    def request(self, frame_idx: int, target_pts: float, high_res: bool = False) -> int:
+        """Queue a non-blocking frame decode, coalescing any unstarted older request."""
+        with self._cond:
+            if self._stop or not self._source_path:
+                return self._generation
+            if self._pending is not None:
+                self.coalesced_count += 1
+            gen = self._generation
+            self._pending = (gen, int(frame_idx), max(0.0, float(target_pts)), bool(high_res))
+            self._cond.notify()
+            return gen
+
+    def close(self) -> None:
+        with self._cond:
+            self._stop = True
+            self._pending = None
+            self._generation += 1
+            self._cond.notify_all()
+        if self._thread.is_alive():
+            self._thread.join(timeout=2.0)
+
+    def _worker_loop(self) -> None:
+        orig_reader: VideoReader | None = None
+        proxy_reader: VideoReader | None = None
+        active_orig_path: str | None = None
+        active_proxy_path: str | None = None
+        seen_cfg_ver = -1
+
+        def _close_readers() -> None:
+            nonlocal orig_reader, proxy_reader, active_orig_path, active_proxy_path
+            if orig_reader is not None:
+                try:
+                    orig_reader.close()
+                except Exception:
+                    pass
+                orig_reader = None
+            if proxy_reader is not None:
+                try:
+                    proxy_reader.close()
+                except Exception:
+                    pass
+                proxy_reader = None
+            active_orig_path = None
+            active_proxy_path = None
+
+        try:
+            while True:
+                with self._cond:
+                    while not self._stop and self._pending is None and self._config_ver == seen_cfg_ver:
+                        self._cond.wait(timeout=0.25)
+                    if self._stop:
+                        break
+                    cfg_ver = self._config_ver
+                    force_reopen = self._force_reopen
+                    self._force_reopen = False
+                    src_path = self._source_path
+                    prx_path = self._proxy_path
+                    prx_enabled = self._proxy_enabled
+                    start_off = self._source_start_offset
+                    req = self._pending
+                    self._pending = None
+
+                if cfg_ver != seen_cfg_ver or force_reopen:
+                    seen_cfg_ver = cfg_ver
+                    if force_reopen or active_orig_path != src_path:
+                        if orig_reader is not None:
+                            try:
+                                orig_reader.close()
+                            except Exception:
+                                pass
+                            orig_reader = None
+                        active_orig_path = src_path
+                    if force_reopen or active_proxy_path != prx_path:
+                        if proxy_reader is not None:
+                            try:
+                                proxy_reader.close()
+                            except Exception:
+                                pass
+                            proxy_reader = None
+                        active_proxy_path = prx_path
+
+                if req is None or not src_path:
+                    continue
+
+                gen, frame_idx, target_pts, high_res = req
+                use_proxy = bool(
+                    (not high_res) and prx_enabled and prx_path and Path(prx_path).is_file()
+                )
+                fdata: VideoFrameData | None = None
+                decoded_pts = target_pts
+
+                if use_proxy and prx_path is not None:
+                    try:
+                        if proxy_reader is None:
+                            proxy_reader = VideoReader(prx_path)
+                        adj_pts = max(0.0, target_pts - start_off)
+                        fdata = proxy_reader.read_frame_at_time(
+                            adj_pts,
+                            proxy_max_dim=self._normal_max_dim,
+                            seek_back_margin=0.0,
+                            allow_sequential=True,
+                        )
+                        if fdata is not None and fdata.bgr is not None:
+                            decoded_pts = float(fdata.pts) + start_off
+                        else:
+                            fdata = None
+                    except Exception:
+                        fdata = None
+                    if fdata is None and proxy_reader is not None:
+                        try:
+                            proxy_reader.close()
+                        except Exception:
+                            pass
+                        proxy_reader = None
+
+                if fdata is None or fdata.bgr is None:
+                    use_proxy = False
+                    try:
+                        if orig_reader is None:
+                            orig_reader = VideoReader(src_path)
+                        fdata = orig_reader.read_frame_at_time(
+                            target_pts,
+                            proxy_max_dim=(
+                                self._hires_max_dim if high_res else self._normal_max_dim
+                            ),
+                            seek_back_margin=0.0,
+                            allow_sequential=True,
+                        )
+                        if fdata is not None and fdata.bgr is not None:
+                            decoded_pts = float(fdata.pts)
+                        else:
+                            fdata = None
+                    except Exception:
+                        fdata = None
+                    if fdata is None and orig_reader is not None:
+                        try:
+                            orig_reader.close()
+                        except Exception:
+                            pass
+                        orig_reader = None
+
+                if fdata is None or fdata.bgr is None:
+                    continue
+
+                with self._cond:
+                    if self._stop or gen != self._generation:
+                        continue
+                    self.decode_count += 1
+                    self.last_used_proxy = use_proxy
+
+                try:
+                    self._on_frame_ready(gen, frame_idx, decoded_pts, fdata.bgr, high_res)
+                except Exception:
+                    pass
+        finally:
+            _close_readers()
 
 
 class PreviewVideoStream:

@@ -1,6 +1,6 @@
-# AutoFancam Studio v3.1.0
+# AutoFancam Studio v3.2.0
 
-[![Version](https://img.shields.io/badge/version-v3.1.0-3B82F6?style=flat-square)](https://github.com/maplensakura/AutoFancamStudio/releases)
+[![Version](https://img.shields.io/badge/version-v3.2.0-3B82F6?style=flat-square)](https://github.com/maplensakura/AutoFancamStudio/releases)
 [![License: AGPL-3.0](https://img.shields.io/badge/license-GNU%20AGPL--3.0-10B981?style=flat-square)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-6366F1?style=flat-square)](#system-requirements)
 [![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-Support-FFDD00?style=flat-square&logo=buy-me-a-coffee&logoColor=000000)](https://buymeacoffee.com/maplensakura)
@@ -21,13 +21,19 @@
 
 ---
 
-## v3.1.0 Key Highlights
+## v3.2.0 Key Highlights
 
-- **🎯 Wide-Stage Adaptive 1280p Tracking & Crossing State Machine**
+- **🚀 32× Faster 4K60 Timeline Scrubbing & Full-GPU Short-GOP Preview Proxy**
+  - **4-Tier Hardware Proxy Pipeline** (`NVDEC → scale_cuda → h264_nvenc` with short-GOP `-g 15 -bf 0` and safe CPU fallbacks) accelerates 4K60 720p proxy generation by **3.2×**.
+  - **Background Coalescing `AsyncFrameScrubber` & RAM-Adaptive Frame LRU Cache** (256 MB / 512 MB / 1024 MB auto-sized) eliminate UI-thread seek stalls and slash 4K60 random scrub latency by **32×** (`~18 ms` uncached, `0 ms` cached).
+  - **Zoom-Aware High-Res Settle**: Scrubbing while zoomed (`>1.5×`) stays silky smooth on the 720p short-GOP proxy and automatically fetches a crisp full-resolution source frame `150 ms` after release (WB eyedropper, Re-Lock, and export always use the full-resolution source).
+
+- **🎯 Smart Converge Re-Lock, Two-Tier Warnings & Wide-Stage 1280p Tracking**
   - Combines **YOLO11n**, **InsightFace ArcFace**, and **MobileNetV3-Large + adaptive outfit-weighted Re-ID** with multi-angle selection and automatic negative-face mining.
-  - **Adaptive 1280p Proxy Tracking**: Automatically upgrades wide-stage small-face footage from 720p to 1280p inference (while keeping close-ups at 720p for peak speed), recovering near-4K ArcFace accuracy in matching-uniform group performances.
-  - **Three-State Crossing State Machine (`TRACKING / OCCLUDED_COAST / REACQUIRE`)**: Protects confirmed targets from false impostor bans during crossings, freezes gallery/geometry baselines, runs post-crossing rapid face verification & Sibling Swap, and triggers immediate yellow-alert impostor rechecks to prevent silent ID-switches.
-  - Adaptive detection stride, red occlusion warning markers, and true forward/local **Quick Re-Lock** re-tracking that enriches `IdentityBank` on the fly.
+  - **Adaptive 1280p Proxy Tracking & Three-State Crossing State Machine (`TRACKING / OCCLUDED_COAST / REACQUIRE`)**: Automatically upgrades wide-stage small-face footage to 1280p inference, protects confirmed targets during crossings, and runs post-crossing rapid face verification, Sibling Swap, and immediate yellow-alert impostor rechecks.
+  - **Smart Converge Local-Bridge Re-Lock**: Re-tracking automatically early-stops and blends seamlessly as soon as it re-aligns (`IoU ≥ 0.70` + identity check) with healthy downstream tracking (with an optional force-to-end toggle).
+  - **Right-Click Session Impostor Exclusion**: Exclude a mis-locked performer directly inside the Re-Lock dialog without corrupting the original `IdentityBank`, with reversible exclusion management.
+  - **Two-Tier Yellow / Red Timeline Warnings**: Separates harmless auto-recovered micro-gaps (subtle yellow) from high-risk long gaps or impostor vetoes (bright red), with one-click Prev/Next Red marker navigation.
 
 - **⚡ 126 fps 2K60 GPU Export & Smart Auto Export**
   - End-to-end CUDA rendering + NVENC hardware encoding (`H.264 8-bit`, `H.265 8-bit & 10-bit main10`, `ProRes 422 Proxy/LT/Standard`, `DNxHR SQ/HQ/HQX`, `AV1`).
@@ -74,7 +80,7 @@
 
 ### Option A: Windows Portable Release (Recommended for Users)
 
-1. Download the latest `AutoFancamStudio_v3.1.0_Public` archive (`.zip` or `.7z.001/002`) from [GitHub Releases](https://github.com/maplensakura/AutoFancamStudio/releases).
+1. Download the latest `AutoFancamStudio_v3.2.0_Public` archive (`.zip` or `.7z.001/002`) from [GitHub Releases](https://github.com/maplensakura/AutoFancamStudio/releases).
 2. **Extract the entire ZIP folder** before running (do not launch inside the Windows ZIP preview).
 3. Double-click `AutoFancamStudio.exe`.
    - If Windows Defender SmartScreen appears on first launch, click **More info** → **Run anyway**.
@@ -136,10 +142,12 @@ If you enjoy this tool and it helps you with your fancams, please show lots of l
 
 ## 繁體中文簡介
 
-**AutoFancam Studio v3.1.0** 是一款專為 Windows 打造的本機端 AI 自動直拍（Fancam）製作工作站，將 4K60／10-bit 橫向舞台錄影自動轉化為穩定流暢的直式或自訂比例影片，無需上傳雲端即可在本機完成剪輯、追蹤、調色、浮水印與高畫質匯出。
+**AutoFancam Studio v3.2.0** 是一款專為 Windows 打造的本機端 AI 自動直拍（Fancam）製作工作站，將 4K60／10-bit 橫向舞台錄影自動轉化為穩定流暢的直式或自訂比例影片，無需上傳雲端即可在本機完成剪輯、追蹤、調色、浮水印與高畫質匯出。
 
 ### 核心亮點
-- **遠近鏡自適應 1280p 追蹤 ＋ 三態交錯狀態機 ＋ 防 LED 誤鎖**：整合 YOLO11n、ArcFace 人臉辨識與自適應服裝權重 Re-ID；偵測到全景遠鏡小臉時自動升級至 1280p 推論，搭配 `TRACKING / OCCLUDED_COAST / REACQUIRE` 三態交錯保護、交錯後快速複核＆Sibling Swap、黃燈即時複核排程、**Anti-LED 大螢幕防誤鎖**與真正前向重追蹤修復（Quick Re-Lock）。
+- **32× 4K60 非同步極速拖軸 ＋ 全 GPU 4 級硬體短 GOP 預覽代理**：4 級硬體管線（`NVDEC → scale_cuda → h264_nvenc`、`−g 15 −bf 0`）令 4K60 預覽代理生成提速 **3.2×**；結合背景非同步合併解碼器與 RAM 自適應 LRU 快取（256/512/1024 MB），4K60 時間軸拖曳延遲暴降 **32×**，放大檢視（`>1.5×`）拖動保持流暢並於放手 `150 ms` 後自動回讀高清原片。
+- **Smart Converge 局部橋接重鎖 ＋ 右鍵非目標排斥 ＋ 兩級黃／紅警告分級**：Re-Lock 預設自動偵測與後方健康軌跡重疊（`IoU ≥ 0.70` 且身份一致）即早停無縫拼接（亦可勾選強制重追至段尾）；支援於重鎖畫布右鍵排斥錯鎖人物（可隨時清除還原，不污染原始樣本庫）；時間軸以低調淺黃／鮮紅區分無害短暫微縫隙與高風險紅位，並提供一鍵跳轉紅位。
+- **遠近鏡自適應 1280p 追蹤 ＋ 三態交錯狀態機 ＋ 防 LED 誤鎖**：整合 YOLO11n、ArcFace 人臉辨識與自適應服裝權重 Re-ID；偵測到全景遠鏡小臉時自動升級至 1280p 推論，搭配 `TRACKING / OCCLUDED_COAST / REACQUIRE` 三態交錯保護、交錯後快速複核＆Sibling Swap、黃燈即時複核排程與 **Anti-LED 大螢幕防誤鎖**。
 - **防揮手抽動物理限幅 ＋ 直片防手震模式 ＋ 預覽聲畫同步**：升級 Smart Core 單邊揮手抑制與 Stationary Lock 零相位速度／加速度物理限幅，根治大幅揮手及短縫隙鏡頭抽動；內建原生直片與手機 `rotate=90/270` 直片防手震模式、動態 Auto Zoom 及 80ms 低延遲即時靜音預覽。
 - **126 fps 2K60 GPU 極速匯出與智慧推薦**：支援 H.264 / H.265（8-bit 及 10-bit `main10`）、ProRes 422、DNxHR 與 AV1；自動依原片位深推薦 2K H.264（8-bit 社群通用）或 H.265 10-bit（防止舞台燈光色帶），保留色彩中繼資料並支援無損音訊直通（`-c:a copy`）。
 - **Timeline Pro 音訊聲浪剪輯與智能分段**：提供 1×–20× DaVinci 風格時間軸縮放平移、背景聲浪圖、段落邊界拖拉微調、Smart Cut 長離場剪輯建議、4 種實時轉場及合併／批次獨立匯出。
@@ -148,7 +156,7 @@ If you enjoy this tool and it helps you with your fancams, please show lots of l
 - **6 步互動聚光燈教學與四語介面**：首次啟動自動偵測系統語系，支援繁體中文、English、日本語與 한국어即時切換；內建 720p 流暢預覽代理與 60 步全域復原／重做。
 
 ### 快速開始
-1. **免安裝公開版（推薦）**：前往 Releases 下載 `AutoFancamStudio_v3.1.0_Public` 壓縮檔，**完整解壓縮**後執行 `AutoFancamStudio.exe`。首次啟動時內建下載視窗將引導您從官方上游直接下載必要 AI 模型至 `models/` 資料夾。
+1. **免安裝公開版（推薦）**：前往 Releases 下載 `AutoFancamStudio_v3.2.0_Public` 壓縮檔，**完整解壓縮**後執行 `AutoFancamStudio.exe`。首次啟動時內建下載視窗將引導您從官方上游直接下載必要 AI 模型至 `models/` 資料夾。
 2. **源碼執行**：建立 Python 虛擬環境、安裝對應 CUDA 版本 PyTorch 與 `requirements.txt` 後，執行 `.\.venv\Scripts\python.exe main.py`。
 
 ### 授權與聲明

@@ -51,6 +51,7 @@ def main() -> int:
         ("GPU Async Export H2D Ring-Buffer Parity", ["--test-gpu-async-export"]),
         ("v3.1.0 Preview A/V Sync, Anti-Arm-Sway & Vertical Stabilize", ["--test-v310"]),
         ("v3.1.1 Wide-Stage Crossing, Post-Crossing Verify & Kinematic Anti-Sway", ["--test-v311"]),
+        ("v3.2.0 Short-GOP Proxy, Async Scrub, Smart-Converge Re-Lock & Exclude", ["--test-v320"]),
     ]
     if args.full:
         suites.append(("Full End-to-End Self-Test", ["--self-test"]))
