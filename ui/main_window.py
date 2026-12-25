@@ -79,9 +79,10 @@ from core.transform import (
     compute_clamped_affine,
     compute_native_resolution_for_ratio,
     format_aspect_ratio_label,
+    is_vertical_source,
     snap_even_dimension,
 )
-from core.video_io import VideoMetadata, VideoReader
+from core.video_io import VideoMetadata, VideoReader, _demux_frame_pts
 from core.preview_player import (
     PlaybackClock,
     PreviewAudioPlayer,
@@ -163,6 +164,7 @@ class MainWindow(QMainWindow):
         self._play_stream: PreviewVideoStream | None = None
         self._audio_player = PreviewAudioPlayer(self)
         self._playback_clock = PlaybackClock()
+        self._demuxed_pts_table: list[float] | None = None
         self._last_played_frame: tuple[int, float, np.ndarray] | None = None
         self._frame_cache: OrderedDict[int, tuple[float, np.ndarray]] = OrderedDict()
         self._hires_cache: tuple[int, float, np.ndarray] | None = None
@@ -781,6 +783,7 @@ class MainWindow(QMainWindow):
         self._frame_cache.clear()
         self._hires_cache = None
         self._last_played_frame = None
+        self._demuxed_pts_table = None
         self._dissolve_from_bgr = None
         self.preview.clear_cached_frames()
         self.track_result = None
@@ -813,6 +816,7 @@ class MainWindow(QMainWindow):
         self.preview.set_audio_available(bool(meta.has_audio))
         self.timeline.set_track_result(None, meta.frame_count_estimate, meta.fps)
         self.timeline.reset_zoom()
+        self.inspector.set_source_is_vertical(is_vertical_source(meta.width, meta.height))
         self.inspector.set_smart_cut_suggestion(None, has_track=False)
         self._sync_segment_ui()
         self._start_waveform_worker(self.video_path, meta.duration, bool(meta.has_audio))
@@ -1415,6 +1419,7 @@ class MainWindow(QMainWindow):
             self._render_current_frame()
 
     def _on_framing_changed(self) -> None:
+        self.inspector.refresh_vertical_stabilize_hint()
         self._sync_export_context()
         self._render_current_frame()
         if self.track_result is not None and self.inspector.get_stabilization_config().is_active():
@@ -1829,11 +1834,16 @@ class MainWindow(QMainWindow):
             self._play_stream.close()
             self._play_stream = None
 
-        pts_table = (
-            [tf.pts for tf in self.track_result.frames]
-            if (self.track_result is not None and self.track_result.frames)
-            else None
-        )
+        pts_table: list[float] | None
+        if self.track_result is not None and self.track_result.frames:
+            pts_table = [tf.pts for tf in self.track_result.frames]
+        else:
+            if self._demuxed_pts_table is None:
+                try:
+                    self._demuxed_pts_table = _demux_frame_pts(self.video_path) or None
+                except Exception:
+                    self._demuxed_pts_table = None
+            pts_table = self._demuxed_pts_table
         use_proxy_file = bool(
             self._preview_proxy_enabled
             and self._preview_proxy_path
@@ -1841,6 +1851,11 @@ class MainWindow(QMainWindow):
         )
         stream_path = self._preview_proxy_path if use_proxy_file else self.video_path
         rot_override = 0 if use_proxy_file else None
+        source_start_offset = (
+            float(getattr(self.video_meta, "video_start_time", 0.0) or 0.0)
+            if use_proxy_file
+            else 0.0
+        )
         assert stream_path is not None
         self._play_stream = PreviewVideoStream(
             path=stream_path,
@@ -1850,12 +1865,13 @@ class MainWindow(QMainWindow):
             pts_table=pts_table,
             buffer_size=24,
             source_rotation_override=rot_override,
+            source_start_offset=source_start_offset,
         )
         self._play_stream.start()
-        self._audio_player.start(
+        audio_started = self._audio_player.start(
             self.video_path, start_pts, bool(self.video_meta.has_audio)
         )
-        self._playback_clock.start(start_pts)
+        self._playback_clock.start(start_pts, expect_audio=bool(audio_started))
 
     def _jump_playback_to_pts(self, target_pts: float) -> None:
         if not self._is_playing or self.video_meta is None:
@@ -1967,6 +1983,8 @@ class MainWindow(QMainWindow):
             dissolve_from_bgr=diss_bgr,
             tracking_status=self._tracking_status_for_frame(idx),
         )
+        # Re-pump audio immediately after heavy LUT/warp rendering so 80ms sink stays fed
+        self._audio_player.pump()
         now = time.perf_counter()
         if (now - self._last_hist_update_t) >= 0.09:
             self._last_hist_update_t = now
@@ -2148,6 +2166,7 @@ class MainWindow(QMainWindow):
             auto_zoom_max_zoom=stab.auto_zoom_max_zoom,
             auto_zoom_deadzone=stab.auto_zoom_deadzone,
             auto_zoom_damping=stab.auto_zoom_damping,
+            vertical_stabilize_enabled=stab.vertical_stabilize,
             color=self.inspector.get_color_params(),
             watermark=self.inspector.get_watermark_config(),
             export_preset=codec_to_legacy_preset(codec).value,
@@ -2300,6 +2319,7 @@ class MainWindow(QMainWindow):
                     auto_zoom_max_zoom=preset.auto_zoom_max_zoom,
                     auto_zoom_deadzone=preset.auto_zoom_deadzone,
                     auto_zoom_damping=preset.auto_zoom_damping,
+                    vertical_stabilize=preset.vertical_stabilize_enabled,
                 ),
                 emit=False,
             )

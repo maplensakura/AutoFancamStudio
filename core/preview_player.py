@@ -50,7 +50,9 @@ def _set_cached_decode_mode(path: str, pw: int, ph: int, mode: str) -> None:
 
 
 class PlaybackClock:
-    """Monotonic master playback clock preferring audio elapsed time with wall-clock fallback."""
+    """Monotonic master playback clock locking tightly to audio elapsed time with wall-clock fallback."""
+
+    MAX_SUBTICK_INTERP_SEC: float = 0.012  # Smooths 10ms WASAPI ticks without racing ahead of audio
 
     def __init__(
         self,
@@ -63,37 +65,72 @@ class PlaybackClock:
         self._last_pts = float(start_pts)
         self._audio_active = False
         self._audio_elapsed = 0.0
+        self._audio_wall_anchor = self._wall_start
+        self._expect_audio = False
+        self._audio_startup_timeout = 0.25
 
-    def start(self, start_pts: float) -> None:
+    def start(
+        self,
+        start_pts: float,
+        expect_audio: bool = False,
+        audio_startup_timeout: float = 0.25,
+    ) -> None:
         self._start_pts = max(0.0, float(start_pts))
-        self._wall_start = float(self._wall_clock_fn())
+        now = float(self._wall_clock_fn())
+        self._wall_start = now
         self._last_pts = self._start_pts
         self._audio_active = False
         self._audio_elapsed = 0.0
+        self._audio_wall_anchor = now
+        self._expect_audio = bool(expect_audio)
+        self._audio_startup_timeout = max(0.05, float(audio_startup_timeout))
 
     def update_audio_elapsed(self, elapsed_sec: float | None) -> None:
         """Update authoritative audio clock elapsed seconds since playback start."""
+        now = float(self._wall_clock_fn())
         if elapsed_sec is not None and elapsed_sec > 0.0:
             val = float(elapsed_sec)
-            if val >= self._audio_elapsed - 0.02:
-                self._audio_elapsed = max(self._audio_elapsed, val)
+            if not self._audio_active:
+                self._audio_elapsed = val
+                self._audio_wall_anchor = now
+                self._audio_active = True
+                self._expect_audio = False
+            elif val > self._audio_elapsed + 1e-6:
+                self._audio_elapsed = val
+                self._audio_wall_anchor = now
+            elif val >= self._audio_elapsed - 0.02:
                 self._audio_active = True
         elif self._audio_active:
             # Audio stopped unexpectedly; re-anchor wall clock smoothly to _last_pts
             self._start_pts = self._last_pts
-            self._wall_start = float(self._wall_clock_fn())
+            self._wall_start = now
             self._audio_active = False
             self._audio_elapsed = 0.0
+            self._expect_audio = False
+        elif self._expect_audio and (now - self._wall_start) >= self._audio_startup_timeout:
+            # Audio device failed to start in time; fall back smoothly from _start_pts
+            self._wall_start = now
+            self._expect_audio = False
 
     @property
     def is_audio_master(self) -> bool:
         return self._audio_active
 
     def current_pts(self) -> float:
+        now = float(self._wall_clock_fn())
         if self._audio_active:
-            pts = self._start_pts + self._audio_elapsed
+            sub = min(self.MAX_SUBTICK_INTERP_SEC, max(0.0, now - self._audio_wall_anchor))
+            pts = self._start_pts + self._audio_elapsed + sub
+        elif self._expect_audio:
+            if (now - self._wall_start) < self._audio_startup_timeout:
+                # Hold at start_pts while WASAPI initializes so wall clock never races ahead
+                pts = self._start_pts
+            else:
+                self._wall_start = now
+                self._expect_audio = False
+                pts = self._start_pts
         else:
-            pts = self._start_pts + max(0.0, float(self._wall_clock_fn()) - self._wall_start)
+            pts = self._start_pts + max(0.0, now - self._wall_start)
         if pts < self._last_pts:
             pts = self._last_pts
         else:
@@ -257,7 +294,7 @@ def generate_preview_proxy(
             "-i",
             str(src),
             "-vf",
-            f"scale={pw}:{ph}:flags=fast_bilinear",
+            f"scale={pw}:{ph}:flags=fast_bilinear,setpts=PTS-STARTPTS",
             "-fps_mode",
             "passthrough",
             "-an",
@@ -389,10 +426,13 @@ class PreviewVideoStream:
         first_frame_timeout: float = 1.5,
         ffmpeg_path: str | None = None,
         source_rotation_override: int | None = None,
+        source_start_offset: float = 0.0,
     ) -> None:
         self.path = str(path)
         self.meta = meta
         self.start_time = max(0.0, float(start_time))
+        self._video_start_time = float(getattr(meta, "video_start_time", 0.0) or 0.0)
+        self._source_start_offset = float(source_start_offset or 0.0)
         self.proxy_max_dim = max(64, int(proxy_max_dim))
         self.proxy_size = compute_proxy_size(meta.width, meta.height, self.proxy_max_dim)
         self._source_rotation = (
@@ -429,7 +469,12 @@ class PreviewVideoStream:
             idx = self._base_pts_idx + k
             if 0 <= idx < len(self._pts_table):
                 return self._pts_table[idx]
-        return self.start_time + (k / self._fps)
+        effective_start = max(self.start_time, self._video_start_time)
+        return effective_start + (k / self._fps)
+
+    def _effective_seek_time(self) -> float:
+        """Compute seek time in this file's own timeline (accounting for zero-based proxy)."""
+        return max(0.0, self.start_time - self._source_start_offset)
 
     def _candidate_modes(self) -> list[str]:
         pw, ph = self.proxy_size
@@ -458,14 +503,15 @@ class PreviewVideoStream:
             vf = f"scale={pw}:{ph}:flags=fast_bilinear"
 
         cmd: list[str] = [ff, "-hide_banner", "-loglevel", "error", *input_args]
+        seek_t = self._effective_seek_time()
         # Hybrid fast-accurate seek: coarse pre-input seek + fine post-input trim
-        if self.start_time > 2.0:
-            cmd.extend(["-ss", f"{self.start_time - 1.5:.6f}"])
+        if seek_t > 2.0:
+            cmd.extend(["-ss", f"{seek_t - 1.5:.6f}"])
             cmd.extend(["-i", self.path])
             cmd.extend(["-ss", "1.500000"])
-        elif self.start_time > 0.0:
+        elif seek_t > 1e-4:
             cmd.extend(["-i", self.path])
-            cmd.extend(["-ss", f"{self.start_time:.6f}"])
+            cmd.extend(["-ss", f"{seek_t:.6f}"])
         else:
             cmd.extend(["-i", self.path])
 
@@ -677,14 +723,16 @@ class PreviewVideoStream:
 
 
 class PreviewAudioPlayer:
-    """FFmpeg PCM S16LE + QtMultimedia QAudioSink preview audio player with headless fallback."""
+    """FFmpeg PCM S16LE + QtMultimedia QAudioSink preview audio player with instant stop & headless fallback."""
 
     SAMPLE_RATE = 48000
     CHANNELS = 2
     BYTES_PER_SAMPLE = 2  # Int16
     BYTES_PER_SEC = SAMPLE_RATE * CHANNELS * BYTES_PER_SAMPLE  # 192000 bytes/sec
-    MAX_BUFFER_BYTES = BYTES_PER_SEC * 3 // 2  # 1.5s cap (~288 KB)
-    PREBUFFER_BYTES = (BYTES_PER_SEC * 40) // 1000  # ~40ms
+    SINK_BUFFER_MS = 80  # Low-latency 80ms WASAPI ring buffer (eliminates 250ms stop tail & reduces A/V lag)
+    SINK_BUFFER_BYTES = ((BYTES_PER_SEC * SINK_BUFFER_MS) // 1000) & ~3  # 15360 bytes (4-byte aligned)
+    MAX_BUFFER_BYTES = BYTES_PER_SEC // 2  # 0.5s reader cap (~96 KB)
+    PREBUFFER_BYTES = ((BYTES_PER_SEC * 25) // 1000) & ~3  # ~25ms prebuffer
 
     def __init__(self, parent=None) -> None:
         self._parent = parent
@@ -754,6 +802,38 @@ class PreviewAudioPlayer:
             except Exception:
                 pass
 
+    @classmethod
+    def build_ffmpeg_audio_cmd(cls, ffmpeg_path: str, path: str, start_time: float) -> list[str]:
+        """Build hybrid-accurate FFmpeg PCM decode command aligned with video seek."""
+        seek_t = max(0.0, float(start_time))
+        cmd = [
+            str(ffmpeg_path),
+            "-hide_banner",
+            "-loglevel",
+            "error",
+        ]
+        if seek_t > 1.5:
+            cmd.extend(["-ss", f"{seek_t - 0.8:.6f}", "-i", str(path), "-ss", "0.800000"])
+        elif seek_t > 1e-4:
+            cmd.extend(["-i", str(path), "-ss", f"{seek_t:.6f}"])
+        else:
+            cmd.extend(["-i", str(path)])
+        cmd.extend(
+            [
+                "-vn",
+                "-sn",
+                "-dn",
+                "-ac",
+                str(cls.CHANNELS),
+                "-ar",
+                str(cls.SAMPLE_RATE),
+                "-f",
+                "s16le",
+                "pipe:1",
+            ]
+        )
+        return cmd
+
     def start(self, path: str, start_time: float, has_audio: bool) -> bool:
         """Start decoding and playing audio from start_time. Safely returns False if unavailable."""
         self.stop()
@@ -771,26 +851,7 @@ class PreviewAudioPlayer:
         except Exception:
             return False
 
-        cmd = [
-            self._ffmpeg_path,
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-ss",
-            f"{max(0.0, float(start_time)):.6f}",
-            "-i",
-            str(path),
-            "-vn",
-            "-sn",
-            "-dn",
-            "-ac",
-            str(self.CHANNELS),
-            "-ar",
-            str(self.SAMPLE_RATE),
-            "-f",
-            "s16le",
-            "pipe:1",
-        ]
+        cmd = self.build_ffmpeg_audio_cmd(self._ffmpeg_path, str(path), start_time)
         try:
             proc = subprocess.Popen(
                 cmd,
@@ -847,7 +908,7 @@ class PreviewAudioPlayer:
 
         try:
             sink = self._QAudioSink(dev, fmt, self._parent)
-            sink.setBufferSize(self.BYTES_PER_SEC // 4)  # ~250ms ring buffer
+            sink.setBufferSize(self.SINK_BUFFER_BYTES)  # ~80ms low-latency ring buffer
             sink.setVolume(0.0 if self._muted else self._volume)
             io_dev = sink.start()
             if io_dev is None:
@@ -913,13 +974,22 @@ class PreviewAudioPlayer:
         return None
 
     def stop(self) -> None:
-        """Stop audio sink and cleanly terminate FFmpeg audio subprocess."""
+        """Immediately silence & reset audio sink (zero drain tail) and terminate FFmpeg subprocess."""
         self._active = False
         self._stop_event.set()
         sink = self._sink
         self._sink = None
         self._io_device = None
         if sink is not None:
+            try:
+                sink.setVolume(0.0)
+            except Exception:
+                pass
+            try:
+                # reset() immediately discards queued WASAPI audio instead of draining on stop()
+                sink.reset()
+            except Exception:
+                pass
             try:
                 sink.stop()
             except Exception:

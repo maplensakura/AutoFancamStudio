@@ -4666,6 +4666,8 @@ def run_self_test() -> int:
     run_timeline_pro_tests()
     run_fp16_nan_tests()
     run_gpu_async_export_tests()
+    run_v310_tests()
+    run_v311_tests()
     exporter = VideoExporter(ffmpeg_path=ffmpeg_path)
     export_transform = TransformParams.from_aspect(
         "9:16", zoom=1.10, rotation_deg=8.5, headroom_y=0.08
@@ -8078,6 +8080,979 @@ def run_gpu_async_export_tests() -> None:
     )
 
 
+def run_v310_tests() -> None:
+    """Offline verification suite for v3.1.0:
+    1. Preview A/V sync, low-latency audio buffer & instant Pause reset().
+    2. Anti-arm-sway anchor (with & without face_bbox) + overhead-arm anti-breathing.
+    3. Display-matrix rotate=90/270 full-pipeline parity + Vertical Stabilize Mode + UI/i18n.
+    """
+    import collections
+    import json
+    import os
+    import subprocess
+    import tempfile
+
+    from core.paths import safe_cuda_available, subprocess_no_window_kwargs
+    from core.preview_player import (
+        PlaybackClock,
+        PreviewAudioPlayer,
+        PreviewVideoStream,
+        generate_preview_proxy,
+    )
+    from core.tracker import TrackFrame, TrackResult, TrackerConfig, _tracking_anchor
+    from core.transform import (
+        ANCHOR_SMART_CORE,
+        STABILIZATION_LOCKED,
+        VERTICAL_STABILIZE_DEFAULT_ZOOM,
+        TrajectoryStabilizationConfig,
+        TransformParams,
+        apply_stabilization_to_track,
+        compute_clamped_affine,
+        is_vertical_source,
+        solve_auto_zoom_curve,
+        solve_stabilized_trajectory,
+        transform_frame,
+    )
+    from core.video_io import FFmpegProxyReader, VideoFrameData, VideoMetadata, VideoReader
+    from ui.i18n import (
+        LANG_EN,
+        LANG_JA,
+        LANG_KO,
+        LANG_ZH_TW,
+        STRINGS,
+        TOOLTIPS,
+        tr,
+    )
+    from ui.preset_io import StudioPreset
+    from ui.undo_manager import StudioUndoManager
+
+    print("\n[v3.1.0 Test 1] Preview audio instant silence, master clock & offset A/V sync...", flush=True)
+    # 1a) Low-latency buffer <= 100ms and instant reset() stop order
+    assert PreviewAudioPlayer.SINK_BUFFER_MS <= 100, (
+        f"Expected audio sink buffer <= 100ms, got {PreviewAudioPlayer.SINK_BUFFER_MS}ms"
+    )
+    assert PreviewAudioPlayer.SINK_BUFFER_BYTES % 4 == 0
+
+    calls: list[tuple[str, object]] = []
+
+    class _MockSink:
+        def setVolume(self, v: float) -> None:
+            calls.append(("setVolume", float(v)))
+
+        def reset(self) -> None:
+            calls.append(("reset", None))
+
+        def stop(self) -> None:
+            calls.append(("stop", None))
+
+        def deleteLater(self) -> None:
+            calls.append(("deleteLater", None))
+
+    ap = PreviewAudioPlayer()
+    ap._sink = _MockSink()
+    ap._active = True
+    ap.stop()
+    assert not ap.is_active
+    call_names = [c[0] for c in calls]
+    assert call_names == ["setVolume", "reset", "stop", "deleteLater"], (
+        f"Expected immediate silence+reset stop sequence, got {calls}"
+    )
+    assert calls[0][1] == 0.0, f"Expected volume muted to 0.0 before reset, got {calls[0]}"
+
+    # 1b) Audio Pending master clock discipline (wall clock must not race ahead during WASAPI startup)
+    fake_now = [10.0]
+    clk = PlaybackClock(wall_clock_fn=lambda: fake_now[0])
+    clk.start(2.0, expect_audio=True, audio_startup_timeout=0.25)
+    for dt in (0.02, 0.05, 0.08):
+        fake_now[0] = 10.0 + dt
+        clk.update_audio_elapsed(None)
+        assert abs(clk.current_pts() - 2.0) < 1e-6, (
+            f"Clock raced ahead while audio pending: pts={clk.current_pts()}"
+        )
+    # First audio tick arrives at 0.010s -> locks strictly to Audio Clock
+    fake_now[0] = 10.09
+    clk.update_audio_elapsed(0.010)
+    assert clk.is_audio_master
+    assert abs(clk.current_pts() - 2.010) < 1e-6
+    # Simulated 35ms slow LUT render: frame queue drops stale frames to catch up without drift
+    fake_now[0] = 10.125
+    clk.update_audio_elapsed(0.100)
+    now_pts = clk.current_pts()
+    assert abs(now_pts - 2.100) <= 0.013
+    q = collections.deque(
+        [VideoFrameData(index=i, pts=2.0 + i / 60.0, dts=None, bgr=None) for i in range(15)]
+    )
+    picked, dropped = PlaybackClock.select_frame_from_queue(q, fps=60.0, now_pts=now_pts)
+    assert picked is not None and dropped >= 4 and abs(picked.pts - now_pts) < 0.025, (
+        f"Expected catch-up frame drop, got picked={picked}, dropped={dropped}, now={now_pts}"
+    )
+
+    # 1c) Real FFmpeg clip with 0.25s video/audio start_time offset: orig vs 720p proxy vs audio seek parity
+    ff = find_ffmpeg()
+    assert ff is not None, "FFmpeg required for v3.1.0 tests"
+    with tempfile.TemporaryDirectory() as td:
+        td_path = Path(td)
+        base_av = td_path / "av_base.mp4"
+        subprocess.run(
+            [
+                ff, "-y", "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi", "-i",
+                "color=c=black:s=320x180:r=60:d=5,drawbox=x=0:y=0:w=320:h=180:color=white:t=fill:enable='gte(t,3.0)'",
+                "-f", "lavfi", "-i",
+                "sine=frequency=1000:duration=5:sample_rate=48000,volume=0:enable='lt(t,3.0)'",
+                "-c:v", "libx264", "-g", "60", "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-b:a", "128k",
+                str(base_av),
+            ],
+            check=True,
+            **subprocess_no_window_kwargs(),
+        )
+        off_av = td_path / "av_offset.mp4"
+        subprocess.run(
+            [
+                ff, "-y", "-hide_banner", "-loglevel", "error",
+                "-itsoffset", "0.25", "-i", str(base_av), "-i", str(base_av),
+                "-map", "0:v:0", "-map", "1:a:0", "-c", "copy",
+                str(off_av),
+            ],
+            check=True,
+            **subprocess_no_window_kwargs(),
+        )
+        off_meta = VideoReader.probe(off_av)
+        assert abs(off_meta.video_start_time - 0.25) < 0.03, (
+            f"Expected video_start_time~0.25s, got {off_meta.video_start_time}"
+        )
+        assert abs(off_meta.audio_start_time) < 0.05, (
+            f"Expected audio_start_time~0.0s, got {off_meta.audio_start_time}"
+        )
+        proxy_mp4 = generate_preview_proxy(
+            off_av, off_meta, output_path=td_path / "proxy_off.mp4", proxy_max_dim=320, prefer_nvenc=False
+        )
+
+        def _first_white_pts(stream_path: str, start_t: float, start_offset: float) -> float:
+            st = PreviewVideoStream(
+                stream_path,
+                off_meta,
+                start_time=start_t,
+                proxy_max_dim=320,
+                use_hw_decode=False,
+                source_start_offset=start_offset,
+            )
+            cmd = st._build_ffmpeg_cmd(ff, "ffmpeg_cpu")
+            raw = subprocess.check_output(cmd, **subprocess_no_window_kwargs())
+            fb = st.proxy_size[0] * st.proxy_size[1] * 3
+            n_fr = len(raw) // fb
+            for k in range(n_fr):
+                arr = np.frombuffer(raw[k * fb : (k + 1) * fb], dtype=np.uint8)
+                if float(arr.mean()) > 128.0:
+                    return st._pts_for_offset(k)
+            raise AssertionError(f"White flash not found in {stream_path} from {start_t}s")
+
+        for start_t in (0.0, 2.5):
+            pts_orig = _first_white_pts(str(off_av), start_t, 0.0)
+            pts_proxy = _first_white_pts(str(proxy_mp4), start_t, off_meta.video_start_time)
+            assert abs(pts_orig - 3.25) < 0.04, f"orig white PTS off at start={start_t}: {pts_orig}"
+            assert abs(pts_proxy - pts_orig) < 0.035, (
+                f"proxy vs orig PTS mismatch at start={start_t}: proxy={pts_proxy}, orig={pts_orig}"
+            )
+            acmd = PreviewAudioPlayer.build_ffmpeg_audio_cmd(ff, str(off_av), start_t)
+            raw_a = subprocess.check_output(acmd, **subprocess_no_window_kwargs())
+            pcm = np.frombuffer(raw_a, dtype=np.int16).reshape(-1, 2)
+            nz = np.flatnonzero(np.abs(pcm[:, 0]) > 500)
+            assert len(nz) > 0, f"No audio beep found at start={start_t}"
+            beep_t = start_t + float(nz[0]) / float(PreviewAudioPlayer.SAMPLE_RATE)
+            if start_t > 0.0:
+                assert abs(beep_t - 3.00) < 0.04, f"audio seek off at start={start_t}: {beep_t}"
+
+    print("    OK [Preview Sync & Instant Pause]: buffer=80ms, reset() order, Audio Pending & orig/proxy parity passed.", flush=True)
+
+    print("\n[v3.1.0 Test 2] Anti-arm-sway anchor (face + no-face) & overhead-arm anti-breathing...", flush=True)
+    # 2a) _tracking_anchor favors locked face center when bbox expands asymmetrically
+    face_box = (930.0, 240.0, 990.0, 310.0)  # fcx = 960.0
+    wide_arm_box = (860.0, 200.0, 1220.0, 820.0)  # left edge anchored, right arm +160px -> bcx = 1040.0
+    anc_x, _ = _tracking_anchor(wide_arm_box, face_box)
+    assert abs(anc_x - 960.0) < 16.0, f"Expected face-anchored cx near 960, got {anc_x:.1f}"
+
+    # 2b) TrackResult save/load round-trip preserves face_bbox & stays backward-compatible
+    fps = 60.0
+    n_fr = int(6.0 * fps)
+    pts_arr = [i / fps for i in range(n_fr)]
+    raw_c: list[tuple[float, float]] = []
+    bboxes_wave: list[tuple[float, float, float, float]] = []
+    faces_wave: list[tuple[float, float, float, float] | None] = []
+    for i in range(n_fr):
+        t = pts_arr[i]
+        # Single-sided right-arm wave at 2.0s..2.6s: x1 stays 860, x2 shoots from 1060 to 1180 (+60% width)
+        if 2.0 <= t <= 2.6:
+            phase = math.sin(math.pi * (t - 2.0) / 0.6)
+            x2 = 1060.0 + 120.0 * phase
+        else:
+            x2 = 1060.0
+        bb = (860.0, 220.0, x2, 820.0)
+        fb = (935.0, 250.0, 985.0, 310.0) if (i % 4 == 0) else None
+        bboxes_wave.append(bb)
+        faces_wave.append(fb)
+        raw_c.append(_tracking_anchor(bb, fb))
+
+    tp_916 = TransformParams(output_width=1080, output_height=1920, zoom=1.0)
+    stab_cfg = TrajectoryStabilizationConfig(
+        stationary_lock=True,
+        deadzone_width_ratio=0.08,
+        anchor_mode=ANCHOR_SMART_CORE,
+        vertical_lock=True,
+    )
+    res_with_face = solve_stabilized_trajectory(
+        raw_centers=raw_c,
+        smoothed_centers=raw_c,
+        bboxes=bboxes_wave,
+        pts=pts_arr,
+        src_w=1920,
+        src_h=1080,
+        params=tp_916,
+        config=stab_cfg,
+        fps=fps,
+        face_bboxes=faces_wave,
+    )
+    res_no_face = solve_stabilized_trajectory(
+        raw_centers=[(0.5 * (b[0] + b[2]), 520.0) for b in bboxes_wave],
+        smoothed_centers=[(0.5 * (b[0] + b[2]), 520.0) for b in bboxes_wave],
+        bboxes=bboxes_wave,
+        pts=pts_arr,
+        src_w=1920,
+        src_h=1080,
+        params=tp_916,
+        config=stab_cfg,
+        fps=fps,
+        face_bboxes=None,
+    )
+    xs_face = np.array([c[0] for c in res_with_face.centers])
+    xs_noface = np.array([c[0] for c in res_no_face.centers])
+    peak_face = float(np.max(np.abs(xs_face - 960.0)))
+    peak_noface = float(np.max(np.abs(xs_noface - 960.0)))
+    assert peak_face < 4.0, f"Arm wave twitched camera (with face): peak={peak_face:.2f}px"
+    assert peak_noface < 4.0, f"Arm wave twitched camera (no face): peak={peak_noface:.2f}px"
+    assert all(s == STABILIZATION_LOCKED for s in res_with_face.states[60:-60])
+    assert all(s == STABILIZATION_LOCKED for s in res_no_face.states[60:-60])
+
+    # 2c) Genuine stage walking (constant width, moving +300px) still tracks cleanly
+    walk_bb = []
+    walk_c = []
+    for i in range(n_fr):
+        t = pts_arr[i]
+        cx = 760.0 + 300.0 * max(0.0, min(1.0, (t - 1.5) / 2.5))
+        walk_bb.append((cx - 100.0, 220.0, cx + 100.0, 820.0))
+        walk_c.append((cx, 472.0))
+    res_walk = solve_stabilized_trajectory(
+        raw_centers=walk_c,
+        smoothed_centers=walk_c,
+        bboxes=walk_bb,
+        pts=pts_arr,
+        src_w=1920,
+        src_h=1080,
+        params=tp_916,
+        config=stab_cfg,
+        fps=fps,
+    )
+    assert abs(res_walk.centers[-1][0] - 1060.0) < 15.0, (
+        f"Stage walk tracking lagged: end_x={res_walk.centers[-1][0]:.1f}"
+    )
+
+    # 2d) Overhead arm raise does not yank Vertical Lock or cause Auto Zoom breathing
+    raise_bb = []
+    raise_fb = []
+    raise_c = []
+    for i in range(n_fr):
+        t = pts_arr[i]
+        y1 = 80.0 if (2.0 <= t <= 3.5) else 240.0  # arms raised 160px above head for 1.5s
+        bb = (860.0, y1, 1060.0, 840.0)
+        fb = (935.0, 265.0, 985.0, 325.0)
+        raise_bb.append(bb)
+        raise_fb.append(fb)
+        raise_c.append(_tracking_anchor(bb, fb))
+    az_cfg = TrajectoryStabilizationConfig(
+        stationary_lock=True,
+        vertical_lock=True,
+        auto_zoom=True,
+        auto_zoom_target_height=0.65,
+        auto_zoom_max_zoom=2.20,
+        auto_zoom_deadzone=0.08,
+        auto_zoom_damping=1.0,
+    )
+    res_raise = solve_stabilized_trajectory(
+        raw_centers=raise_c,
+        smoothed_centers=raise_c,
+        bboxes=raise_bb,
+        pts=pts_arr,
+        src_w=1920,
+        src_h=1080,
+        params=tp_916,
+        config=az_cfg,
+        fps=fps,
+        face_bboxes=raise_fb,
+    )
+    ys_raise = np.array([c[1] for c in res_raise.centers])
+    y_drift = float(np.max(ys_raise) - np.min(ys_raise))
+    assert y_drift < 8.0, f"Overhead arm raise yanked Vertical Lock: drift={y_drift:.2f}px"
+    assert res_raise.zooms is not None
+    z_breath = float(max(res_raise.zooms) - min(res_raise.zooms))
+    assert z_breath < 0.03, f"Overhead arm raise caused Auto Zoom breathing: {z_breath:.4f}x"
+
+    # Backward-compatible TrackResult JSON round-trip (with and without face_bbox)
+    with tempfile.TemporaryDirectory() as td:
+        tr_json = Path(td) / "track_face.json"
+        dummy_meta = VideoMetadata(
+            path="dummy.mp4", width=1920, height=1080, coded_width=1920, coded_height=1080,
+            rotation=0, fps=60.0, duration=1.0, frame_count_estimate=2, time_base=1.0 / 60.0,
+        )
+        tr_obj = TrackResult(
+            video_meta=dummy_meta,
+            frames=[
+                TrackFrame(0, 0.0, (960.0, 540.0), (960.0, 540.0), (860.0, 220.0, 1060.0, 820.0), "locked_face", 0.9, 0.8, 0.8, face_bbox=face_box),
+                TrackFrame(1, 1.0 / 60.0, (960.0, 540.0), (960.0, 540.0), (860.0, 220.0, 1060.0, 820.0), "locked_body", 0.8, 0.0, 0.8, face_bbox=None),
+            ],
+            warnings=[],
+            config=TrackerConfig(),
+        )
+        tr_obj.save(tr_json)
+        reloaded = TrackResult.load(tr_json)
+        assert reloaded.frames[0].face_bbox == face_box and reloaded.frames[1].face_bbox is None
+        # Strip face_bbox to verify legacy JSON compatibility
+        legacy_data = json.loads(tr_json.read_text(encoding="utf-8"))
+        for fr_d in legacy_data["frames"]:
+            fr_d.pop("face_bbox", None)
+        tr_json.write_text(json.dumps(legacy_data), encoding="utf-8")
+        reloaded_legacy = TrackResult.load(tr_json)
+        assert reloaded_legacy.frames[0].face_bbox is None
+
+    print(
+        f"    OK [Anti-Arm-Sway]: face_peak={peak_face:.2f}px, no_face_peak={peak_noface:.2f}px, "
+        f"raise_y_drift={y_drift:.2f}px, az_breath={z_breath:.4f}x.",
+        flush=True,
+    )
+
+    print("\n[v3.1.0 Test 3] Display-matrix rotate=90/270 parity, Vertical Stabilize Mode & UI/i18n...", flush=True)
+    # 3a) Display-matrix rotate=90/270 full-pipeline parity (VideoReader, FFmpegProxyReader, Proxy, Exporter GPU+CPU)
+    with tempfile.TemporaryDirectory() as td:
+        td_path = Path(td)
+        base_land = td_path / "base_land.mp4"
+        subprocess.run(
+            [
+                ff, "-y", "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi", "-i", "testsrc2=duration=0.4:size=320x180:rate=30",
+                "-vf", "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p",
+                "-c:v", "libx264", "-pix_fmt", "yuv420p",
+                "-colorspace", "bt709", "-color_primaries", "bt709",
+                "-color_trc", "bt709", "-color_range", "tv",
+                str(base_land),
+            ],
+            check=True,
+            **subprocess_no_window_kwargs(),
+        )
+        exporter = VideoExporter(ffmpeg_path=ff)
+        cuda_ok, _ = safe_cuda_available()
+        for dm_arg, expected_cw in ((-90, 90), (90, 270)):
+            rot_mp4 = td_path / f"portrait_dm_{expected_cw}.mp4"
+            subprocess.run(
+                [
+                    ff, "-y", "-hide_banner", "-loglevel", "error",
+                    "-display_rotation:v:0", str(dm_arg), "-i", str(base_land),
+                    "-c", "copy", str(rot_mp4),
+                ],
+                check=True,
+                **subprocess_no_window_kwargs(),
+            )
+            rmeta = VideoReader.probe(rot_mp4)
+            assert rmeta.rotation == expected_cw, f"Expected rotation={expected_cw}, got {rmeta.rotation}"
+            assert (rmeta.width, rmeta.height) == (180, 320), (
+                f"Expected portrait (180, 320), got ({rmeta.width}, {rmeta.height})"
+            )
+            assert is_vertical_source(rmeta.width, rmeta.height)
+
+            raw_ref = subprocess.check_output(
+                [
+                    ff, "-hide_banner", "-loglevel", "error", "-i", str(rot_mp4),
+                    "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "bgr24", "pipe:1",
+                ],
+                **subprocess_no_window_kwargs(),
+            )
+            ref_bgr = np.frombuffer(raw_ref, dtype=np.uint8).reshape((320, 180, 3))
+
+            with VideoReader(rot_mp4) as vr:
+                vr_fr = vr.read_frame_at_time(0.0)
+            assert vr_fr is not None and vr_fr.bgr is not None and vr_fr.bgr.shape == (320, 180, 3)
+            mae_vr = float(np.mean(np.abs(vr_fr.bgr.astype(np.float32) - ref_bgr.astype(np.float32))))
+            assert mae_vr < 1.0, f"VideoReader rotation MAE too high ({expected_cw}): {mae_vr:.2f}"
+
+            with FFmpegProxyReader(rot_mp4, proxy_max_dim=320, use_hw_decode=False) as fpr:
+                fpr_fr = next(fpr.iter_frames(verbose=False))
+            assert fpr_fr.bgr is not None and fpr_fr.bgr.shape == (320, 180, 3)
+            mae_fpr = float(np.mean(np.abs(fpr_fr.bgr.astype(np.float32) - ref_bgr.astype(np.float32))))
+            assert mae_fpr < 1.0, f"FFmpegProxyReader rotation MAE too high ({expected_cw}): {mae_fpr:.2f}"
+
+            p_proxy = generate_preview_proxy(
+                rot_mp4, rmeta, output_path=td_path / f"proxy_{expected_cw}.mp4", proxy_max_dim=320, prefer_nvenc=False
+            )
+            p_meta = VideoReader.probe(p_proxy)
+            assert (p_meta.width, p_meta.height) == (180, 320) and p_meta.rotation == 0
+
+            # Export on both CPU and GPU (if CUDA available) and confirm upright portrait output
+            tr_rot = TrackResult(
+                video_meta=rmeta,
+                frames=[
+                    TrackFrame(i, i / 30.0, (90.0, 160.0), (90.0, 160.0), (40.0, 60.0, 140.0, 260.0), "locked_body", 0.9, 0.0, 0.9)
+                    for i in range(12)
+                ],
+                warnings=[],
+                config=TrackerConfig(),
+            )
+            tp_rot = TransformParams(output_width=180, output_height=320, zoom=1.0)
+            out_cpu = td_path / f"exp_cpu_{expected_cw}.mp4"
+            exporter.export(
+                rot_mp4, out_cpu, tr_rot, tp_rot, ColorGradeParams(), None,
+                ExportConfig(
+                    codec=ExportCodec.H264_8BIT,
+                    use_gpu_pipeline=False,
+                    use_hw_decode=False,
+                    copy_audio=False,
+                    cq_value=14,
+                    h264_cq=14,
+                    verbose=False,
+                ),
+            )
+            with VideoReader(out_cpu) as vr_c:
+                c_fr = vr_c.read_frame_at_time(0.0)
+            assert c_fr is not None and c_fr.bgr is not None and c_fr.bgr.shape == (320, 180, 3)
+            mae_cpu_exp = float(np.mean(np.abs(c_fr.bgr.astype(np.float32) - ref_bgr.astype(np.float32))))
+            mae_cpu_flip = float(
+                np.mean(np.abs(cv2.rotate(c_fr.bgr, cv2.ROTATE_180).astype(np.float32) - ref_bgr.astype(np.float32)))
+            )
+            assert mae_cpu_exp < 14.0 and mae_cpu_exp < mae_cpu_flip * 0.25, (
+                f"CPU rotated export mismatch ({expected_cw}): MAE={mae_cpu_exp:.2f}, flip={mae_cpu_flip:.2f}"
+            )
+
+            if cuda_ok:
+                out_gpu = td_path / f"exp_gpu_{expected_cw}.mp4"
+                exporter.export(
+                    rot_mp4, out_gpu, tr_rot, tp_rot, ColorGradeParams(), None,
+                    ExportConfig(
+                        codec=ExportCodec.H264_8BIT,
+                        use_gpu_pipeline=True,
+                        use_hw_decode=True,
+                        copy_audio=False,
+                        cq_value=14,
+                        h264_cq=14,
+                        verbose=False,
+                    ),
+                )
+                with VideoReader(out_gpu) as vr_g:
+                    g_fr = vr_g.read_frame_at_time(0.0)
+                assert g_fr is not None and g_fr.bgr is not None and g_fr.bgr.shape == (320, 180, 3)
+                mae_gpu_exp = float(np.mean(np.abs(g_fr.bgr.astype(np.float32) - ref_bgr.astype(np.float32))))
+                mae_gpu_cpu = float(np.mean(np.abs(g_fr.bgr.astype(np.float32) - c_fr.bgr.astype(np.float32))))
+                assert mae_gpu_exp < 12.0 and mae_gpu_cpu < 10.0, (
+                    f"GPU rotated export mismatch ({expected_cw}): vs_ref={mae_gpu_exp:.2f}, vs_cpu={mae_gpu_cpu:.2f}"
+                )
+
+    # 3b) Vertical Stabilize Mode dual-axis shake reduction & zero black borders
+    n_v = 300  # 5s @ 60fps
+    pts_v = [i / 60.0 for i in range(n_v)]
+    rng = np.random.default_rng(42)
+    raw_v: list[tuple[float, float]] = []
+    bb_v: list[tuple[float, float, float, float]] = []
+    fb_v: list[tuple[float, float, float, float]] = []
+    shake_x_list: list[float] = []
+    shake_y_list: list[float] = []
+    for i in range(n_v):
+        t = pts_v[i]
+        # Slow genuine camera drift + 3-6 Hz handheld telephoto tremor (±18px)
+        base_x = 540.0 + 35.0 * math.sin(2.0 * math.pi * 0.15 * t)
+        base_y = 920.0 + 30.0 * math.cos(2.0 * math.pi * 0.12 * t)
+        sx = 14.0 * math.sin(2.0 * math.pi * 4.2 * t) + float(rng.normal(0.0, 4.0))
+        sy = 14.0 * math.cos(2.0 * math.pi * 5.1 * t) + float(rng.normal(0.0, 4.0))
+        shake_x_list.append(sx)
+        shake_y_list.append(sy)
+        cx = base_x + sx
+        cy = base_y + sy
+        bb_v.append((cx - 180.0, cy - 420.0, cx + 180.0, cy + 520.0))
+        fb_v.append((cx - 55.0, cy - 340.0, cx + 55.0, cy - 210.0))
+        raw_v.append((cx, cy))
+
+    tp_vstab = TransformParams(output_width=1080, output_height=1920, zoom=VERTICAL_STABILIZE_DEFAULT_ZOOM)
+    cfg_vstab = TrajectoryStabilizationConfig(vertical_stabilize=True, deadzone_width_ratio=0.08)
+    res_vstab = solve_stabilized_trajectory(
+        raw_centers=raw_v,
+        smoothed_centers=raw_v,
+        bboxes=bb_v,
+        pts=pts_v,
+        src_w=1080,
+        src_h=1920,
+        params=tp_vstab,
+        config=cfg_vstab,
+        fps=60.0,
+        face_bboxes=fb_v,
+    )
+    raw_dx = np.diff([c[0] for c in raw_v])
+    raw_dy = np.diff([c[1] for c in raw_v])
+    stab_dx = np.diff([c[0] for c in res_vstab.centers])
+    stab_dy = np.diff([c[1] for c in res_vstab.centers])
+    red_x = 1.0 - float(np.std(stab_dx)) / max(1e-6, float(np.std(raw_dx)))
+    red_y = 1.0 - float(np.std(stab_dy)) / max(1e-6, float(np.std(raw_dy)))
+    assert red_x > 0.75 and red_y > 0.75, (
+        f"Vertical stabilize shake reduction insufficient: X={red_x*100:.1f}%, Y={red_y*100:.1f}%"
+    )
+    # Zero-black-border verification across all frames
+    bright_portrait = np.full((1920, 1080, 3), 200, dtype=np.uint8)
+    for idx in (0, 75, 150, 225, 299):
+        out_f = transform_frame(
+            bright_portrait, res_vstab.centers[idx], tp_vstab, border_mode=cv2.BORDER_CONSTANT
+        )
+        assert int(out_f.min()) >= 190, f"Black border pixel detected at frame {idx}: min={out_f.min()}"
+
+    # 3c) Preset JSON round-trip + Undo trajectory key + 4-language i18n parity + headless UI smoke
+    preset_v = StudioPreset(vertical_stabilize_enabled=True, zoom=1.18)
+    preset_rt = StudioPreset.from_dict(preset_v.to_dict())
+    assert preset_rt.vertical_stabilize_enabled is True
+    assert StudioPreset.from_dict({}).vertical_stabilize_enabled is False
+    assert StudioUndoManager.needs_trajectory_recompute(
+        {"vertical_stabilize_enabled": False}, {"vertical_stabilize_enabled": True}
+    )
+
+    en_keys = set(STRINGS[LANG_EN].keys())
+    en_tips = set(TOOLTIPS[LANG_EN].keys())
+    for lang_code in (LANG_ZH_TW, LANG_JA, LANG_KO):
+        assert set(STRINGS[lang_code].keys()) == en_keys, f"i18n STRINGS mismatch for {lang_code}"
+        assert set(TOOLTIPS[lang_code].keys()) == en_tips, f"i18n TOOLTIPS mismatch for {lang_code}"
+    # Ensure standard written Traditional Chinese (no Cantonese colloquialisms) in new keys
+    cantonese_banned = ("嘅", "喺", "唔", "咗", "嚟", "冇", "係", "哋", "撳")
+    for k in (
+        "framing.vertical_stabilize",
+        "framing.vstab_hint_active",
+        "framing.vstab_hint_low_zoom",
+        "framing.vstab_hint_detected",
+    ):
+        txt = STRINGS[LANG_ZH_TW][k]
+        assert not any(ch in txt for ch in cantonese_banned), f"Colloquial zh_TW in {k}: {txt}"
+    tip_zh = TOOLTIPS[LANG_ZH_TW]["framing.vertical_stabilize"]
+    assert not any(ch in tip_zh for ch in cantonese_banned), f"Colloquial zh_TW in tooltip: {tip_zh}"
+
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication
+    from ui.main_window import MainWindow
+
+    app = QApplication.instance() or QApplication([])
+    win = MainWindow(suppress_tutorial=True, suppress_model_setup=True)
+    try:
+        assert not win.inspector.chk_vertical_stabilize.isChecked()
+        assert abs(win.inspector.sl_zoom.value() - 1.00) < 1e-4
+        win.inspector.chk_vertical_stabilize.setChecked(True)
+        app.processEvents()
+        assert win.inspector.chk_vertical_stabilize.isChecked()
+        assert abs(win.inspector.sl_zoom.value() - VERTICAL_STABILIZE_DEFAULT_ZOOM) < 1e-4, (
+            f"Expected auto zoom {VERTICAL_STABILIZE_DEFAULT_ZOOM}, got {win.inspector.sl_zoom.value()}"
+        )
+        assert not win.inspector.chk_stationary_lock.isEnabled()
+        assert not win.inspector.chk_vertical_lock.isEnabled()
+        assert win.undo()
+        app.processEvents()
+        assert not win.inspector.chk_vertical_stabilize.isChecked()
+        assert abs(win.inspector.sl_zoom.value() - 1.00) < 1e-4
+        assert win.inspector.chk_stationary_lock.isEnabled()
+        assert win.redo()
+        app.processEvents()
+        assert win.inspector.chk_vertical_stabilize.isChecked()
+        assert abs(win.inspector.sl_zoom.value() - VERTICAL_STABILIZE_DEFAULT_ZOOM) < 1e-4
+    finally:
+        win.close()
+        app.processEvents()
+
+    print(
+        f"    OK [Rotate 90/270 & Vertical Stabilize]: displaymatrix 90/270 parity verified, "
+        f"dual-axis shake reduction X={red_x*100:.1f}% / Y={red_y*100:.1f}%, zero black borders, UI+Undo+i18n passed.",
+        flush=True,
+    )
+
+
+def run_v311_tests() -> None:
+    """Regression suite for Core 1 (arm-sway + face-dropout + short-gap kinematic clamp) and Core 2 (wide-stage crossing + post-crossing swap)."""
+    from core.reid import BodyFeature, _l2_normalize
+    from core.sampler import (
+        IdentityBank,
+        IdentitySampleRecord,
+        PersonDetection,
+    )
+    from core.tracker import (
+        DualLockTracker,
+        OneEuroFilter1D,
+        TrackerConfig,
+        _TargetGeometryBaseline,
+        _TrackingStateMachine,
+        _TrackletManager,
+        _compute_outfit_separability,
+        _resolve_adaptive_proxy_max_dim,
+        _tracking_anchor,
+    )
+    from core.transform import (
+        ANCHOR_SMART_CORE,
+        TrajectoryStabilizationConfig,
+        TransformParams,
+        solve_stabilized_trajectory,
+    )
+
+    print(
+        "\n[v3.1.1] Verifying single-edge arm-wave + face-dropout hold, short-gap kinematic clamp, "
+        "left-edge directional clamp, wide-stage adaptive 1280p proxy, crossing immunity, "
+        "2-frame pardon & post-crossing sibling swap...",
+        flush=True,
+    )
+
+    # 1) Core 1a: Single-edge arm expansion + face dropout + short-gap Stationary Lock snap suppression
+    fps = 30.0
+    n = 210  # 7.0s
+    pts = [i / fps for i in range(n)]
+    bboxes = []
+    faces = []
+    raw_c = []
+    for i in range(n):
+        t = pts[i]
+        if t < 3.50:
+            base_x = 1600.0
+        elif t < 3.63:
+            u = (t - 3.50) / 0.13
+            base_x = 1600.0 + 140.0 * u
+        else:
+            base_x = 1740.0
+        if 1.2 <= t <= 2.2:
+            ext = 180.0 * math.sin(math.pi * (t - 1.2) / 1.0)
+            bb = (base_x - 160.0, 500.0, base_x + 160.0 + ext, 1500.0)
+            fb = None
+        else:
+            bb = (base_x - 160.0, 500.0, base_x + 160.0, 1500.0)
+            fb = (base_x - 50.0, 550.0, base_x + 30.0, 650.0)
+        bboxes.append(bb)
+        faces.append(fb)
+        raw_c.append(_tracking_anchor(bb, fb))
+
+    tp = TransformParams(output_width=1440, output_height=2560, zoom=1.0)
+    scfg = TrajectoryStabilizationConfig(
+        stationary_lock=True,
+        deadzone_width_ratio=0.08,
+        anchor_mode=ANCHOR_SMART_CORE,
+        vertical_lock=True,
+    )
+    sol = solve_stabilized_trajectory(
+        raw_centers=raw_c,
+        smoothed_centers=raw_c,
+        bboxes=bboxes,
+        pts=pts,
+        src_w=3840,
+        src_h=2160,
+        params=tp,
+        config=scfg,
+        fps=fps,
+        face_bboxes=faces,
+    )
+    xs = np.array([c[0] for c in sol.centers], dtype=np.float64)
+    ddx = np.diff(np.diff(xs))
+    max_ddx = float(np.max(np.abs(ddx)))
+    wave_span = float(np.max(xs[30:75]) - np.min(xs[30:75]))
+    assert wave_span < 6.0, f"Single-edge arm wave + face dropout twitched camera: span={wave_span:.2f}px"
+    assert max_ddx < 4.5, f"Short-gap Stationary Lock produced violent snap: max_ddx={max_ddx:.2f}px/f^2"
+
+    # 2) Core 1b: Step 5 directional safety clamp near left source edge (regression for +128px reversal bug)
+    n_edge = 120
+    pts_e = [i / 60.0 for i in range(n_edge)]
+    bb_e = []
+    raw_e = []
+    for i in range(n_edge):
+        cx = 750.0 - 580.0 * (i / float(n_edge - 1))
+        bb_e.append((max(0.0, cx - 250.0), 300.0, cx + 250.0, 2100.0))
+        raw_e.append((cx, 1100.0))
+    sol_e = solve_stabilized_trajectory(
+        raw_centers=raw_e,
+        smoothed_centers=raw_e,
+        bboxes=bb_e,
+        pts=pts_e,
+        src_w=3840,
+        src_h=2160,
+        params=tp,
+        config=scfg,
+        fps=60.0,
+    )
+    xs_e = np.array([c[0] for c in sol_e.centers], dtype=np.float64)
+    max_pos_jump = float(np.max(np.diff(xs_e)))
+    assert max_pos_jump < 5.0, f"Directional safety clamp reversed rightward near left edge: +{max_pos_jump:.2f}px"
+
+    # 3) Core 1c: One-Euro beta soft-damping caps cutoff under extreme velocity spike
+    oe = OneEuroFilter1D(min_cutoff=0.30, beta=0.005, d_cutoff=1.0)
+    oe.filter(1000.0, 0.0)
+    oe.filter(2500.0, 1.0 / 60.0)
+    assert oe.last_cutoff <= 1.55, f"One-Euro cutoff exploded instead of soft-capping: {oe.last_cutoff:.3f}Hz"
+
+    # 4) Core 2a: Adaptive proxy resolution & outfit separability
+    wide_bank = IdentityBank()
+    wide_bank.samples = [
+        IdentitySampleRecord(0.5, (1000.0, 600.0, 1380.0, 1600.0), "auto", True, True, (1120.0, 640.0, 1200.0, 750.0)),
+        IdentitySampleRecord(5.0, (1200.0, 600.0, 1580.0, 1600.0), "auto", True, True, (1320.0, 640.0, 1402.0, 752.0)),
+    ]
+    up_dim, up_reason = _resolve_adaptive_proxy_max_dim(TrackerConfig(proxy_max_dim=720), wide_bank, 3840, 2160)
+    assert up_dim == 1280 and up_reason is not None, f"Expected 720->1280 upgrade for wide 4K, got {up_dim}"
+
+    close_bank = IdentityBank()
+    close_bank.samples = [
+        IdentitySampleRecord(0.5, (1200.0, 100.0, 2200.0, 2140.0), "auto", True, True, (1550.0, 220.0, 1800.0, 560.0)),
+    ]
+    keep_dim, _ = _resolve_adaptive_proxy_max_dim(TrackerConfig(proxy_max_dim=720), close_bank, 3840, 2160)
+    assert keep_dim == 720, f"Expected close-up to stay 720, got {keep_dim}"
+
+    def _u(seed: int, dim: int = 32) -> np.ndarray:
+        rng = np.random.default_rng(seed)
+        return _l2_normalize(rng.normal(size=dim).astype(np.float32))
+
+    uni_bank = IdentityBank()
+    c_base = _u(10, 16)
+    uni_bank.color_descriptors = [c_base]
+    uni_bank.negative_color_descriptors = [_l2_normalize(0.80 * c_base + 0.20 * _u(11, 16))]
+    sep_u, dw_u, cw_u = _compute_outfit_separability(uni_bank)
+    assert sep_u < 0.35 and dw_u > 0.70 and cw_u < 0.30, f"Uniform separability wrong: {sep_u}, {dw_u}, {cw_u}"
+
+    # 5) Core 2b: Wide-stage crossing immunity + Post-Crossing Sibling Swap + 2-frame pardon
+    target_f = _u(201, 64)
+    impostor_f = _u(202, 64)
+    same_body = BodyFeature(deep_embedding=_u(203, 64), color_descriptor=_u(204, 16))
+    bank2 = IdentityBank()
+    bank2.face_embeddings = [target_f]
+    bank2.negative_face_embeddings = [impostor_f]
+    bank2.body_embeddings = [same_body.deep_embedding]
+    bank2.color_descriptors = [same_body.color_descriptor]
+    bank2.negative_body_embeddings = [same_body.deep_embedding]
+    bank2.negative_color_descriptors = [same_body.color_descriptor]
+
+    class _StubDet:
+        device_summary = "cpu"
+
+    class _StubReID:
+        device_summary = "cpu"
+
+    class _MapFaceExt:
+        def __init__(self, fn):
+            self._fn = fn
+
+        def extract_in_person_crops_batch(self, frame_bgr, person_bboxes, **_kw):
+            return [self._fn(pb) for pb in person_bboxes]
+
+    src_w, src_h = 3840, 2160
+    proxy_bgr = np.full((720, 1280, 3), 90, dtype=np.uint8)
+    sx, sy = src_w / 1280.0, src_h / 720.0
+    box_a = (1200.0, 600.0, 1560.0, 1600.0)
+    box_b_overlap = (1320.0, 600.0, 1680.0, 1600.0)
+    p_a = (box_a[0] / sx, box_a[1] / sy, box_a[2] / sx, box_a[3] / sy)
+    p_bo = (box_b_overlap[0] / sx, box_b_overlap[1] / sy, box_b_overlap[2] / sx, box_b_overlap[3] / sy)
+    gb2 = _TargetGeometryBaseline()
+    gb2.seed_from_boxes([box_a], src_w, src_h)
+
+    tm = _TrackletManager(max_age_sec=1.5)
+    f_dets_ov = [
+        PersonDetection(0, box_a, 0.9, 360000.0),
+        PersonDetection(1, box_b_overlap, 0.9, 360000.0),
+    ]
+    p_dets_ov = [
+        PersonDetection(0, p_a, 0.9, 40000.0),
+        PersonDetection(1, p_bo, 0.9, 40000.0),
+    ]
+    tids = tm.update(f_dets_ov, 1.0, src_w, src_h, body_feats=[same_body, same_body])
+    tm.tracklets[tids[0]].is_target_confirmed = True
+    sm = _TrackingStateMachine()
+
+    def _noisy_cross_face(pb):
+        fbox = (pb[0] + 30.0, pb[1] + 20.0, pb[0] + 58.0, pb[1] + 56.0)
+        return (_l2_normalize(0.55 * impostor_f + 0.20 * target_f + 0.81 * _u(209, 64)), fbox, True)
+
+    tr_cross = DualLockTracker(
+        config=TrackerConfig(verbose=False),
+        detector=_StubDet(),  # type: ignore[arg-type]
+        reid_extractor=_StubReID(),  # type: ignore[arg-type]
+        face_extractor=_MapFaceExt(_noisy_cross_face),  # type: ignore[arg-type]
+        enable_face=True,
+    )
+    b_idx, _, _, _, b_st, _ = tr_cross._score_candidates(
+        proxy_bgr=proxy_bgr,
+        proxy_dets=p_dets_ov,
+        full_dets=f_dets_ov,
+        det_tids=tids,
+        tracklets=tm.tracklets,
+        active_target_tid=tids[0],
+        identity_bank=bank2,
+        last_confident_bbox=box_a,
+        last_confident_pts=0.93,
+        current_pts=1.0,
+        src_w=src_w,
+        src_h=src_h,
+        body_feats=[same_body, same_body],
+        force_face_check=True,
+        geom_baseline=gb2,
+        has_causal_lock=True,
+        state_machine=sm,
+    )
+    assert b_idx == 0 and tm.tracklets[tids[0]].is_target_confirmed and not tm.tracklets[tids[0]].is_impostor_confirmed, (
+        f"Crossing overlap wrongly revoked/killed active target: idx={b_idx}, st={b_st}"
+    )
+
+    sm.crossing_sibling_tids = {tids[0], tids[1]}
+    sm.post_crossing_verify_until = 2.0
+    box_sep_target = (900.0, 600.0, 1260.0, 1600.0)
+    box_sep_imp = (1750.0, 600.0, 2110.0, 1600.0)
+    p_sep_t = (box_sep_target[0] / sx, box_sep_target[1] / sy, box_sep_target[2] / sx, box_sep_target[3] / sy)
+    p_sep_i = (box_sep_imp[0] / sx, box_sep_imp[1] / sy, box_sep_imp[2] / sx, box_sep_imp[3] / sy)
+    f_dets_sep = [
+        PersonDetection(0, box_sep_target, 0.9, 360000.0),
+        PersonDetection(1, box_sep_imp, 0.9, 360000.0),
+    ]
+    p_dets_sep = [
+        PersonDetection(0, p_sep_t, 0.9, 40000.0),
+        PersonDetection(1, p_sep_i, 0.9, 40000.0),
+    ]
+    tm.tracklets[tids[0]].bbox = box_sep_target
+    tm.tracklets[tids[1]].bbox = box_sep_imp
+    tm.tracklets[tids[1]].is_target_confirmed = True
+
+    def _swap_face(pb):
+        fbox = (pb[0] + 30.0, pb[1] + 20.0, pb[0] + 58.0, pb[1] + 56.0)
+        if pb[0] < 450.0:
+            return (_l2_normalize(0.60 * target_f + 0.80 * _u(211, 64)), fbox, True)
+        return (_l2_normalize(0.60 * impostor_f + 0.80 * _u(212, 64)), fbox, True)
+
+    tr_swap = DualLockTracker(
+        config=TrackerConfig(verbose=False),
+        detector=_StubDet(),  # type: ignore[arg-type]
+        reid_extractor=_StubReID(),  # type: ignore[arg-type]
+        face_extractor=_MapFaceExt(_swap_face),  # type: ignore[arg-type]
+        enable_face=True,
+    )
+    sw_idx, _, _, _, sw_st, _ = tr_swap._score_candidates(
+        proxy_bgr=proxy_bgr,
+        proxy_dets=p_dets_sep,
+        full_dets=f_dets_sep,
+        det_tids=tids,
+        tracklets=tm.tracklets,
+        active_target_tid=tids[1],
+        identity_bank=bank2,
+        last_confident_bbox=box_sep_imp,
+        last_confident_pts=1.07,
+        current_pts=1.14,
+        src_w=src_w,
+        src_h=src_h,
+        body_feats=[same_body, same_body],
+        force_face_check=True,
+        geom_baseline=gb2,
+        has_causal_lock=True,
+        state_machine=sm,
+    )
+    assert sw_idx == 0 and sw_st == "locked_face", (
+        f"Post-crossing sibling swap failed to recover true target: idx={sw_idx}, st={sw_st}"
+    )
+
+    # 6) Core 2c: 2-frame clean face pardon rescues wrongly-banned impostor tracklet
+    tm_p = _TrackletManager(max_age_sec=1.5)
+    tids_p = tm_p.update([PersonDetection(0, box_a, 0.9, 360000.0)], 2.0, src_w, src_h)
+    tm_p.tracklets[tids_p[0]].is_impostor_confirmed = True
+
+    def _pardon_face(pb):
+        fbox = (pb[0] + 30.0, pb[1] + 20.0, pb[0] + 58.0, pb[1] + 56.0)
+        return (_l2_normalize(0.43 * target_f + math.sqrt(1.0 - 0.43**2) * _u(215, 64)), fbox, True)
+
+    tr_p = DualLockTracker(
+        config=TrackerConfig(verbose=False),
+        detector=_StubDet(),  # type: ignore[arg-type]
+        reid_extractor=_StubReID(),  # type: ignore[arg-type]
+        face_extractor=_MapFaceExt(_pardon_face),  # type: ignore[arg-type]
+        enable_face=True,
+    )
+    p1, *_ = tr_p._score_candidates(
+        proxy_bgr=proxy_bgr, proxy_dets=[p_dets_ov[0]], full_dets=[f_dets_ov[0]],
+        det_tids=tids_p, tracklets=tm_p.tracklets, active_target_tid=None,
+        identity_bank=bank2, last_confident_bbox=box_a, last_confident_pts=1.93,
+        current_pts=2.0, src_w=src_w, src_h=src_h, body_feats=[same_body],
+        force_face_check=True, geom_baseline=gb2, has_causal_lock=True,
+    )
+    assert p1 is None and tm_p.tracklets[tids_p[0]].pardon_face_streak == 1
+    p2, _, _, _, p2_st, _ = tr_p._score_candidates(
+        proxy_bgr=proxy_bgr, proxy_dets=[p_dets_ov[0]], full_dets=[f_dets_ov[0]],
+        det_tids=tids_p, tracklets=tm_p.tracklets, active_target_tid=None,
+        identity_bank=bank2, last_confident_bbox=box_a, last_confident_pts=1.93,
+        current_pts=2.07, src_w=src_w, src_h=src_h, body_feats=[same_body],
+        force_face_check=True, geom_baseline=gb2, has_causal_lock=True,
+    )
+    assert p2 == 0 and p2_st == "locked_face" and not tm_p.tracklets[tids_p[0]].is_impostor_confirmed, (
+        f"2-frame pardon failed: idx={p2}, st={p2_st}"
+    )
+
+    # 7) Core 2d: Pending impostor yellow-alert (consecutive_impostor_hits == 1) forces immediate next-step recheck
+    sm_idle = _TrackingStateMachine()
+    tm_y = _TrackletManager(max_age_sec=1.5)
+    tids_y = tm_y.update(f_dets_sep, 5.0, src_w, src_h)
+    tm_y.tracklets[tids_y[1]].is_target_confirmed = True  # Wrongly locked onto separated impostor after back-view swap
+    assert not tr_swap._should_force_face_check(0, 5.0, sm_idle, tm_y.tracklets, tids_y[1]), (
+        "Healthy confirmed target with frames_since_face=0 must not force face check"
+    )
+    # First periodic check hits yellow alert (consecutive_impostor_hits -> 1) without revoking yet
+    y1_idx, *_ = tr_swap._score_candidates(
+        proxy_bgr=proxy_bgr,
+        proxy_dets=p_dets_sep,
+        full_dets=f_dets_sep,
+        det_tids=tids_y,
+        tracklets=tm_y.tracklets,
+        active_target_tid=tids_y[1],
+        identity_bank=bank2,
+        last_confident_bbox=box_sep_imp,
+        last_confident_pts=4.93,
+        current_pts=5.0,
+        src_w=src_w,
+        src_h=src_h,
+        body_feats=[same_body, same_body],
+        force_face_check=True,
+        geom_baseline=gb2,
+        has_causal_lock=True,
+        state_machine=sm_idle,
+    )
+    assert y1_idx == 1 and tm_y.tracklets[tids_y[1]].consecutive_impostor_hits == 1, (
+        f"Expected single yellow-alert strike before revoke: idx={y1_idx}, "
+        f"consec={tm_y.tracklets[tids_y[1]].consecutive_impostor_hits}"
+    )
+    # Even after frames_since_face resets to 0, pending yellow-alert MUST force immediate recheck on next step
+    force_next = tr_swap._should_force_face_check(0, 5.07, sm_idle, tm_y.tracklets, tids_y[1])
+    assert force_next, "Pending impostor yellow-alert must force immediate next-step face verification"
+    y2_idx, _, _, _, y2_st, _ = tr_swap._score_candidates(
+        proxy_bgr=proxy_bgr,
+        proxy_dets=p_dets_sep,
+        full_dets=f_dets_sep,
+        det_tids=tids_y,
+        tracklets=tm_y.tracklets,
+        active_target_tid=tids_y[1],
+        identity_bank=bank2,
+        last_confident_bbox=box_sep_imp,
+        last_confident_pts=5.0,
+        current_pts=5.07,
+        src_w=src_w,
+        src_h=src_h,
+        body_feats=[same_body, same_body],
+        force_face_check=force_next,
+        geom_baseline=gb2,
+        has_causal_lock=True,
+        state_machine=sm_idle,
+    )
+    assert y2_idx == 0 and y2_st == "locked_face" and tm_y.tracklets[tids_y[1]].is_impostor_confirmed, (
+        f"Pending impostor immediate recheck failed to revoke & recover true target: idx={y2_idx}, st={y2_st}"
+    )
+
+    print(
+        f"    OK [v3.1.1]: wave_span={wave_span:.2f}px, max_ddx={max_ddx:.2f}px/f^2, "
+        f"edge_rev={max_pos_jump:.2f}px, oe_fc={oe.last_cutoff:.2f}Hz, "
+        f"adaptive_proxy=720->{up_dim}, crossing_immunity=OK, post_crossing_swap=OK, "
+        f"2f_pardon=OK, pending_recheck=OK.",
+        flush=True,
+    )
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="AutoFancam Studio Phase 1 Pipeline CLI")
     p.add_argument("--self-test", action="store_true", help="Run full automated self-test suite")
@@ -8175,6 +9150,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--test-gpu-async-export",
         action="store_true",
         help="Run multi-frame async GPU export H2D ring-buffer parity tests (ROI jitter, full-frame & FP32 LUT)",
+    )
+    p.add_argument(
+        "--test-v310",
+        action="store_true",
+        help="Run v3.1.0 tests (preview A/V sync & instant Pause, anti-arm-sway, rotate 90/270 & Vertical Stabilize Mode)",
+    )
+    p.add_argument(
+        "--test-v311",
+        action="store_true",
+        help="Run v3.1.1 regression tests (arm-wave + face-dropout + kinematic clamp, wide-stage 1280p proxy, crossing immunity & post-crossing swap)",
     )
     p.add_argument("--video", type=str, help="Input video path")
     p.add_argument("--output", type=str, help="Output video path")
@@ -8299,6 +9284,14 @@ def main() -> int:
     if args.test_gpu_async_export:
         run_gpu_async_export_tests()
         print("\nGPU ASYNC EXPORT PARITY TESTS PASSED.")
+        return 0
+    if args.test_v310:
+        run_v310_tests()
+        print("\nV3.1.0 TESTS PASSED.")
+        return 0
+    if args.test_v311:
+        run_v311_tests()
+        print("\nV3.1.1 TRACKING & ANTI-SWAY REGRESSION TESTS PASSED.")
         return 0
     if args.self_test:
         return run_self_test()

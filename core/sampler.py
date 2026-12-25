@@ -319,6 +319,41 @@ def extract_keyframes(
             h_full, w_full = full_bgr.shape[:2]
             proxy_bgr = _resize_for_proxy(full_bgr, proxy_max_dim)
             detections = det.detect(proxy_bgr, conf=conf, scale_to=(w_full, h_full))
+
+            # Auto-recover dark/empty intro, outro, or blackout keyframes by probing nearby timestamps
+            luma_now = float(np.mean(cv2.cvtColor(proxy_bgr, cv2.COLOR_BGR2GRAY))) if proxy_bgr.size > 0 else 0.0
+            if (not detections or luma_now < 12.0) and duration >= 4.0:
+                n_ts = len(timestamps)
+                if idx == n_ts - 1:
+                    probe_deltas = (-2.0, -4.0, -6.0, -8.0, -10.0, -12.0)
+                elif idx == 0:
+                    probe_deltas = (2.0, 4.0, 6.0, 8.0)
+                else:
+                    probe_deltas = (1.5, -1.5, 3.0, -3.0)
+                for delta in probe_deltas:
+                    cand_t = float(ts) + delta
+                    if norm_ranges:
+                        cand_t = clamp_timestamp_to_ranges(cand_t, norm_ranges)
+                    else:
+                        cand_t = max(0.05, min(max(0.05, duration - 0.05), cand_t))
+                    if abs(cand_t - float(frame_data.pts)) < 0.25:
+                        continue
+                    alt_fd = reader.read_frame_at_time(cand_t)
+                    if alt_fd is None or alt_fd.bgr is None:
+                        continue
+                    alt_full = alt_fd.bgr
+                    ah, aw = alt_full.shape[:2]
+                    alt_proxy = _resize_for_proxy(alt_full, proxy_max_dim)
+                    alt_luma = float(np.mean(cv2.cvtColor(alt_proxy, cv2.COLOR_BGR2GRAY))) if alt_proxy.size > 0 else 0.0
+                    if alt_luma < 12.0:
+                        continue
+                    alt_dets = det.detect(alt_proxy, conf=conf, scale_to=(aw, ah))
+                    if alt_dets:
+                        frame_data = alt_fd
+                        full_bgr = alt_full
+                        detections = alt_dets
+                        break
+
             keyframes.append(
                 SampledKeyframe(
                     sample_index=idx,

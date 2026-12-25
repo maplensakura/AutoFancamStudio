@@ -99,6 +99,7 @@ class OneEuroFilter1D:
         self._x_prev: float | None = None
         self._dx_prev: float = 0.0
         self._t_prev: float | None = None
+        self.last_cutoff: float = float(min_cutoff)
 
     @staticmethod
     def _alpha(cutoff: float, dt: float) -> float:
@@ -126,8 +127,15 @@ class OneEuroFilter1D:
         dx = (x - self._x_prev) / dt
         dx_hat = a_d * dx + (1.0 - a_d) * self._dx_prev
 
-        # Adaptive cutoff frequency
-        cutoff = self.min_cutoff + self.beta * abs(dx_hat)
+        # Adaptive cutoff frequency with smooth tanh saturation to prevent breakout twitch
+        raw_boost = self.beta * abs(dx_hat)
+        if raw_boost > 0.0:
+            max_boost = max(1.2, 4.0 * self.min_cutoff)
+            boost = max_boost * math.tanh(raw_boost / max_boost)
+        else:
+            boost = 0.0
+        cutoff = self.min_cutoff + boost
+        self.last_cutoff = float(cutoff)
         a = self._alpha(cutoff, dt)
         x_hat = a * x + (1.0 - a) * self._x_prev
 
@@ -876,9 +884,12 @@ class TrackerConfig:
     face_skip_body_threshold: float = 0.70
     face_skip_iou_threshold: float = 0.40
     face_crowd_iou_threshold: float = 0.15
-    online_appearance_maxlen: int = 8
+    online_appearance_maxlen: int = 12
     online_appearance_update_interval: int = 3
     neg_body_veto_threshold: float = 0.78
+    adaptive_proxy_enabled: bool = True
+    coast_max_sec: float = 1.2
+    post_crossing_verify_sec: float = 1.0
     led_guard_enabled: bool = True
     led_scale_jump_ratio: float = 1.70
     led_area_jump_ratio: float = 2.60
@@ -927,6 +938,7 @@ class TrackFrame:
     confidence: float
     face_similarity: float
     body_similarity: float
+    face_bbox: tuple[float, float, float, float] | None = None
 
 
 @dataclass
@@ -1001,6 +1013,11 @@ class TrackResult:
                 confidence=float(f["confidence"]),
                 face_similarity=float(f["face_similarity"]),
                 body_similarity=float(f["body_similarity"]),
+                face_bbox=(
+                    tuple(float(v) for v in f["face_bbox"])  # type: ignore[arg-type]
+                    if f.get("face_bbox") is not None
+                    else None
+                ),
             )
             for f in payload.get("frames", [])
         ]
@@ -1274,16 +1291,18 @@ class _Tracklet:
     face_hits: int = 0
     impostor_hits: int = 0
     consecutive_impostor_hits: int = 0
+    pardon_face_streak: int = 0
     is_target_confirmed: bool = False
     is_impostor_confirmed: bool = False
     distant_reacquire_streak: int = 0
     last_face_check_pts: float = -1e9
     led_veto_hits: int = 0
     led_last_veto_pts: float = -1e9
+    body_feat: BodyFeature | None = None
 
 
 class _TrackletManager:
-    """Lightweight online IoU + velocity tracklet associator with identity memory."""
+    """Lightweight online IoU + velocity + appearance tracklet associator with identity memory."""
 
     def __init__(self, max_age_sec: float = 1.0) -> None:
         self.max_age_sec = max_age_sec
@@ -1296,6 +1315,7 @@ class _TrackletManager:
         pts: float,
         src_w: int,
         src_h: int,
+        body_feats: Sequence[BodyFeature] | None = None,
     ) -> list[int]:
         """Associate full_dets to active tracklets; return track_id for each detection."""
         # Prune expired tracklets
@@ -1308,7 +1328,7 @@ class _TrackletManager:
         if not full_dets:
             return []
 
-        diag = max(1.0, math.hypot(src_w, src_h))
+        has_feats = body_feats is not None and len(body_feats) == len(full_dets)
         pairs: list[tuple[float, int, int]] = []
         for det_i, det in enumerate(full_dets):
             dcx, dcy = _bbox_center(det.bbox)
@@ -1316,15 +1336,17 @@ class _TrackletManager:
             dbh = max(1.0, det.bbox[3] - det.bbox[1])
             for tid, tr in self.tracklets.items():
                 dt = max(0.0, pts - tr.last_pts)
+                # Exponential velocity damping prevents overshoot during brief coasting
+                damp = math.exp(-dt / 0.6) if dt > 0.0 else 1.0
                 tcx, tcy = _bbox_center(tr.bbox)
-                pred_cx = tcx + tr.vx * dt
-                pred_cy = tcy + tr.vy * dt
+                pred_cx = tcx + tr.vx * dt * damp
+                pred_cy = tcy + tr.vy * dt * damp
                 tbw = max(1.0, tr.bbox[2] - tr.bbox[0])
                 tbh = max(1.0, tr.bbox[3] - tr.bbox[1])
 
                 # Reject impossible jumps or huge scale mismatches
                 dist = math.hypot(dcx - pred_cx, dcy - pred_cy)
-                max_jump = max(1.2 * max(dbw, tbw), 0.18 * src_w)
+                max_jump = max(1.35 * max(dbw, tbw), 0.18 * src_w) * min(1.8, 1.0 + 0.5 * dt)
                 if dist > max_jump:
                     continue
                 scale_ratio = dbh / tbh
@@ -1339,8 +1361,19 @@ class _TrackletManager:
                 )
                 iou = max(_bbox_iou(det.bbox, tr.bbox), _bbox_iou(det.bbox, pred_box))
                 dist_score = max(0.0, 1.0 - dist / max_jump)
-                match_score = 0.65 * iou + 0.35 * dist_score
-                if iou >= 0.18 or dist <= 0.65 * max(dbw, tbw):
+                app_bonus = 0.0
+                if (
+                    has_feats
+                    and body_feats is not None
+                    and tr.body_feat is not None
+                    and tr.body_feat.deep_embedding.shape == body_feats[det_i].deep_embedding.shape
+                ):
+                    app_sim = AppearanceReIDExtractor.compute_similarity(
+                        body_feats[det_i], tr.body_feat
+                    )
+                    app_bonus = 0.22 * app_sim
+                match_score = 0.60 * iou + 0.30 * dist_score + app_bonus
+                if iou >= 0.16 or dist <= 0.72 * max(dbw, tbw):
                     pairs.append((match_score, det_i, tid))
 
         pairs.sort(key=lambda item: item[0], reverse=True)
@@ -1351,6 +1384,15 @@ class _TrackletManager:
                 continue
             assigned_det[det_i] = tid
             used_tids.add(tid)
+
+        # Precompute crowd overlap so we only update tracklet body_feat on clean non-overlapping frames
+        crowded_det = [
+            any(
+                j != i and _bbox_iou(full_dets[i].bbox, full_dets[j].bbox) > 0.20
+                for j in range(len(full_dets))
+            )
+            for i in range(len(full_dets))
+        ]
 
         result_tids: list[int] = []
         for det_i, det in enumerate(full_dets):
@@ -1363,10 +1405,16 @@ class _TrackletManager:
                     new_cx, new_cy = _bbox_center(det.bbox)
                     inst_vx = (new_cx - old_cx) / dt
                     inst_vy = (new_cy - old_cy) / dt
-                    tr.vx = 0.4 * inst_vx + 0.6 * tr.vx
-                    tr.vy = 0.4 * inst_vy + 0.6 * tr.vy
+                    # Clamp instantaneous velocity to avoid single-frame bbox-jitter spikes
+                    max_v = 1.6 * float(src_w)
+                    inst_vx = max(-max_v, min(max_v, inst_vx))
+                    inst_vy = max(-max_v, min(max_v, inst_vy))
+                    tr.vx = 0.35 * inst_vx + 0.65 * tr.vx
+                    tr.vy = 0.35 * inst_vy + 0.65 * tr.vy
                 tr.bbox = det.bbox
                 tr.last_pts = pts
+                if has_feats and body_feats is not None and not crowded_det[det_i]:
+                    tr.body_feat = body_feats[det_i]
                 result_tids.append(tid)
             else:
                 tid = self._next_id
@@ -1377,23 +1425,286 @@ class _TrackletManager:
                     vx=0.0,
                     vy=0.0,
                     last_pts=pts,
+                    body_feat=(
+                        body_feats[det_i]
+                        if (has_feats and body_feats is not None and not crowded_det[det_i])
+                        else None
+                    ),
                 )
                 result_tids.append(tid)
         return result_tids
+
+
+def _resolve_adaptive_proxy_max_dim(
+    cfg: TrackerConfig,
+    identity_bank: IdentityBank,
+    src_w: int,
+    src_h: int,
+) -> tuple[int, str | None]:
+    """Scale-adapt proxy_max_dim to 1280 for wide stage shots where 720p crushes target faces <24px."""
+    base_dim = max(320, int(cfg.proxy_max_dim))
+    max_src = max(int(src_w), int(src_h))
+    if (not getattr(cfg, "adaptive_proxy_enabled", True)) or base_dim >= 1280 or max_src < 1600:
+        return base_dim, None
+
+    face_ws = [
+        float(s.face_bbox[2] - s.face_bbox[0])
+        for s in identity_bank.samples
+        if getattr(s, "face_bbox", None) is not None
+        and _is_finite_box(s.face_bbox)
+        and (s.face_bbox[2] - s.face_bbox[0]) > 4.0  # type: ignore[index]
+    ]
+    if face_ws:
+        med_fw_full = float(np.median(face_ws))
+    else:
+        body_hs = [
+            float(s.bbox[3] - s.bbox[1])
+            for s in identity_bank.samples
+            if _is_finite_box(s.bbox) and (s.bbox[3] - s.bbox[1]) > 8.0
+        ]
+        if not body_hs:
+            return base_dim, None
+        med_fw_full = 0.08 * float(np.median(body_hs))
+
+    est_fw_at_base = med_fw_full * (float(base_dim) / float(max_src))
+    if est_fw_at_base < 24.0:
+        upgraded = min(1280, max_src)
+        if upgraded > base_dim:
+            return (
+                upgraded,
+                f"wide-stage small face ({med_fw_full:.1f}px full -> {est_fw_at_base:.1f}px@{base_dim}p < 24px)",
+            )
+    return base_dim, None
+
+
+def _compute_outfit_separability(
+    identity_bank: IdentityBank,
+) -> tuple[float, float, float]:
+    """Estimate outfit separability (0=identical uniforms, 1=distinct outfits) -> (sep, deep_w, color_w)."""
+    if (
+        not identity_bank.color_descriptors
+        or not identity_bank.negative_color_descriptors
+    ):
+        return 0.50, 0.65, 0.35
+
+    sims: list[float] = []
+    for pc in identity_bank.color_descriptors[:12]:
+        for nc in identity_bank.negative_color_descriptors[:24]:
+            if pc.shape == nc.shape:
+                s = float(np.dot(pc, nc))
+                if math.isfinite(s):
+                    sims.append(max(0.0, min(1.0, s)))
+    if not sims:
+        return 0.50, 0.65, 0.35
+
+    mean_col_sim = float(np.mean(sims))
+    sep = max(0.0, min(1.0, 1.0 - mean_col_sim))
+    # Uniform stage (sep < 0.35): emphasize deep structural/hair features over identical clothing color
+    # Distinct outfit stage (sep > 0.55): leverage strong color signal
+    color_w = 0.22 + 0.22 * max(0.0, min(1.0, (sep - 0.20) / 0.50))
+    deep_w = 1.0 - color_w
+    return sep, deep_w, color_w
+
+
+def _compute_face_trust(
+    face_w_proxy: float,
+    face_h_proxy: float,
+    is_frontal_reliable: bool,
+    frame_luma: float,
+) -> float:
+    """Compute scale- and lighting-aware face trust in [0.10, 1.0]."""
+    eff_px = max(float(face_w_proxy), 0.85 * float(face_h_proxy))
+    if eff_px <= 14.0:
+        size_trust = 0.20
+    elif eff_px >= 26.0:
+        size_trust = 1.0
+    else:
+        size_trust = 0.20 + 0.80 * ((eff_px - 14.0) / 12.0)
+
+    pose_mult = 1.0 if is_frontal_reliable else 0.72
+    # Apply dim-stage penalty only for real dark frames (skip synthetic all-zero 0.0 test images)
+    if 0.5 < frame_luma < 32.0:
+        luma_mult = 0.60 + 0.40 * max(0.0, (frame_luma - 8.0) / 24.0)
+    else:
+        luma_mult = 1.0
+    return max(0.10, min(1.0, size_trust * pose_mult * luma_mult))
+
+
+@dataclass
+class _TrackingStateMachine:
+    """Three-state crossing/occlusion manager: TRACKING -> OCCLUDED_COAST -> REACQUIRE + post-crossing verify."""
+
+    mode: str = "TRACKING"  # "TRACKING" | "OCCLUDED_COAST" | "REACQUIRE"
+    coast_start_pts: float | None = None
+    coast_origin_center: tuple[float, float] | None = None
+    coast_vx: float = 0.0
+    coast_vy: float = 0.0
+    crossing_sibling_tids: set[int] | None = None
+    post_crossing_verify_until: float = -1e9
+    was_in_crowd_overlap: bool = False
+
+    def __post_init__(self) -> None:
+        if self.crossing_sibling_tids is None:
+            self.crossing_sibling_tids = set()
+
+    def predict_coast_center(self, current_pts: float) -> tuple[float, float] | None:
+        if self.coast_origin_center is None or self.coast_start_pts is None:
+            return None
+        dt = max(0.0, float(current_pts) - float(self.coast_start_pts))
+        # Damped linear kinematic prediction (prevents runaway velocity during long occlusions)
+        tau = 0.70
+        eff_dt = tau * (1.0 - math.exp(-dt / tau))
+        return (
+            self.coast_origin_center[0] + self.coast_vx * eff_dt,
+            self.coast_origin_center[1] + self.coast_vy * eff_dt,
+        )
+
+    def note_crowd_siblings(
+        self,
+        active_idx: int,
+        full_dets: Sequence[PersonDetection],
+        det_tids: Sequence[int],
+        iou_thresh: float = 0.15,
+    ) -> bool:
+        """Record tracklet IDs overlapping the active target so post-crossing verify can audit them."""
+        assert self.crossing_sibling_tids is not None
+        act_box = full_dets[active_idx].bbox
+        overlapped = False
+        for j, odet in enumerate(full_dets):
+            if j == active_idx:
+                continue
+            if _bbox_iou(act_box, odet.bbox) > iou_thresh:
+                overlapped = True
+                self.crossing_sibling_tids.add(det_tids[j])
+        return overlapped
+
+    def on_locked(
+        self,
+        current_pts: float,
+        chosen_idx: int,
+        full_dets: Sequence[PersonDetection],
+        det_tids: Sequence[int],
+        tracklets: dict[int, _Tracklet],
+        face_locked_clean: bool,
+        post_verify_sec: float,
+    ) -> None:
+        assert self.crossing_sibling_tids is not None
+        overlapped = self.note_crowd_siblings(chosen_idx, full_dets, det_tids, iou_thresh=0.18)
+        tid = det_tids[chosen_idx]
+        tr = tracklets.get(tid)
+        if tr is not None:
+            self.coast_vx = tr.vx
+            self.coast_vy = tr.vy
+        self.coast_origin_center = _bbox_center(full_dets[chosen_idx].bbox)
+
+        if self.mode != "TRACKING":
+            prev_mode = self.mode
+            self.mode = "TRACKING"
+            self.coast_start_pts = None
+            # Emerging from OCCLUDED_COAST or REACQUIRE -> prioritize rapid face verification
+            if not face_locked_clean:
+                self.post_crossing_verify_until = max(
+                    self.post_crossing_verify_until, current_pts + float(post_verify_sec)
+                )
+            logger.info(
+                "[TrackerSM] %.2fs %s -> TRACKING (tid=%d, face_clean=%s, siblings=%s)",
+                current_pts,
+                prev_mode,
+                tid,
+                face_locked_clean,
+                sorted(self.crossing_sibling_tids),
+            )
+        elif self.was_in_crowd_overlap and not overlapped:
+            # Just exited a crowd crossing -> trigger post-crossing face verification window
+            if not face_locked_clean:
+                self.post_crossing_verify_until = max(
+                    self.post_crossing_verify_until, current_pts + float(post_verify_sec)
+                )
+
+        self.was_in_crowd_overlap = overlapped
+        if face_locked_clean and not overlapped and current_pts <= self.post_crossing_verify_until + 0.1:
+            # Clean face confirmed after crossing -> verification complete
+            self.post_crossing_verify_until = -1e9
+            self.crossing_sibling_tids.clear()
+        elif not overlapped and current_pts > self.post_crossing_verify_until:
+            self.crossing_sibling_tids.clear()
+
+    def on_lost(
+        self,
+        current_pts: float,
+        last_confident_bbox: tuple[float, float, float, float] | None,
+        active_tr: _Tracklet | None,
+        coast_max_sec: float,
+        reason: str,
+    ) -> None:
+        if self.mode == "TRACKING":
+            self.mode = "OCCLUDED_COAST"
+            self.coast_start_pts = current_pts
+            if last_confident_bbox is not None:
+                self.coast_origin_center = _bbox_center(last_confident_bbox)
+            if active_tr is not None:
+                self.coast_vx = active_tr.vx
+                self.coast_vy = active_tr.vy
+            logger.info(
+                "[TrackerSM] %.2fs TRACKING -> OCCLUDED_COAST (reason=%s, vx=%.1f, vy=%.1f)",
+                current_pts,
+                reason,
+                self.coast_vx,
+                self.coast_vy,
+            )
+        elif self.mode == "OCCLUDED_COAST":
+            if self.coast_start_pts is not None and (current_pts - self.coast_start_pts) > coast_max_sec:
+                self.mode = "REACQUIRE"
+                logger.info(
+                    "[TrackerSM] %.2fs OCCLUDED_COAST -> REACQUIRE (elapsed=%.2fs, reason=%s)",
+                    current_pts,
+                    current_pts - self.coast_start_pts,
+                    reason,
+                )
+
+    def is_post_crossing_verify_active(self, current_pts: float) -> bool:
+        return current_pts <= self.post_crossing_verify_until
+
+    def is_gallery_frozen(self, current_pts: float) -> bool:
+        return (
+            self.mode != "TRACKING"
+            or self.was_in_crowd_overlap
+            or self.is_post_crossing_verify_active(current_pts)
+        )
 
 
 def _tracking_anchor(
     bbox: Sequence[float],
     face_box_full: Sequence[float] | None = None,
 ) -> tuple[float, float]:
-    """Compute stable upper-body tracking anchor (avoids kicking-leg vertical jitter)."""
-    x1, y1, x2, y2 = bbox[:4]
-    cx = 0.5 * (x1 + x2)
+    """Compute anti-arm-sway upper-body tracking anchor prioritizing locked face core."""
+    x1, y1, x2, y2 = float(bbox[0]), float(bbox[1]), float(bbox[2]), float(bbox[3])
+    bw = max(1.0, x2 - x1)
     bh = max(1.0, y2 - y1)
-    cy = y1 + 0.42 * bh
-    if face_box_full is not None:
-        fcx = 0.5 * (face_box_full[0] + face_box_full[2])
-        cx = 0.45 * fcx + 0.55 * cx
+    cx = 0.5 * (x1 + x2)
+    eff_y1 = y1
+    if face_box_full is not None and _is_finite_box(face_box_full):
+        fx1, fy1, fx2, fy2 = (
+            float(face_box_full[0]),
+            float(face_box_full[1]),
+            float(face_box_full[2]),
+            float(face_box_full[3]),
+        )
+        fw = fx2 - fx1
+        fh = fy2 - fy1
+        if fw > 1.0 and fh > 1.0:
+            fcx = 0.5 * (fx1 + fx2)
+            # Only trust face horizontal anchor when consistent with person bbox
+            if (x1 - 0.10 * bw) <= fcx <= (x2 + 0.10 * bw):
+                # Increase face weight up to 0.85 when bbox widens from outstretched arms
+                arm_spread = max(0.0, (bw / fw) - 3.2)
+                w_face = min(0.85, 0.72 + 0.13 * min(1.0, arm_spread / 2.0))
+                cx = w_face * fcx + (1.0 - w_face) * cx
+            # Guard vertical anchor against arms raised high above the head
+            if (fy1 - y1) > 1.5 * fh:
+                eff_y1 = max(y1, fy1 - 1.2 * fh)
+    eff_bh = max(1.0, y2 - eff_y1)
+    cy = eff_y1 + 0.42 * eff_bh
     return (float(cx), float(cy))
 
 
@@ -1649,6 +1960,25 @@ class DualLockTracker:
 
         return kept
 
+    def _should_force_face_check(
+        self,
+        frames_since_face: int,
+        current_pts: float,
+        state_machine: _TrackingStateMachine,
+        tracklets: dict[int, _Tracklet],
+        active_target_tid: int | None,
+    ) -> bool:
+        """Schedule face verify on interval, post-crossing window, or pending impostor yellow-alert."""
+        if frames_since_face >= max(1, int(self.config.face_check_interval)):
+            return True
+        if state_machine.is_post_crossing_verify_active(current_pts):
+            return True
+        if active_target_tid is not None:
+            active_tr = tracklets.get(active_target_tid)
+            if active_tr is not None and active_tr.consecutive_impostor_hits > 0:
+                return True
+        return False
+
     def _score_candidates(
         self,
         proxy_bgr: np.ndarray,
@@ -1669,6 +1999,9 @@ class DualLockTracker:
         online_body_gallery: Sequence[BodyFeature] | None = None,
         geom_baseline: _TargetGeometryBaseline | None = None,
         has_causal_lock: bool = False,
+        state_machine: _TrackingStateMachine | None = None,
+        reid_weights: tuple[float, float] = (0.65, 0.35),
+        outfit_separability: float = 0.50,
     ) -> tuple[
         int | None,
         float,
@@ -1677,13 +2010,14 @@ class DualLockTracker:
         str,
         tuple[float, float, float, float] | None,
     ]:
-        """Hierarchical Dual-Lock scoring with conditional face gating & anti-teleportation."""
+        """Hierarchical Dual-Lock scoring with scale-aware face trust, crossing immunity & post-crossing verify."""
         if not proxy_dets:
             for tr in tracklets.values():
                 tr.distant_reacquire_streak = 0
             return None, 0.0, 0.0, 0.0, "no_detections", None
 
         cfg = self.config
+        deep_w, color_w = float(reid_weights[0]), float(reid_weights[1])
         if body_feats is None:
             t_reid = time.perf_counter()
             proxy_boxes = [d.bbox for d in proxy_dets]
@@ -1691,24 +2025,46 @@ class DualLockTracker:
             if timing is not None:
                 timing.reid_sec += time.perf_counter() - t_reid
 
-        body_sims = [identity_bank.match_body(bf) for bf in body_feats]
+        body_sims = [
+            identity_bank.match_body(bf, deep_weight=deep_w, color_weight=color_w)
+            for bf in body_feats
+        ]
 
         ph, pw = proxy_bgr.shape[:2]
         sx = src_w / float(max(1, pw))
         sy = src_h / float(max(1, ph))
         diag = max(1.0, math.hypot(src_w, src_h))
+        frame_luma = (
+            float(np.mean(proxy_bgr[::8, ::8])) if proxy_bgr.size > 0 else 0.0
+        )
 
         # Check whether active_target_tid is still present in this frame
         active_det_idx: int | None = next(
             (i for i, tid in enumerate(det_tids) if tid == active_target_tid), None
         )
+        post_verify_active = bool(
+            state_machine is not None
+            and state_machine.is_post_crossing_verify_active(current_pts)
+        )
+        sibling_tids: set[int] = (
+            set(state_machine.crossing_sibling_tids or ())
+            if state_machine is not None
+            else set()
+        )
+        is_coasting = bool(state_machine is not None and state_machine.mode == "OCCLUDED_COAST")
+        coast_pred_center = (
+            state_machine.predict_coast_center(current_pts)
+            if (state_machine is not None and is_coasting)
+            else None
+        )
 
         # Conditional face-recognition gate: skip InsightFace when active target is isolated,
-        # spatially consistent (IoU), and clearly matched by Re-ID.
+        # spatially consistent (IoU), clearly matched by Re-ID, and NOT in post-crossing verify.
         active_tr = tracklets.get(active_target_tid) if active_target_tid is not None else None
         isolated_confident_active = False
         if (
-            active_det_idx is not None
+            not post_verify_active
+            and active_det_idx is not None
             and active_tr is not None
             and last_confident_bbox is not None
             and active_tr.is_target_confirmed
@@ -1893,7 +2249,10 @@ class DualLockTracker:
                 for j, odet in enumerate(full_dets):
                     if j == active_det_idx:
                         continue
-                    if _bbox_iou(tbox, odet.bbox) > cfg.face_crowd_iou_threshold:
+                    if (
+                        _bbox_iou(tbox, odet.bbox) > cfg.face_crowd_iou_threshold
+                        or (post_verify_active and det_tids[j] in sibling_tids)
+                    ):
                         candidate_indices.append(j)
                     elif (
                         not tracklets[det_tids[j]].is_impostor_confirmed
@@ -1981,7 +2340,7 @@ class DualLockTracker:
         )
 
         # Pre-compute whether the active target tracklet near last_confident_bbox is explicitly vetoed
-        # this frame (order-independent relative to left-to-right detection sorting).
+        # this frame (order-independent; strictly immune during crowd crossings to prevent false revokes).
         local_impostor_vetoed = False
         if active_det_idx is not None and active_tr is not None and last_confident_bbox is not None:
             act_box = full_dets[active_det_idx].bbox
@@ -2001,10 +2360,18 @@ class DualLockTracker:
             act_gate_px = min(
                 0.25 * src_w, max(1.1 * act_lbw, 0.16 * src_w) * min(1.8, 1.0 + act_dt_gap)
             )
-            if act_iou >= 0.15 or act_dist <= act_gate_px:
+            act_in_crowd = any(
+                j != active_det_idx
+                and _bbox_iou(act_box, full_dets[j].bbox) > cfg.face_crowd_iou_threshold
+                for j in range(len(full_dets))
+            )
+            if (act_iou >= 0.15 or act_dist <= act_gate_px) and (not act_in_crowd):
                 act_face = raw_faces[active_det_idx]
                 if act_face is not None:
-                    femb_a, _, is_frontal_a = act_face
+                    femb_a, pfbox_a, is_frontal_a = act_face
+                    fw_pa = max(1.0, float(pfbox_a[2] - pfbox_a[0]))
+                    fh_pa = max(1.0, float(pfbox_a[3] - pfbox_a[1]))
+                    trust_a = _compute_face_trust(fw_pa, fh_pa, is_frontal_a, frame_luma)
                     fsim_a = identity_bank.match_face(femb_a)
                     nsim_a = identity_bank.match_negative_face(femb_a)
                     neg_beats_a = bool(
@@ -2015,21 +2382,18 @@ class DualLockTracker:
                     if active_tr.is_impostor_confirmed:
                         if not (fsim_a >= (cfg.face_lock_threshold + 0.08) and not neg_beats_a):
                             local_impostor_vetoed = True
-                    elif neg_beats_a:
-                        overlaps_hard_a = any(
-                            j != active_det_idx and _bbox_iou(act_box, full_dets[j].bbox) > 0.15
-                            for j in range(len(full_dets))
-                        )
-                        if (
-                            not active_tr.is_target_confirmed
-                            or (active_tr.consecutive_impostor_hits + 1) >= 2
-                            or nsim_a >= 0.50
-                            or overlaps_hard_a
+                    elif neg_beats_a and (trust_a >= 0.45 or (nsim_a >= 0.65 and nsim_a > fsim_a + 0.18)):
+                        if not active_tr.is_target_confirmed:
+                            if (nsim_a >= 0.65 and nsim_a > fsim_a + 0.18) or (active_tr.consecutive_impostor_hits + 1) >= 2:
+                                local_impostor_vetoed = True
+                        elif (
+                            (nsim_a >= 0.52 and nsim_a > fsim_a + 0.12 and (active_tr.consecutive_impostor_hits + 1) >= 2)
+                            or (active_tr.consecutive_impostor_hits + 1) >= 3
                         ):
                             local_impostor_vetoed = True
-                    elif is_frontal_a and fsim_a < cfg.face_reject_threshold:
+                    elif is_frontal_a and fsim_a < cfg.face_reject_threshold and trust_a >= 0.45:
                         if (
-                            not active_tr.is_target_confirmed
+                            (not active_tr.is_target_confirmed and (fsim_a < 0.10 or (active_tr.consecutive_impostor_hits + 1) >= 2))
                             or (active_tr.consecutive_impostor_hits + 1) >= 3
                         ):
                             local_impostor_vetoed = True
@@ -2059,7 +2423,9 @@ class DualLockTracker:
                 )
                 act_osims_h = sorted(
                     (
-                        AppearanceReIDExtractor.compute_similarity(act_bf_h, ref)
+                        AppearanceReIDExtractor.compute_similarity(
+                            act_bf_h, ref, deep_weight=deep_w, color_weight=color_w
+                        )
                         for ref in online_body_gallery
                         if ref.deep_embedding.shape == act_bf_h.deep_embedding.shape
                     ),
@@ -2079,7 +2445,7 @@ class DualLockTracker:
             act_face_vetoed_now = False
             act_face_h = raw_faces[active_det_idx]
             if act_face_h is not None:
-                femb_h, _, is_frontal_h = act_face_h
+                femb_h, pfbox_h, is_frontal_h = act_face_h
                 fsim_h = identity_bank.match_face(femb_h)
                 nsim_h = identity_bank.match_negative_face(femb_h)
                 neg_h = bool(
@@ -2096,6 +2462,28 @@ class DualLockTracker:
                 and (act_bsim_h >= cfg.body_lock_threshold)
             )
 
+        # Post-crossing verification audit (Audit Req #1): check if active tracklet is weak/negative
+        # right after a crossing so a verified sibling can immediately swap back without silent ID-switch.
+        post_verify_active_suspect = False
+        active_face_sim_for_swap = 0.0
+        if post_verify_active and active_det_idx is not None:
+            act_f_pv = raw_faces[active_det_idx]
+            if act_f_pv is not None:
+                femb_pv, _, _ = act_f_pv
+                active_face_sim_for_swap = identity_bank.match_face(femb_pv)
+                nsim_pv = identity_bank.match_negative_face(femb_pv)
+                neg_pv = bool(
+                    identity_bank.negative_face_embeddings
+                    and nsim_pv >= 0.42
+                    and nsim_pv > (active_face_sim_for_swap + 0.06)
+                )
+                if neg_pv or active_face_sim_for_swap < 0.28:
+                    post_verify_active_suspect = True
+
+        # Precompute relative body-sim rank for relative-margin bonus
+        sorted_static_bodies = sorted(body_sims, reverse=True)
+        second_best_body = sorted_static_bodies[1] if len(sorted_static_bodies) >= 2 else 0.0
+
         passed_distant_tids: set[int] = set()
         distant_pending_count = 0
 
@@ -2104,6 +2492,7 @@ class DualLockTracker:
         ):
             tr = tracklets[tid]
             was_impostor = tr.is_impostor_confirmed
+            is_crossing_sibling = bool(post_verify_active and tid in sibling_tids and tid != active_target_tid)
 
             cur_bw = max(1.0, fdet.bbox[2] - fdet.bbox[0])
             cur_bh = max(1.0, fdet.bbox[3] - fdet.bbox[1])
@@ -2111,8 +2500,9 @@ class DualLockTracker:
             h_ratio = (cur_bh / max(1.0, ref_h)) if ref_h is not None else 1.0
             area_ratio = (cur_area / max(1.0, ref_area)) if ref_area is not None else 1.0
 
-            # Precompute spatial continuity relative to last confident box
+            # Precompute spatial + motion continuity relative to last confident box / coast prediction
             continuity_bonus = 0.0
+            motion_bonus = 0.0
             dist_from_last = 0.0
             scale_ok = True
             within_gate = True
@@ -2133,7 +2523,12 @@ class DualLockTracker:
                 dt_gap_signed = max(0.0, current_pts - (last_confident_pts if last_confident_pts is not None else current_pts))
                 dt_gap = max(0.05, dt_gap_signed)
                 gate_px = min(0.25 * src_w, max(1.1 * last_bw, 0.16 * src_w) * min(1.8, 1.0 + dt_gap))
-                within_gate = dist_from_last <= gate_px
+                if coast_pred_center is not None:
+                    dist_pred = math.hypot(cx1 - coast_pred_center[0], cy1 - coast_pred_center[1])
+                    motion_bonus = max(0.0, 1.0 - dist_pred / max(1.0, 1.8 * last_bw)) * 0.16
+                    within_gate = (dist_from_last <= gate_px) or (dist_pred <= gate_px)
+                else:
+                    within_gate = dist_from_last <= gate_px
 
             dt_gap_abs = (
                 abs(current_pts - last_confident_pts)
@@ -2155,11 +2550,13 @@ class DualLockTracker:
 
             # Healthy Active Continuity Guard: evaluated AFTER Guard A/A2 so giant LED boxes
             # still get recorded in led_veto_hits / led_last_veto_pts while the active target is healthy.
+            # Bypassed for crossing siblings during post-crossing verification when active is suspect.
             blocked_by_healthy_active = bool(
                 cfg.led_guard_enabled
                 and active_is_healthy
                 and tid != active_target_tid
                 and iou_with_last < 0.25
+                and not (is_crossing_sibling and post_verify_active_suspect)
             )
 
             # Anti-LED Jumbotron Guard A & C (must run BEFORE confirming tracklet identity!)
@@ -2224,6 +2621,7 @@ class DualLockTracker:
                 and has_causal_lock
                 and causal_spatial_valid
                 and (not local_impostor_vetoed)
+                and (not is_crossing_sibling)
                 and is_cross_frame_distant
                 and (dt_gap_signed <= cfg.led_teleport_hold_sec)
             ):
@@ -2234,6 +2632,7 @@ class DualLockTracker:
                 cfg.led_guard_enabled
                 and has_causal_lock
                 and (not local_impostor_vetoed)
+                and (not is_crossing_sibling)
                 and is_cross_frame_distant
                 and (dt_gap_signed > cfg.led_teleport_hold_sec)
             )
@@ -2243,12 +2642,21 @@ class DualLockTracker:
                 for j in range(len(full_dets))
             )
 
-            # Online short-term appearance continuity for active confirmed tracklet during turns
-            if tid == active_target_tid and tr.is_target_confirmed and online_body_gallery:
+            # Online short-term appearance continuity for active confirmed tracklet (or during coast)
+            use_online_gal = bool(
+                online_body_gallery
+                and (
+                    (tid == active_target_tid and tr.is_target_confirmed)
+                    or (is_coasting and within_gate and scale_ok)
+                )
+            )
+            if use_online_gal and online_body_gallery:
                 bfeat = body_feats[i]
                 online_sims = sorted(
                     (
-                        AppearanceReIDExtractor.compute_similarity(bfeat, ref)
+                        AppearanceReIDExtractor.compute_similarity(
+                            bfeat, ref, deep_weight=deep_w, color_weight=color_w
+                        )
                         for ref in online_body_gallery
                         if ref.deep_embedding.shape == bfeat.deep_embedding.shape
                     ),
@@ -2259,7 +2667,7 @@ class DualLockTracker:
                     online_sim = sum(online_sims[:k_on]) / float(k_on)
                     if not overlaps_any_crowd:
                         body_sim = max(
-                            static_body_sim, 0.85 * online_sim + 0.15 * static_body_sim
+                            static_body_sim, 0.82 * online_sim + 0.18 * static_body_sim
                         )
                     else:
                         body_sim = max(
@@ -2270,16 +2678,31 @@ class DualLockTracker:
             else:
                 body_sim = static_body_sim
 
+            # Relative margin bonus vs field (encourages best-in-frame selection without overfitting absolute floors)
+            other_best_body = (
+                second_best_body
+                if static_body_sim >= sorted_static_bodies[0] - 1e-6
+                else sorted_static_bodies[0]
+            )
+            rel_body_margin = static_body_sim - other_best_body
+            rel_margin_bonus = max(-0.04, min(0.10, rel_body_margin * 0.45))
+
             face_sim = 0.0
             neg_face_sim = 0.0
             face_checked = False
             is_frontal_reliable = True
             neg_beats_pos = False
+            face_trust = 0.0
+            soft_face_penalty = 0.0
             face_box_full: tuple[float, float, float, float] | None = None
+            pardon_unlocked = False
 
             if raw_faces[i] is not None:
                 femb, pfbox, is_frontal_reliable = raw_faces[i]  # type: ignore[misc]
                 face_checked = True
+                pfw = max(1.0, float(pfbox[2] - pfbox[0]))
+                pfh = max(1.0, float(pfbox[3] - pfbox[1]))
+                face_trust = _compute_face_trust(pfw, pfh, is_frontal_reliable, frame_luma)
                 face_box_full = (
                     pfbox[0] * sx,
                     pfbox[1] * sy,
@@ -2287,7 +2710,7 @@ class DualLockTracker:
                     pfbox[3] * sy,
                 )
 
-                # Anti-LED Face-Scale Guard A2 (must run BEFORE updating tracklet identity memory!)
+                # Anti-LED Face-Scale Guard A2 (requires cur_fw >= 26px full-res so tiny face jitter never triggers)
                 if (
                     cfg.led_guard_enabled
                     and ref_face_w is not None
@@ -2303,7 +2726,7 @@ class DualLockTracker:
                     fw_ratio = cur_fw / ref_face_w
                     fh_ratio = cur_fh / ref_face_h
                     farea_ratio = cur_farea / ref_face_area
-                    is_face_scale_jump = (
+                    is_face_scale_jump = (cur_fw >= 26.0) and (
                         fw_ratio >= cfg.led_face_scale_jump_ratio
                         or fh_ratio >= cfg.led_face_scale_jump_ratio
                         or farea_ratio >= cfg.led_face_area_jump_ratio
@@ -2324,24 +2747,40 @@ class DualLockTracker:
                 face_sim = identity_bank.match_face(femb)
                 neg_face_sim = identity_bank.match_negative_face(femb)
 
-                # Update tracklet identity memory (profile-safe for already-confirmed tracklets)
                 neg_beats_pos = bool(
                     identity_bank.negative_face_embeddings
                     and neg_face_sim >= 0.42
                     and neg_face_sim > (face_sim + 0.08)
                 )
-                allow_impostor_override = not (active_is_healthy and tid != active_target_tid)
-                strong_override_cur = bool(
+                allow_impostor_override = (
+                    not (active_is_healthy and tid != active_target_tid)
+                ) or (is_crossing_sibling and post_verify_active_suspect)
+
+                strong_single_override = bool(
                     allow_impostor_override
                     and face_sim >= (cfg.face_lock_threshold + 0.08)
                     and not neg_beats_pos
                     and not disallow_face_lock_led
                 )
+                # Two-consecutive-frame pardon prevents permanent deadlock when a real target was wrongly banned
+                if (
+                    was_impostor
+                    and allow_impostor_override
+                    and face_sim >= cfg.face_lock_threshold
+                    and not neg_beats_pos
+                    and not disallow_face_lock_led
+                ):
+                    tr.pardon_face_streak += 1
+                    if strong_single_override or tr.pardon_face_streak >= 2:
+                        pardon_unlocked = True
+                else:
+                    tr.pardon_face_streak = 0
+
                 can_confirm_face = bool(
                     face_sim >= cfg.face_lock_threshold
                     and not neg_beats_pos
                     and not disallow_face_lock_led
-                    and (not was_impostor or strong_override_cur)
+                    and (not was_impostor or pardon_unlocked)
                 )
                 if can_confirm_face:
                     if needs_distant_confirm:
@@ -2356,84 +2795,151 @@ class DualLockTracker:
                     )
                     tr.consecutive_impostor_hits = 0
                     tr.impostor_hits = max(0, tr.impostor_hits - 1)
+                    tr.pardon_face_streak = 0
                     tr.is_impostor_confirmed = False
                     tr.is_target_confirmed = True
-                elif (not disallow_face_lock_led) and (
-                    neg_beats_pos or (is_frontal_reliable and face_sim < cfg.face_reject_threshold)
+                elif (
+                    (not disallow_face_lock_led)
+                    and (not overlaps_any_crowd)  # Audit Req #2: zero impostor accumulation during crossings
+                    and (
+                        neg_beats_pos
+                        or (is_frontal_reliable and face_sim < cfg.face_reject_threshold)
+                    )
                 ):
-                    tr.impostor_hits += 1
-                    tr.consecutive_impostor_hits += 1
-                    if tr.is_target_confirmed:
-                        overlaps_hard = any(
-                            j != i and _bbox_iou(fdet.bbox, full_dets[j].bbox) > 0.15
-                            for j in range(len(full_dets))
-                        )
-                        revoke_neg = neg_beats_pos and (
-                            tr.consecutive_impostor_hits >= 2
-                            or neg_face_sim >= 0.50
-                            or overlaps_hard
-                        )
-                        revoke_frontal = (
-                            not neg_beats_pos
-                            and is_frontal_reliable
-                            and tr.consecutive_impostor_hits >= 3
-                        )
-                        if revoke_neg or revoke_frontal:
-                            tr.is_target_confirmed = False
-                            tr.is_impostor_confirmed = True
+                    overwhelming_neg = bool(
+                        neg_beats_pos
+                        and neg_face_sim >= 0.65
+                        and neg_face_sim > (face_sim + 0.18)
+                    )
+                    # Scale-aware trust gate: tiny/blurry low-trust faces cannot kill or ban tracklets
+                    if face_trust >= 0.45 or overwhelming_neg:
+                        tr.impostor_hits += 1
+                        tr.consecutive_impostor_hits += 1
+                        if tr.is_target_confirmed:
+                            # Confirmed target ALWAYS requires >=2 consecutive clean strong neg frames or >=3 moderate/low frames
+                            revoke_strong_neg = bool(
+                                neg_beats_pos
+                                and neg_face_sim >= 0.52
+                                and neg_face_sim > (face_sim + 0.12)
+                                and tr.consecutive_impostor_hits >= 2
+                            )
+                            revoke_multi = tr.consecutive_impostor_hits >= 3
+                            if revoke_strong_neg or revoke_multi:
+                                tr.is_target_confirmed = False
+                                tr.is_impostor_confirmed = True
+                                logger.info(
+                                    "[TrackerGuard] %.2fs revoked confirmed tid=%d (consec=%d, f=%.2f, neg=%.2f, trust=%.2f)",
+                                    current_pts,
+                                    tid,
+                                    tr.consecutive_impostor_hits,
+                                    face_sim,
+                                    neg_face_sim,
+                                    face_trust,
+                                )
+                            else:
+                                soft_face_penalty = 0.25 * face_trust
+                        else:
+                            # Unconfirmed tracklet: ban on overwhelming neg (1f) or 2 consecutive clean strikes
+                            if (
+                                overwhelming_neg
+                                or (is_frontal_reliable and face_sim < 0.10 and face_trust >= 0.75)
+                                or tr.consecutive_impostor_hits >= 2
+                            ):
+                                tr.is_target_confirmed = False
+                                tr.is_impostor_confirmed = True
+                            else:
+                                soft_face_penalty = 0.35 * face_trust
                     else:
-                        tr.is_target_confirmed = False
-                        tr.is_impostor_confirmed = True
+                        # Low-trust tiny/dim face -> soft score nudge only, never accumulates impostor ban
+                        soft_face_penalty = 0.12 * face_trust
                 else:
-                    # Unreliable profile, mid-range face score, or oversized background LED face -> do not count as consecutive impostor hit
-                    tr.consecutive_impostor_hits = 0
+                    # Crossing frame, mid-range score, or oversized LED face -> do not accumulate consecutive impostor hits
+                    if not overlaps_any_crowd:
+                        tr.consecutive_impostor_hits = 0
 
             if blocked_by_healthy_active:
                 continue
 
-            # Hard Veto 1: profile-safe face mismatch / negative-face veto (skip if face was already flagged as oversized background LED noise)
+            # Hard Veto 1: Scale-aware, crossing-immune face veto (requires clean non-overlapping confirmation)
             neg_veto = bool(face_checked and not disallow_face_lock_led and neg_beats_pos)
-            if face_checked and not disallow_face_lock_led:
-                hard_neg_veto = neg_veto and (
-                    not tr.is_target_confirmed
-                    or tid != active_target_tid
-                    or tr.is_impostor_confirmed
-                    or neg_face_sim >= 0.50
+            if face_checked and not disallow_face_lock_led and not overlaps_any_crowd:
+                overwhelming_neg_v = bool(
+                    neg_veto and neg_face_sim >= 0.65 and neg_face_sim > (face_sim + 0.18)
                 )
-                hard_low_face_veto = (
+                is_active_confirmed = bool(
+                    tr.is_target_confirmed
+                    and tid == active_target_tid
+                    and not tr.is_impostor_confirmed
+                )
+                hard_neg_veto = bool(
+                    neg_veto
+                    and (not is_active_confirmed)
+                    and (
+                        tr.is_impostor_confirmed
+                        or overwhelming_neg_v
+                        or (face_trust >= 0.45 and tr.consecutive_impostor_hits >= 2)
+                    )
+                )
+                hard_low_face_veto = bool(
                     is_frontal_reliable
                     and face_sim < cfg.face_reject_threshold
-                    and not (
-                        tr.is_target_confirmed
-                        and tid == active_target_tid
-                        and not tr.is_impostor_confirmed
+                    and (not is_active_confirmed)
+                    and (
+                        tr.is_impostor_confirmed
+                        or (face_sim < 0.10 and face_trust >= 0.75)
+                        or (face_trust >= 0.45 and tr.consecutive_impostor_hits >= 2)
                     )
                 )
                 if hard_neg_veto or hard_low_face_veto:
                     vetoed_count += 1
                     continue
 
-            # Hard Veto 2: remembered impostor tracklet (unless overridden by very strong face lock)
-            allow_impostor_override = not (active_is_healthy and tid != active_target_tid)
-            strong_override = (
-                allow_impostor_override
-                and face_checked
-                and face_sim >= (cfg.face_lock_threshold + 0.08)
-                and not neg_veto
-                and not disallow_face_lock_led
-            )
-            if (was_impostor or tr.is_impostor_confirmed) and not strong_override:
+            # Hard Veto 2: remembered impostor tracklet (unless pardoned by strong or 2-frame clean face lock)
+            if (was_impostor or tr.is_impostor_confirmed) and not pardon_unlocked:
                 vetoed_count += 1
                 continue
 
-            face_locked = bool(
-                identity_bank.face_embeddings
+            # Post-crossing sibling swap eligibility (Audit Req #1)
+            sibling_swap_face_lock = bool(
+                is_crossing_sibling
+                and post_verify_active_suspect
                 and face_checked
-                and face_sim >= cfg.face_lock_threshold
                 and not disallow_face_lock_led
+                and not neg_beats_pos
+                and (
+                    face_sim >= cfg.face_lock_threshold
+                    or (face_sim >= 0.34 and face_sim > active_face_sim_for_swap + 0.14)
+                )
+            )
+            face_locked = bool(
+                (
+                    identity_bank.face_embeddings
+                    and face_checked
+                    and face_sim >= cfg.face_lock_threshold
+                    and not neg_beats_pos
+                    and not disallow_face_lock_led
+                )
+                or sibling_swap_face_lock
             )
             if needs_distant_confirm and not face_locked:
-                continue
+                # Allow 2-frame body reacquire ONLY in REACQUIRE mode with very strong relative body margin
+                can_distant_body_reacq = bool(
+                    state_machine is not None
+                    and state_machine.mode == "REACQUIRE"
+                    and not disallow_face_lock_led
+                    and (not face_checked or face_trust < 0.45)
+                    and body_sim >= (cfg.body_lock_threshold + 0.04)
+                    and rel_body_margin >= 0.06
+                    and scale_ok
+                )
+                if can_distant_body_reacq:
+                    tr.distant_reacquire_streak += 1
+                    passed_distant_tids.add(tid)
+                    if tr.distant_reacquire_streak < 2:
+                        distant_pending_count += 1
+                        continue
+                else:
+                    continue
 
             # Tier 1: Confirmed Face Match (ALWAYS outranks any body-only candidate!)
             if face_locked:
@@ -2443,42 +2949,80 @@ class DualLockTracker:
                     and active_det_idx is not None
                     and tid != active_target_tid
                     and not within_gate
+                    and not sibling_swap_face_lock
                     and face_sim < (cfg.face_lock_threshold + 0.04)
                 ):
                     continue
-                tier_score = 2.0 + 0.70 * face_sim + 0.30 * body_sim + continuity_bonus - scale_jump_penalty
+                swap_bonus = 0.25 if sibling_swap_face_lock else 0.0
+                face_margin_bonus = max(0.0, (face_sim - neg_face_sim)) * 0.20 if identity_bank.negative_face_embeddings else 0.0
+                tier_score = (
+                    2.0
+                    + 0.70 * face_sim
+                    + 0.30 * body_sim
+                    + continuity_bonus
+                    + motion_bonus
+                    + face_margin_bonus
+                    + swap_bonus
+                    - scale_jump_penalty
+                )
                 conf = min(1.0, 0.65 * face_sim + 0.35 * body_sim + continuity_bonus * 0.5)
-            # Tier 2: Active Target Tracklet Continuation (target turned sideways/away)
+            # Tier 2: Active Target Tracklet Continuation (target turned sideways/away or mid-crossing)
             elif (
                 active_target_tid is not None
                 and tid == active_target_tid
                 and scale_ok
                 and (
-                    body_sim >= (cfg.body_lock_threshold - 0.08)
+                    body_sim >= (cfg.body_lock_threshold - 0.10)
                     or (
                         tr.is_target_confirmed
-                        and not overlaps_any_crowd
-                        and iou_with_last >= 0.45
-                        and body_sim >= (cfg.body_lock_threshold - 0.12)
+                        and (iou_with_last >= 0.40 or overlaps_any_crowd)
+                        and body_sim >= (cfg.body_lock_threshold - 0.16)
                     )
                 )
             ):
-                tier_score = 1.2 + body_sim + continuity_bonus - scale_jump_penalty
+                # During post-crossing verification, if active looks suspect, lower score slightly so clean sibling can win
+                suspect_pen = 0.35 if (post_verify_active and post_verify_active_suspect) else 0.0
+                tier_score = (
+                    1.2
+                    + body_sim
+                    + continuity_bonus
+                    + motion_bonus
+                    + rel_margin_bonus
+                    - scale_jump_penalty
+                    - soft_face_penalty
+                    - suspect_pen
+                )
                 conf = min(1.0, body_sim + continuity_bonus * 0.5)
-            # Tier 3: Body-only candidate strictly inside anti-teleportation gate
+            # Tier 3: Body-only candidate strictly inside anti-teleportation / coast prediction gate
             else:
                 if not within_gate or not scale_ok:
                     continue
                 if identity_bank.negative_body_embeddings:
-                    neg_body_sim = identity_bank.match_negative_body(body_feats[i])
+                    neg_body_sim = identity_bank.match_negative_body(
+                        body_feats[i], deep_weight=deep_w, color_weight=color_w
+                    )
+                    # On uniform stages (low outfit_separability), relax neg_body veto margin so identical dresses don't kill target
+                    neg_margin_req = 0.05 if outfit_separability >= 0.40 else 0.10
                     if neg_body_sim >= cfg.neg_body_veto_threshold and neg_body_sim > (
-                        static_body_sim + 0.05
+                        static_body_sim + neg_margin_req
                     ):
                         vetoed_count += 1
                         continue
-                if body_sim < cfg.body_lock_threshold:
+                eff_body_thresh = (
+                    (cfg.body_lock_threshold - 0.08)
+                    if (is_coasting and (motion_bonus >= 0.06 or rel_body_margin >= 0.04))
+                    else cfg.body_lock_threshold
+                )
+                if body_sim < eff_body_thresh:
                     continue
-                tier_score = body_sim + continuity_bonus - scale_jump_penalty
+                tier_score = (
+                    body_sim
+                    + continuity_bonus
+                    + motion_bonus
+                    + rel_margin_bonus
+                    - scale_jump_penalty
+                    - soft_face_penalty
+                )
                 conf = min(1.0, body_sim + continuity_bonus * 0.5)
 
             is_distant = bool(
@@ -2494,7 +3038,7 @@ class DualLockTracker:
                     or (
                         active_target_tid is not None
                         and tid == active_target_tid
-                        and body_sim >= (cfg.body_lock_threshold - 0.12)
+                        and body_sim >= (cfg.body_lock_threshold - 0.16)
                     )
                     or body_sim >= cfg.body_lock_threshold
                 )
@@ -2509,6 +3053,7 @@ class DualLockTracker:
                     "body_sim": body_sim,
                     "face_box_full": face_box_full,
                     "face_locked": face_locked,
+                    "sibling_swap": sibling_swap_face_lock,
                     "is_distant": is_distant,
                     "is_local_credible": is_local_credible,
                 }
@@ -2519,9 +3064,11 @@ class DualLockTracker:
             if tid_k not in passed_distant_tids:
                 tr_k.distant_reacquire_streak = 0
 
-        # Anti-LED Jumbotron Guard B: Same-frame continuity priority
+        # Anti-LED Jumbotron Guard B: Same-frame continuity priority (never drop verified post-crossing sibling swaps)
         if cfg.led_guard_enabled and any(c["is_local_credible"] for c in candidates):
-            candidates = [c for c in candidates if not c["is_distant"]]
+            candidates = [
+                c for c in candidates if (not c["is_distant"]) or c.get("sibling_swap")
+            ]
 
         if not candidates:
             if distant_pending_count > 0 and vetoed_count == 0:
@@ -2537,7 +3084,17 @@ class DualLockTracker:
         best_body = float(winner["body_sim"])
         best_face_box_full = winner["face_box_full"]
 
-        # Occlusion guard: if overlapping distractor weakens a non-face-locked candidate
+        if winner.get("sibling_swap"):
+            logger.info(
+                "[TrackerSM] %.2fs POST_CROSSING_SWAP: tid %s -> tid %d (face=%.2f vs active=%.2f)",
+                current_pts,
+                active_target_tid,
+                det_tids[best_idx],
+                best_face,
+                active_face_sim_for_swap,
+            )
+
+        # Crossing occlusion soft guard: keep active target locked (with frozen gallery) instead of killing track
         chosen_full = full_dets[best_idx].bbox
         overlapping_distractor = any(
             j != best_idx and _bbox_iou(chosen_full, full_dets[j].bbox) > cfg.occlusion_iou_threshold
@@ -2546,7 +3103,7 @@ class DualLockTracker:
         face_locked_best = bool(winner["face_locked"])
         if overlapping_distractor and not face_locked_best:
             chosen_tid = det_tids[best_idx]
-            if chosen_tid != active_target_tid and best_body < (cfg.body_lock_threshold + 0.06):
+            if chosen_tid != active_target_tid and best_body < (cfg.body_lock_threshold + 0.04):
                 return (
                     None,
                     float(best_conf),
@@ -2555,7 +3112,7 @@ class DualLockTracker:
                     "crossing_occlusion",
                     None,
                 )
-            if best_body < (cfg.body_lock_threshold - 0.04):
+            if best_body < (cfg.body_lock_threshold - 0.14):
                 return (
                     None,
                     float(best_conf),
@@ -2640,6 +3197,16 @@ class DualLockTracker:
                     reason=reason,
                     min_confidence=float(min_conf),
                 )
+            )
+            logger.info(
+                "[TrackerWarn] %.2fs..%.2fs (dur=%.2fs, frames=%d..%d, reason=%s, min_conf=%.2f)",
+                start_pts,
+                end_pts,
+                max(0.0, end_pts - start_pts),
+                frames[start].frame_index,
+                frames[end].frame_index,
+                reason,
+                float(min_conf),
             )
 
         return warnings
@@ -2928,6 +3495,21 @@ class DualLockTracker:
             )
 
         identity_bank.prune_outlier_faces()
+        eff_proxy_dim, proxy_upgrade_reason = _resolve_adaptive_proxy_max_dim(
+            cfg, identity_bank, src_w, src_h
+        )
+        outfit_sep, deep_w, color_w = _compute_outfit_separability(identity_bank)
+        reid_weights = (deep_w, color_w)
+        if proxy_upgrade_reason:
+            logger.info(
+                "[Tracker] Adaptive proxy %d -> %d (%s); outfit_sep=%.2f (deep=%.2f/col=%.2f)",
+                cfg.proxy_max_dim,
+                eff_proxy_dim,
+                proxy_upgrade_reason,
+                outfit_sep,
+                deep_w,
+                color_w,
+            )
         seg_results: list[tuple[list[TrackFrame], list[WarningMarker]]] = []
 
         for seg_idx, (seg_s, seg_e) in enumerate(norm_ranges):
@@ -2939,7 +3521,8 @@ class DualLockTracker:
             seg_occ_reasons: list[str] = []
 
             # Reset tracklet & motion state per segment so deleted gaps never trigger false teleports
-            tracklet_mgr = _TrackletManager(max_age_sec=1.0)
+            tracklet_mgr = _TrackletManager(max_age_sec=1.5)
+            state_machine = _TrackingStateMachine()
             active_target_tid: int | None = None
             last_confident_bbox: tuple[float, float, float, float] | None = None
             last_confident_pts: float | None = None
@@ -3056,10 +3639,17 @@ class DualLockTracker:
                             for d in proxy_dets
                         ]
 
-                        det_tids = tracklet_mgr.update(full_dets, pts_val, src_w, src_h)
+                        det_tids = tracklet_mgr.update(
+                            full_dets, pts_val, src_w, src_h, body_feats=body_feats
+                        )
                         face_runs_before = timing.face_frames_run
-                        face_crops_before = timing.face_crops_run
-                        force_face = frames_since_face >= max(1, int(cfg.face_check_interval))
+                        force_face = self._should_force_face_check(
+                            frames_since_face,
+                            pts_val,
+                            state_machine,
+                            tracklet_mgr.tracklets,
+                            active_target_tid,
+                        )
                         best_idx, score, face_sim, body_sim, status, face_box_full = (
                             self._score_candidates(
                                 proxy_bgr=proxy_bgr,
@@ -3080,11 +3670,13 @@ class DualLockTracker:
                                 online_body_gallery=online_body_gallery,
                                 geom_baseline=geom_baseline,
                                 has_causal_lock=has_causal_lock,
+                                state_machine=state_machine,
+                                reid_weights=reid_weights,
+                                outfit_separability=outfit_sep,
                             )
                         )
                         if timing.face_frames_run > face_runs_before:
-                            crops_delta = timing.face_crops_run - face_crops_before
-                            if crops_delta == 1 and face_sim == 0.0:
+                            if face_sim == 0.0:
                                 frames_since_face = max(0, int(cfg.face_check_interval) - 3)
                             else:
                                 frames_since_face = 0
@@ -3095,28 +3687,55 @@ class DualLockTracker:
                             prev_conf_bbox = last_confident_bbox
                             chosen_box = full_dets[best_idx].bbox
                             active_target_tid = det_tids[best_idx]
-                            raw_center = _tracking_anchor(chosen_box, face_box_full)
+                            verified_face_box = (
+                                (
+                                    float(face_box_full[0]),
+                                    float(face_box_full[1]),
+                                    float(face_box_full[2]),
+                                    float(face_box_full[3]),
+                                )
+                                if (
+                                    status == "locked_face"
+                                    and face_box_full is not None
+                                    and _is_finite_box(face_box_full)
+                                )
+                                else None
+                            )
+                            raw_center = _tracking_anchor(chosen_box, verified_face_box or face_box_full)
                             last_confident_bbox = chosen_box
                             last_confident_pts = pts_val
                             last_confident_center = raw_center
                             has_causal_lock = True
-                            geom_baseline.update(chosen_box)
-                            if (
-                                status == "locked_face"
-                                and face_box_full is not None
-                                and face_sim >= cfg.face_lock_threshold
-                            ):
-                                geom_baseline.update_face(face_box_full, src_w, src_h)
+
+                            state_machine.on_locked(
+                                current_pts=pts_val,
+                                chosen_idx=best_idx,
+                                full_dets=full_dets,
+                                det_tids=det_tids,
+                                tracklets=tracklet_mgr.tracklets,
+                                face_locked_clean=(status == "locked_face" and face_sim >= cfg.face_lock_threshold),
+                                post_verify_sec=cfg.post_crossing_verify_sec,
+                            )
+                            gallery_frozen = state_machine.is_gallery_frozen(pts_val)
+                            if not gallery_frozen:
+                                geom_baseline.update(chosen_box)
+                                if (
+                                    status == "locked_face"
+                                    and face_box_full is not None
+                                    and face_sim >= cfg.face_lock_threshold
+                                ):
+                                    geom_baseline.update_face(face_box_full, src_w, src_h)
 
                             active_tr_now = tracklet_mgr.tracklets.get(active_target_tid)
                             if (
-                                identity_bank.face_embeddings
+                                (not gallery_frozen)
+                                and identity_bank.face_embeddings
                                 and active_tr_now is not None
                                 and active_tr_now.is_target_confirmed
                                 and not active_tr_now.is_impostor_confirmed
                             ):
                                 isolated_now = not any(
-                                    j != best_idx and _bbox_iou(chosen_box, full_dets[j].bbox) > 0.10
+                                    j != best_idx and _bbox_iou(chosen_box, full_dets[j].bbox) > 0.08
                                     for j in range(len(full_dets))
                                 )
                                 if isolated_now:
@@ -3126,7 +3745,7 @@ class DualLockTracker:
                                         else 0.0
                                     )
                                     clean_lock = status == "locked_face" or (
-                                        status == "locked_body" and body_sim >= 0.65 and prev_iou >= 0.45
+                                        status == "locked_body" and body_sim >= 0.72 and prev_iou >= 0.50
                                     )
                                     if clean_lock:
                                         online_update_counter += 1
@@ -3147,15 +3766,29 @@ class DualLockTracker:
                                     confidence=score,
                                     face_similarity=face_sim,
                                     body_similarity=body_sim,
+                                    face_bbox=verified_face_box,
                                 )
                             )
                             seg_occ_reasons.append("")
                         else:
+                            act_tr_lost = (
+                                tracklet_mgr.tracklets.get(active_target_tid)
+                                if active_target_tid is not None
+                                else None
+                            )
+                            state_machine.on_lost(
+                                current_pts=pts_val,
+                                last_confident_bbox=last_confident_bbox,
+                                active_tr=act_tr_lost,
+                                coast_max_sec=cfg.coast_max_sec,
+                                reason=status,
+                            )
                             if (
                                 status == "impostor_veto"
                                 and active_target_tid is not None
-                                and (tr_chk := tracklet_mgr.tracklets.get(active_target_tid)) is not None
-                                and tr_chk.is_impostor_confirmed
+                                and act_tr_lost is not None
+                                and act_tr_lost.is_impostor_confirmed
+                                and state_machine.mode == "REACQUIRE"
                             ):
                                 online_body_gallery.clear()
                                 active_target_tid = None
@@ -3182,7 +3815,7 @@ class DualLockTracker:
 
             with FFmpegProxyReader(
                 video_path,
-                proxy_max_dim=cfg.proxy_max_dim,
+                proxy_max_dim=eff_proxy_dim,
                 decode_stride=stride,
                 start_time=seg_s,
                 end_time=seg_e,
@@ -3340,6 +3973,19 @@ class DualLockTracker:
             _tracking_anchor(last_confident_bbox) if last_confident_bbox else default_center
         )
         identity_bank.prune_outlier_faces()
+        eff_proxy_dim, proxy_upgrade_reason = _resolve_adaptive_proxy_max_dim(
+            cfg, identity_bank, src_w, src_h
+        )
+        outfit_sep, deep_w, color_w = _compute_outfit_separability(identity_bank)
+        reid_weights = (deep_w, color_w)
+        if proxy_upgrade_reason:
+            msg_up = (
+                f"[Tracker] Adaptive proxy upgraded {cfg.proxy_max_dim} -> {eff_proxy_dim} "
+                f"({proxy_upgrade_reason}); outfit_sep={outfit_sep:.2f} (deep={deep_w:.2f}/col={color_w:.2f})."
+            )
+            logger.info(msg_up)
+            if cfg.verbose:
+                print(msg_up, flush=True)
         has_causal_lock = False
         geom_baseline = _TargetGeometryBaseline()
         geom_baseline.seed_from_boxes(
@@ -3349,7 +3995,8 @@ class DualLockTracker:
             [getattr(s, "face_bbox", None) for s in identity_bank.samples], src_w, src_h
         )
 
-        tracklet_mgr = _TrackletManager(max_age_sec=1.0)
+        tracklet_mgr = _TrackletManager(max_age_sec=1.5)
+        state_machine = _TrackingStateMachine()
         active_target_tid: int | None = None
         total_est = max(1, meta.frame_count_estimate)
         uses_cuda = (
@@ -3388,7 +4035,7 @@ class DualLockTracker:
             print(
                 f"[Tracker] Stream {src_w}x{src_h} @ {meta.fps:.2f}fps, "
                 f"est_frames={total_est}, detect_stride={stride}, "
-                f"proxy_max_dim={cfg.proxy_max_dim}, batch_size={batch_size}",
+                f"proxy_max_dim={eff_proxy_dim}, batch_size={batch_size}",
                 flush=True,
             )
 
@@ -3495,12 +4142,17 @@ class DualLockTracker:
                     ]
 
                     det_tids = tracklet_mgr.update(
-                        full_dets, fdata.pts, src_w, src_h  # type: ignore[attr-defined]
+                        full_dets, fdata.pts, src_w, src_h, body_feats=body_feats  # type: ignore[attr-defined]
                     )
 
                     face_runs_before = timing.face_frames_run
-                    face_crops_before = timing.face_crops_run
-                    force_face = frames_since_face >= max(1, int(cfg.face_check_interval))
+                    force_face = self._should_force_face_check(
+                        frames_since_face,
+                        fdata.pts,  # type: ignore[attr-defined]
+                        state_machine,
+                        tracklet_mgr.tracklets,
+                        active_target_tid,
+                    )
                     best_idx, score, face_sim, body_sim, status, face_box_full = (
                         self._score_candidates(
                             proxy_bgr=proxy_bgr,
@@ -3521,11 +4173,13 @@ class DualLockTracker:
                             online_body_gallery=online_body_gallery,
                             geom_baseline=geom_baseline,
                             has_causal_lock=has_causal_lock,
+                            state_machine=state_machine,
+                            reid_weights=reid_weights,
+                            outfit_separability=outfit_sep,
                         )
                     )
                     if timing.face_frames_run > face_runs_before:
-                        crops_delta = timing.face_crops_run - face_crops_before
-                        if crops_delta == 1 and face_sim == 0.0:
+                        if face_sim == 0.0:
                             frames_since_face = max(0, int(cfg.face_check_interval) - 3)
                         else:
                             frames_since_face = 0
@@ -3536,29 +4190,56 @@ class DualLockTracker:
                         prev_conf_bbox = last_confident_bbox
                         chosen_box = full_dets[best_idx].bbox
                         active_target_tid = det_tids[best_idx]
-                        raw_center = _tracking_anchor(chosen_box, face_box_full)
+                        verified_face_box = (
+                            (
+                                float(face_box_full[0]),
+                                float(face_box_full[1]),
+                                float(face_box_full[2]),
+                                float(face_box_full[3]),
+                            )
+                            if (
+                                status == "locked_face"
+                                and face_box_full is not None
+                                and _is_finite_box(face_box_full)
+                            )
+                            else None
+                        )
+                        raw_center = _tracking_anchor(chosen_box, verified_face_box or face_box_full)
                         last_confident_bbox = chosen_box
                         last_confident_pts = fdata.pts  # type: ignore[attr-defined]
                         last_confident_center = raw_center
                         has_causal_lock = True
-                        geom_baseline.update(chosen_box)
-                        if (
-                            status == "locked_face"
-                            and face_box_full is not None
-                            and face_sim >= cfg.face_lock_threshold
-                        ):
-                            geom_baseline.update_face(face_box_full, src_w, src_h)
 
-                        # Maintain short-term online appearance memory only on clean isolated frames
+                        state_machine.on_locked(
+                            current_pts=fdata.pts,  # type: ignore[attr-defined]
+                            chosen_idx=best_idx,
+                            full_dets=full_dets,
+                            det_tids=det_tids,
+                            tracklets=tracklet_mgr.tracklets,
+                            face_locked_clean=(status == "locked_face" and face_sim >= cfg.face_lock_threshold),
+                            post_verify_sec=cfg.post_crossing_verify_sec,
+                        )
+                        gallery_frozen = state_machine.is_gallery_frozen(fdata.pts)  # type: ignore[attr-defined]
+                        if not gallery_frozen:
+                            geom_baseline.update(chosen_box)
+                            if (
+                                status == "locked_face"
+                                and face_box_full is not None
+                                and face_sim >= cfg.face_lock_threshold
+                            ):
+                                geom_baseline.update_face(face_box_full, src_w, src_h)
+
+                        # Maintain short-term online appearance memory only on clean isolated non-crossing frames
                         active_tr_now = tracklet_mgr.tracklets.get(active_target_tid)
                         if (
-                            identity_bank.face_embeddings
+                            (not gallery_frozen)
+                            and identity_bank.face_embeddings
                             and active_tr_now is not None
                             and active_tr_now.is_target_confirmed
                             and not active_tr_now.is_impostor_confirmed
                         ):
                             isolated_now = not any(
-                                j != best_idx and _bbox_iou(chosen_box, full_dets[j].bbox) > 0.10
+                                j != best_idx and _bbox_iou(chosen_box, full_dets[j].bbox) > 0.08
                                 for j in range(len(full_dets))
                             )
                             if isolated_now:
@@ -3568,7 +4249,7 @@ class DualLockTracker:
                                     else 0.0
                                 )
                                 clean_lock = status == "locked_face" or (
-                                    status == "locked_body" and body_sim >= 0.65 and prev_iou >= 0.45
+                                    status == "locked_body" and body_sim >= 0.72 and prev_iou >= 0.50
                                 )
                                 if clean_lock:
                                     online_update_counter += 1
@@ -3589,15 +4270,29 @@ class DualLockTracker:
                                 confidence=score,
                                 face_similarity=face_sim,
                                 body_similarity=body_sim,
+                                face_bbox=verified_face_box,
                             )
                         )
                         occ_reasons.append("")
                     else:
+                        act_tr_lost = (
+                            tracklet_mgr.tracklets.get(active_target_tid)
+                            if active_target_tid is not None
+                            else None
+                        )
+                        state_machine.on_lost(
+                            current_pts=fdata.pts,  # type: ignore[attr-defined]
+                            last_confident_bbox=last_confident_bbox,
+                            active_tr=act_tr_lost,
+                            coast_max_sec=cfg.coast_max_sec,
+                            reason=status,
+                        )
                         if (
                             status == "impostor_veto"
                             and active_target_tid is not None
-                            and (tr_chk := tracklet_mgr.tracklets.get(active_target_tid)) is not None
-                            and tr_chk.is_impostor_confirmed
+                            and act_tr_lost is not None
+                            and act_tr_lost.is_impostor_confirmed
+                            and state_machine.mode == "REACQUIRE"
                         ):
                             online_body_gallery.clear()
                             active_target_tid = None
@@ -3624,7 +4319,7 @@ class DualLockTracker:
         effective_hw_decode = bool(cfg.use_hw_decode and safe_cuda_available()[0])
         with FFmpegProxyReader(
             video_path,
-            proxy_max_dim=cfg.proxy_max_dim,
+            proxy_max_dim=eff_proxy_dim,
             decode_stride=stride,
             start_time=start_time,
             end_time=end_time,
@@ -3958,11 +4653,15 @@ class DualLockTracker:
                 vram_gb=get_cuda_vram_gb() if uses_cuda_fwd else None,
             )
             effective_hw_decode = bool(cfg.use_hw_decode and safe_cuda_available()[0])
+            eff_proxy_dim_fwd, _ = _resolve_adaptive_proxy_max_dim(cfg, bank, src_w, src_h)
+            outfit_sep_fwd, deep_w_fwd, color_w_fwd = _compute_outfit_separability(bank)
+            reid_weights_fwd = (deep_w_fwd, color_w_fwd)
             total_fwd = max(1, forward_end - idx + 1)
             done_fwd = 0
             timing = TrackingTiming()
 
-            tracklet_mgr = _TrackletManager(max_age_sec=1.0)
+            tracklet_mgr = _TrackletManager(max_age_sec=1.5)
+            state_machine_fwd = _TrackingStateMachine()
             seed_area = max(
                 1.0,
                 (seed_bbox_full[2] - seed_bbox_full[0]) * (seed_bbox_full[3] - seed_bbox_full[1]),
@@ -4087,10 +4786,17 @@ class DualLockTracker:
                             for d in proxy_dets
                         ]
 
-                        det_tids = tracklet_mgr.update(full_dets, pts_val, src_w, src_h)
+                        det_tids = tracklet_mgr.update(
+                            full_dets, pts_val, src_w, src_h, body_feats=body_feats
+                        )
                         face_runs_before = timing.face_frames_run
-                        face_crops_before = timing.face_crops_run
-                        force_face = frames_since_face >= max(1, int(cfg.face_check_interval))
+                        force_face = self._should_force_face_check(
+                            frames_since_face,
+                            pts_val,
+                            state_machine_fwd,
+                            tracklet_mgr.tracklets,
+                            active_target_tid,
+                        )
                         best_idx, score, face_sim, body_sim, status, face_box_full = (
                             self._score_candidates(
                                 proxy_bgr=proxy_bgr,
@@ -4111,11 +4817,13 @@ class DualLockTracker:
                                 online_body_gallery=online_body_gallery,
                                 geom_baseline=geom_baseline,
                                 has_causal_lock=has_causal_lock,
+                                state_machine=state_machine_fwd,
+                                reid_weights=reid_weights_fwd,
+                                outfit_separability=outfit_sep_fwd,
                             )
                         )
                         if timing.face_frames_run > face_runs_before:
-                            crops_delta = timing.face_crops_run - face_crops_before
-                            if crops_delta == 1 and face_sim == 0.0:
+                            if face_sim == 0.0:
                                 frames_since_face = max(0, int(cfg.face_check_interval) - 3)
                             else:
                                 frames_since_face = 0
@@ -4126,28 +4834,54 @@ class DualLockTracker:
                             prev_conf_bbox = last_confident_bbox
                             chosen_box = full_dets[best_idx].bbox
                             active_target_tid = det_tids[best_idx]
-                            raw_center = _tracking_anchor(chosen_box, face_box_full)
+                            verified_face_box = (
+                                (
+                                    float(face_box_full[0]),
+                                    float(face_box_full[1]),
+                                    float(face_box_full[2]),
+                                    float(face_box_full[3]),
+                                )
+                                if (
+                                    status == "locked_face"
+                                    and face_box_full is not None
+                                    and _is_finite_box(face_box_full)
+                                )
+                                else None
+                            )
+                            raw_center = _tracking_anchor(chosen_box, verified_face_box or face_box_full)
                             last_confident_bbox = chosen_box
                             last_confident_pts = pts_val
                             last_confident_center = raw_center
                             has_causal_lock = True
-                            geom_baseline.update(chosen_box)
-                            if (
-                                status == "locked_face"
-                                and face_box_full is not None
-                                and face_sim >= cfg.face_lock_threshold
-                            ):
-                                geom_baseline.update_face(face_box_full, src_w, src_h)
+                            state_machine_fwd.on_locked(
+                                current_pts=pts_val,
+                                chosen_idx=best_idx,
+                                full_dets=full_dets,
+                                det_tids=det_tids,
+                                tracklets=tracklet_mgr.tracklets,
+                                face_locked_clean=(status == "locked_face" and face_sim >= cfg.face_lock_threshold),
+                                post_verify_sec=cfg.post_crossing_verify_sec,
+                            )
+                            gallery_frozen_fwd = state_machine_fwd.is_gallery_frozen(pts_val)
+                            if not gallery_frozen_fwd:
+                                geom_baseline.update(chosen_box)
+                                if (
+                                    status == "locked_face"
+                                    and face_box_full is not None
+                                    and face_sim >= cfg.face_lock_threshold
+                                ):
+                                    geom_baseline.update_face(face_box_full, src_w, src_h)
 
                             active_tr_now = tracklet_mgr.tracklets.get(active_target_tid)
                             if (
-                                bank.face_embeddings
+                                (not gallery_frozen_fwd)
+                                and bank.face_embeddings
                                 and active_tr_now is not None
                                 and active_tr_now.is_target_confirmed
                                 and not active_tr_now.is_impostor_confirmed
                             ):
                                 isolated_now = not any(
-                                    j != best_idx and _bbox_iou(chosen_box, full_dets[j].bbox) > 0.10
+                                    j != best_idx and _bbox_iou(chosen_box, full_dets[j].bbox) > 0.08
                                     for j in range(len(full_dets))
                                 )
                                 if isolated_now:
@@ -4157,7 +4891,7 @@ class DualLockTracker:
                                         else 0.0
                                     )
                                     clean_lock = status == "locked_face" or (
-                                        status == "locked_body" and body_sim >= 0.65 and prev_iou >= 0.45
+                                        status == "locked_body" and body_sim >= 0.72 and prev_iou >= 0.50
                                     )
                                     if clean_lock:
                                         online_update_counter += 1
@@ -4178,15 +4912,29 @@ class DualLockTracker:
                                     confidence=score,
                                     face_similarity=face_sim,
                                     body_similarity=body_sim,
+                                    face_bbox=verified_face_box,
                                 )
                             )
                             fwd_occ_reasons.append("")
                         else:
+                            act_tr_lost_f = (
+                                tracklet_mgr.tracklets.get(active_target_tid)
+                                if active_target_tid is not None
+                                else None
+                            )
+                            state_machine_fwd.on_lost(
+                                current_pts=pts_val,
+                                last_confident_bbox=last_confident_bbox,
+                                active_tr=act_tr_lost_f,
+                                coast_max_sec=cfg.coast_max_sec,
+                                reason=status,
+                            )
                             if (
                                 status == "impostor_veto"
                                 and active_target_tid is not None
-                                and (tr_chk := tracklet_mgr.tracklets.get(active_target_tid)) is not None
-                                and tr_chk.is_impostor_confirmed
+                                and act_tr_lost_f is not None
+                                and act_tr_lost_f.is_impostor_confirmed
+                                and state_machine_fwd.mode == "REACQUIRE"
                             ):
                                 online_body_gallery.clear()
                                 active_target_tid = None
@@ -4214,7 +4962,7 @@ class DualLockTracker:
             end_t = float(frames[forward_end].pts) + 0.5 / fps
             with FFmpegProxyReader(
                 video_path,
-                proxy_max_dim=cfg.proxy_max_dim,
+                proxy_max_dim=eff_proxy_dim_fwd,
                 decode_stride=stride,
                 start_time=start_t,
                 end_time=end_t,

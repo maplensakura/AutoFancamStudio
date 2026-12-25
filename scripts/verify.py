@@ -49,6 +49,8 @@ def main() -> int:
         ("v3.0.1 Tracking, Re-Lock, UTF-8 & 4:2:2 Decode Fixes", ["--test-v301"]),
         ("FP16 Compatibility, NaN Guards, VRAM Cap & Traceback Logging", ["--test-fp16-nan"]),
         ("GPU Async Export H2D Ring-Buffer Parity", ["--test-gpu-async-export"]),
+        ("v3.1.0 Preview A/V Sync, Anti-Arm-Sway & Vertical Stabilize", ["--test-v310"]),
+        ("v3.1.1 Wide-Stage Crossing, Post-Crossing Verify & Kinematic Anti-Sway", ["--test-v311"]),
     ]
     if args.full:
         suites.append(("Full End-to-End Self-Test", ["--self-test"]))

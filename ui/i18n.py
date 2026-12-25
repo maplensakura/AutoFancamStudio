@@ -264,6 +264,10 @@ STRINGS: dict[str, dict[str, str]] = {
         "framing.anchor_bbox_center": "Standard BBox Center",
         "framing.vertical_lock": "Vertical Lock / Heavy Y-Damping",
         "framing.vlock_hint": "Vertical height uses 'Vertical Offset / Head Pos' above (0% ≈ 10% top headroom).",
+        "framing.vertical_stabilize": "Vertical Stabilize Mode (9:16 Handheld)",
+        "framing.vstab_hint_active": "Dual-axis face/torso shake reduction active (Zoom {zoom:.2f}×; 1.15×–1.20× recommended, zero black borders).",
+        "framing.vstab_hint_low_zoom": "Zoom {zoom:.2f}× leaves minimal stabilization margin — increase Zoom to 1.15×–1.20× for best results.",
+        "framing.vstab_hint_detected": "Portrait source detected — enable Vertical Stabilize Mode above to smooth handheld shake.",
         "framing.reset": "Reset Framing",
         # Color tab
         "color.wb_eyedropper": "White Balance Eyedropper (Click Neutral)",
@@ -772,6 +776,10 @@ STRINGS: dict[str, dict[str, str]] = {
         "framing.anchor_bbox_center": "標準人物框中心 (Standard BBox)",
         "framing.vertical_lock": "垂直鎖定 / 重度 Y 軸阻尼 (防跳動上下震盪)",
         "framing.vlock_hint": "垂直高度沿用上方「垂直偏移 / 頭部位置」（預設 0% ≈ 頭頂留白 10%）。",
+        "framing.vertical_stabilize": "直片防手震模式（9:16 手持消震）",
+        "framing.vstab_hint_active": "雙軸臉部／軀幹核心防手震啟用中（目前縮放 {zoom:.2f}×；建議 1.15×–1.20×，保證零黑邊）。",
+        "framing.vstab_hint_low_zoom": "目前縮放 {zoom:.2f}× 防震餘量偏低，建議調高至 1.15×–1.20× 以獲得最佳消震效果。",
+        "framing.vstab_hint_detected": "偵測到直式影片，可勾選上方「直片防手震模式」消除手持高倍微震。",
         "framing.reset": "重設構圖與穩定",
         # Color tab
         "color.wb_eyedropper": "白平衡滴管（點選畫面中白色／中性灰）",
@@ -1279,6 +1287,10 @@ STRINGS: dict[str, dict[str, str]] = {
         "framing.anchor_bbox_center": "標準バウンディングボックス中心",
         "framing.vertical_lock": "縦ロック / 強Y軸ダンピング (上下揺れ抑制)",
         "framing.vlock_hint": "頭上の余白は上の「縦オフセット / 頭の位置」を使用します（初期値 0% ≈ 上端10%）。",
+        "framing.vertical_stabilize": "縦動画手ブレ補正モード（9:16 手持ち）",
+        "framing.vstab_hint_active": "2軸顔・体幹コア手ブレ補正が有効です（現在ズーム {zoom:.2f}×／推奨 1.15×–1.20×、黒縁なし）。",
+        "framing.vstab_hint_low_zoom": "ズーム {zoom:.2f}× では補正余白が不足します。最適な効果には 1.15×–1.20× への拡大を推奨します。",
+        "framing.vstab_hint_detected": "縦長動画を検出しました。上の「縦動画手ブレ補正モード」で手持ち微ブレを滑らかにできます。",
         "framing.reset": "構図設定をリセット",
         # Color tab
         "color.wb_eyedropper": "ホワイトバランス スポイト（白/グレーをクリック）",
@@ -1786,6 +1798,10 @@ STRINGS: dict[str, dict[str, str]] = {
         "framing.anchor_bbox_center": "표준 바운딩 박스 중심",
         "framing.vertical_lock": "수직 잠금 / 강한 Y축 댐핑 (상하 흔들림 억제)",
         "framing.vlock_hint": "머리 위 여백은 위의 '수직 오프셋 / 머리 위치' 값을 사용합니다 (기본 0% ≈ 상단 10%).",
+        "framing.vertical_stabilize": "세로 영상 손떨림 보정 모드 (9:16 핸드헬드)",
+        "framing.vstab_hint_active": "이축 얼굴/상체 코어 손떨림 보정 활성 중 (현재 줌 {zoom:.2f}× · 권장 1.15×–1.20×, 검은 테두리 없음).",
+        "framing.vstab_hint_low_zoom": "줌 {zoom:.2f}×에서는 보정 여유가 부족합니다. 최적의 안정화를 위해 1.15×–1.20×로 높이세요.",
+        "framing.vstab_hint_detected": "세로 영상이 감지되었습니다. 위 '세로 영상 손떨림 보정 모드'로 핸드헬드 미세 흔들림을 줄일 수 있습니다.",
         "framing.reset": "구도 설정 초기화",
         # Color tab
         "color.wb_eyedropper": "화이트밸런스 스포이드 (흰색/회색 영역 클릭)",
@@ -2215,6 +2231,10 @@ TOOLTIPS: dict[str, dict[str, str]] = {
             "Heavily damps vertical bounce and jump jitter so the horizon stays steady during energetic dances, "
             "keeping headroom aligned with the 'Headroom / Vertical' slider above."
         ),
+        "framing.vertical_stabilize": (
+            "Dedicated dual-axis (X & Y) high-frequency shake reduction for native or rotated 9:16 portrait fancams.\n"
+            "Uses face/upper-torso anchoring with gentle zoom margin (default 1.18×, adjustable) and guarantees zero black borders."
+        ),
         # Color
         "color.wb_eyedropper": (
             "Click this button, then click a neutral white or gray area on the preview (e.g., white shirt or stage floor) "
@@ -2506,6 +2526,10 @@ TOOLTIPS: dict[str, dict[str, str]] = {
             "強力抑制上下跳躍與步伐造成的垂直震盪，讓畫面水平線保持穩定；\n"
             "頭頂高度可直接透過上方「頭頂留白 / 垂直偏移」滑桿微調。"
         ),
+        "framing.vertical_stabilize": (
+            "專為原生直片或手機旋轉 9:16 直式飯拍設計的雙軸（X 與 Y）高頻防手震模式。\n"
+            "以臉部／上半身核心平滑手持高倍微震，啟用時自動提供建議縮放餘量（預設 1.18×，可自由微調）並保證零黑邊。"
+        ),
         # Color
         "color.wb_eyedropper": (
             "點擊後在預覽畫面中點選「白色或中性灰」區域（如白襯衫、白色舞台線），\n"
@@ -2772,6 +2796,10 @@ TOOLTIPS: dict[str, dict[str, str]] = {
             "ジャンプやステップによる上下ブレを強力に抑え、水平線を安定させます。\n"
             "頭上の余白は上の「ヘッドルーム / 縦位置」スライダーで調整できます。"
         ),
+        "framing.vertical_stabilize": (
+            "ネイティブ縦動画や回転タグ付き9:16縦撮りファンカム専用の2軸（X・Y）高周波手ブレ補正モードです。\n"
+            "顔・上半身コア基準で手持ち微ブレを抑え、推奨ズーム余白（初期 1.18×・微調整可）と黒縁ゼロを両立します。"
+        ),
         # Color
         "color.wb_eyedropper": (
             "ボタンを押してからプレビュー上の白または無彩色グレー部分をクリックすると、\n"
@@ -3036,6 +3064,10 @@ TOOLTIPS: dict[str, dict[str, str]] = {
         "framing.vertical_lock": (
             "점프나 스텝으로 인한 상하 흔들림을 강하게 억제하여 수평을 안정적으로 유지합니다.\n"
             "머리 위 여백은 위의 '헤드룸 / 수직 오프셋' 슬라이더로 조절하세요."
+        ),
+        "framing.vertical_stabilize": (
+            "네이티브 세로 영상 및 회전 태그가 있는 9:16 세로 직캠 전용 이축(X/Y) 고주파 손떨림 보정 모드입니다.\n"
+            "얼굴·상체 코어 기준으로 핸드헬드 미세 떨림을 부드럽게 억제하며, 권장 줌 여유(기본 1.18×, 조절 가능)로 검은 테두리를 방지합니다."
         ),
         # Color
         "color.wb_eyedropper": (

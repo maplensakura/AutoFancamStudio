@@ -1,4 +1,4 @@
-"""Build portable offline Windows --onedir distribution for AutoFancam Studio v3.0.2."""
+"""Build portable offline Windows --onedir distribution for AutoFancam Studio v3.1.0."""
 
 from __future__ import annotations
 
@@ -45,15 +45,18 @@ README_TEXT = f"""==============================================================
    - 快捷鍵：I / O / S / Delete（停用段），具文字輸入框防誤觸保護。
    - 追蹤完成後提供 Smart Cut Advisor 智能剪輯建議（非破壞式預覽與套用）。
 
-3. 目標追蹤、防誤鎖與實時修復 (Anti-LED Guard & Quick Re-Lock):
+3. 目標追蹤、防誤鎖與實時修復 (Adaptive 1280p Tracking, Crossing State Machine & Quick Re-Lock):
+   - 遠近鏡自適應 1280p 追蹤代理：偵測到全景遠鏡小臉時自動升級至 1280p 推論並結合服裝分離度加權，大幅減少制服群舞場掉軌。
+   - 三態交錯滑行狀態機（TRACKING / OCCLUDED_COAST / REACQUIRE）＋ 交錯後快速複核＆Sibling Swap ＋ 黃燈即時複核排程，嚴防交錯誤殺與靜默換人。
    - 內建舞台 LED 大螢幕防誤鎖（Anti-LED Jumbotron Guard）：體型突變過濾、同幀雙重命中留守真人與懸空門檻保護。
    - 每格縮圖右上角「↻」可獨立重抽附近時間點；偏差處可按「Re-Lock」執行真正前向／局部區段重追並強化 IdentityBank。
 
 4. 實時 4K60 聲畫同步預覽與 60 步 Undo/Redo:
-   - 支援 720p 流暢預覽代理（一鍵建置／切換／關閉自動清理）、GPU 33^3 LUT 快取、實時 4 種轉場預覽（Hard Cut / Cross Dissolve / Dip to Black / Dip to White）、右上角 LOCKED / FOLLOWING / LOST 狀態膠囊與全域 60 步 Undo/Redo（Ctrl+Z / Ctrl+Y / Ctrl+Shift+Z）。
+   - 80ms 低延遲音訊緩衝與 Pause 即時靜音，支援 720p 流暢預覽代理（一鍵建置／切換／關閉自動清理）、GPU 33^3 LUT 快取、實時 4 種轉場預覽（Hard Cut / Cross Dissolve / Dip to Black / Dip to White）、右上角 LOCKED / FOLLOWING / LOST 狀態膠囊與全域 60 步 Undo/Redo（Ctrl+Z / Ctrl+Y / Ctrl+Shift+Z）。
 
-5. 構圖、專業調色與浮水印 (Framing / Color / Watermark):
-   - 通用手持防震預設（Stationary Lock + Vertical Lock）及動態 Auto Zoom（防呼吸死區＋零黑角保護）。
+5. 構圖、防揮手抽動物理限幅、專業調色與浮水印 (Framing / Color / Watermark):
+   - 升級版 Smart Core（單邊揮手不對稱抑制＋掉臉偏移保持）與 Stationary Lock 零相位速度／加速度物理限幅，有效消除大幅揮手與短縫隙鏡頭抽動。
+   - 內建直片防手震模式（Vertical Stabilize Mode，支援原生直片與手機 rotate=90/270 Display Matrix）及動態 Auto Zoom（防舉手呼吸死區＋零黑角保護）。
    - 支援 9:16、2:3、3:2、4:5、3:4、1:1、16:9 及 Custom 自訂比例／解像度（mod-2 偶數防呆）。
    - Color 分頁提供 Histogram / Rec.709 Vectorscope 同位切換、臉部局部 Skin ROI 取樣、獨立 Color Profile（presets/color/）、Basic（含 Whites/Blacks）、7-Vector Color Slice 及 .cube 3D LUT（統一 33^3 烘焙，NumPy/CUDA/FFmpeg 一致）。
    - 浮水印支援掃描 Windows 系統字型與匯入自訂字型至 fonts/，拖曳時具 ±1.5% 水平／垂直中線磁吸輔助線。
@@ -66,6 +69,7 @@ README_TEXT = f"""==============================================================
 ------------------------------------------------------------------------
 【硬體加速與自動降級 / Hardware & CPU Fallback】
 ------------------------------------------------------------------------
+- 建議硬體：NVIDIA RTX 3060（或以上，支援 FP16 加速）；亦完整相容 GTX 16xx 等舊顯示卡（自動啟用 FP32 安全模式防 NaN）。
 - 視窗右下角狀態列會顯示目前運行模式：
   - Mode: GPU (...) -> 自動啟用 NVIDIA CUDA 加速追蹤、調色及 NVENC 編碼。
   - Mode: CPU Fallback -> 若電腦無 NVIDIA 顯示卡或顯存不足，程式會自動安全切換至 CPU 模式，不會閃退。

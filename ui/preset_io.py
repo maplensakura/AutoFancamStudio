@@ -60,6 +60,8 @@ class StudioPreset:
     auto_zoom_max_zoom: float = 2.20
     auto_zoom_deadzone: float = 0.08
     auto_zoom_damping: float = 1.00
+    # v3.1.0 Vertical Stabilize Mode for handheld 9:16 footage (OFF by default)
+    vertical_stabilize_enabled: bool = False
     color: ColorGradeParams = field(default_factory=ColorGradeParams)
     watermark: WatermarkConfig = field(default_factory=WatermarkConfig)
     # Legacy v1 export preset key (kept for 100% v1 preset compatibility)
@@ -122,6 +124,7 @@ class StudioPreset:
             "auto_zoom_max_zoom": float(self.auto_zoom_max_zoom),
             "auto_zoom_deadzone": float(self.auto_zoom_deadzone),
             "auto_zoom_damping": float(self.auto_zoom_damping),
+            "vertical_stabilize_enabled": bool(self.vertical_stabilize_enabled),
             "color": self.color.to_dict(),
             "watermark": self.watermark.to_dict(),
             "export_preset": str(self.export_preset),
@@ -204,6 +207,7 @@ class StudioPreset:
             auto_zoom_max_zoom=az_max,
             auto_zoom_deadzone=az_dz,
             auto_zoom_damping=az_damp,
+            vertical_stabilize_enabled=bool(data.get("vertical_stabilize_enabled", False)),
             color=color,
             watermark=watermark,
             export_preset=raw_exp_preset,

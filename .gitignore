@@ -29,6 +29,8 @@ weights/
 *.safetensors
 
 # Private test footage, temporary caches, outputs & diagnostic logs
+sample/
+scripts/diagnose_sample.py
 error/
 Test_diff/
 Test_video/

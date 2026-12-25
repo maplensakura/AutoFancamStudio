@@ -58,6 +58,7 @@ from core.exporter import (
 from core.transform import (
     ANCHOR_BBOX_CENTER,
     ANCHOR_SMART_CORE,
+    VERTICAL_STABILIZE_DEFAULT_ZOOM,
     TrajectoryStabilizationConfig,
     default_handheld_stabilization_config,
     format_aspect_ratio_label,
@@ -1358,6 +1359,18 @@ class InspectorPanel(QFrame):
 
         self.gb_lock = QGroupBox()
         ll = QVBoxLayout(self.gb_lock)
+        self._source_is_vertical = False
+        self.chk_vertical_stabilize = QCheckBox()
+        self.chk_vertical_stabilize.setChecked(False)
+        self.chk_vertical_stabilize.toggled.connect(self._on_vertical_stabilize_toggled)
+        ll.addWidget(self.chk_vertical_stabilize)
+
+        self.lbl_vstab_hint = QLabel()
+        self.lbl_vstab_hint.setWordWrap(True)
+        self.lbl_vstab_hint.setStyleSheet("color: #60A5FA; font-size: 11px;")
+        self.lbl_vstab_hint.hide()
+        ll.addWidget(self.lbl_vstab_hint)
+
         self.chk_stationary_lock = QCheckBox()
         self.chk_stationary_lock.setChecked(True)
         self.chk_stationary_lock.toggled.connect(self._on_stabilization_toggled)
@@ -2428,18 +2441,52 @@ class InspectorPanel(QFrame):
         )
 
     def _sync_stabilization_enabled(self) -> None:
+        vstab_on = self.chk_vertical_stabilize.isChecked()
         lock_on = self.chk_stationary_lock.isChecked()
         vlock_on = self.chk_vertical_lock.isChecked()
         az_on = self.chk_auto_zoom.isChecked()
-        self.sl_lock_deadzone.setEnabled(lock_on)
-        self.lbl_lock_deadzone_tag.setEnabled(lock_on)
-        self.lbl_anchor_mode.setEnabled(lock_on or vlock_on)
-        self.combo_anchor_mode.setEnabled(lock_on or vlock_on)
-        self.lbl_vlock_hint.setEnabled(vlock_on)
+        self.chk_stationary_lock.setEnabled(not vstab_on)
+        self.chk_vertical_lock.setEnabled(not vstab_on)
+        self.sl_lock_deadzone.setEnabled(vstab_on or lock_on)
+        self.lbl_lock_deadzone_tag.setEnabled(vstab_on or lock_on)
+        self.lbl_anchor_mode.setEnabled(vstab_on or lock_on or vlock_on)
+        self.combo_anchor_mode.setEnabled(vstab_on or lock_on or vlock_on)
+        self.lbl_vlock_hint.setEnabled((not vstab_on) and vlock_on)
         self.sl_auto_zoom_target.setEnabled(az_on)
         self.sl_auto_zoom_max.setEnabled(az_on)
         self.sl_auto_zoom_deadzone.setEnabled(az_on)
         self.sl_auto_zoom_damping.setEnabled(az_on)
+        self.refresh_vertical_stabilize_hint()
+
+    def set_source_is_vertical(self, is_vertical: bool) -> None:
+        self._source_is_vertical = bool(is_vertical)
+        self.refresh_vertical_stabilize_hint()
+
+    def refresh_vertical_stabilize_hint(self) -> None:
+        vstab_on = self.chk_vertical_stabilize.isChecked()
+        zoom = float(self.sl_zoom.value())
+        if vstab_on:
+            if zoom < 1.05:
+                self.lbl_vstab_hint.setStyleSheet("color: #F59E0B; font-size: 11px;")
+                self.lbl_vstab_hint.setText(tr("framing.vstab_hint_low_zoom", zoom=zoom))
+            else:
+                self.lbl_vstab_hint.setStyleSheet("color: #60A5FA; font-size: 11px;")
+                self.lbl_vstab_hint.setText(tr("framing.vstab_hint_active", zoom=zoom))
+            self.lbl_vstab_hint.show()
+        elif self._source_is_vertical:
+            self.lbl_vstab_hint.setStyleSheet("color: #93C5FD; font-size: 11px;")
+            self.lbl_vstab_hint.setText(tr("framing.vstab_hint_detected"))
+            self.lbl_vstab_hint.show()
+        else:
+            self.lbl_vstab_hint.hide()
+
+    def _on_vertical_stabilize_toggled(self, checked: bool) -> None:
+        if checked and self.sl_zoom.value() < 1.15:
+            self.sl_zoom.set_value(VERTICAL_STABILIZE_DEFAULT_ZOOM, emit=False)
+            self.framing_changed.emit()
+        self._sync_stabilization_enabled()
+        self.smoothing_changed.emit()
+        self.edit_committed.emit("vertical_stabilize_toggle")
 
     def _on_stabilization_toggled(self, _checked: bool) -> None:
         self._sync_stabilization_enabled()
@@ -2462,16 +2509,19 @@ class InspectorPanel(QFrame):
             auto_zoom_max_zoom=self.sl_auto_zoom_max.value(),
             auto_zoom_deadzone=self.sl_auto_zoom_deadzone.value() / 100.0,
             auto_zoom_damping=self.sl_auto_zoom_damping.value(),
+            vertical_stabilize=self.chk_vertical_stabilize.isChecked(),
         )
 
     def set_stabilization_config(
         self, cfg: TrajectoryStabilizationConfig, emit: bool = False
     ) -> None:
+        self.chk_vertical_stabilize.blockSignals(True)
         self.chk_stationary_lock.blockSignals(True)
         self.chk_vertical_lock.blockSignals(True)
         self.combo_anchor_mode.blockSignals(True)
         self.chk_auto_zoom.blockSignals(True)
 
+        self.chk_vertical_stabilize.setChecked(bool(cfg.vertical_stabilize))
         self.chk_stationary_lock.setChecked(bool(cfg.stationary_lock))
         dz_pct = max(4.0, min(20.0, float(cfg.deadzone_width_ratio) * 100.0))
         self.sl_lock_deadzone.set_value(dz_pct, emit=False)
@@ -2494,6 +2544,7 @@ class InspectorPanel(QFrame):
             max(0.50, min(2.00, float(cfg.auto_zoom_damping))), emit=False
         )
 
+        self.chk_vertical_stabilize.blockSignals(False)
         self.chk_stationary_lock.blockSignals(False)
         self.chk_vertical_lock.blockSignals(False)
         self.combo_anchor_mode.blockSignals(False)
@@ -3330,6 +3381,10 @@ class InspectorPanel(QFrame):
         self.sl_deadzone.set_tooltip_key("framing.micro_deadzone")
 
         self.gb_lock.setTitle(tr("framing.group_lock"))
+        self.chk_vertical_stabilize.setText(tr("framing.vertical_stabilize"))
+        self.chk_vertical_stabilize.setToolTip(tip("framing.vertical_stabilize"))
+        self.lbl_vstab_hint.setToolTip(tip("framing.vertical_stabilize"))
+        self.refresh_vertical_stabilize_hint()
         self.chk_stationary_lock.setText(tr("framing.stationary_lock"))
         self.chk_stationary_lock.setToolTip(tip("framing.stationary_lock"))
         self.sl_lock_deadzone.set_title(tr("framing.lock_deadzone"))

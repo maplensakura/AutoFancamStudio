@@ -25,6 +25,7 @@ _TRAJECTORY_KEYS: tuple[str, ...] = (
     "auto_zoom_max_zoom",
     "auto_zoom_deadzone",
     "auto_zoom_damping",
+    "vertical_stabilize_enabled",
 )
 
 

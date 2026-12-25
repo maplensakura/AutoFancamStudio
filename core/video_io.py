@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import math
 import queue
+import struct
 import subprocess
 import threading
 from dataclasses import dataclass, field
@@ -272,6 +274,8 @@ class VideoMetadata:
     container_bitrate_bps: int | None = None
     file_size_bytes: int | None = None
     video_codec: str | None = None
+    video_start_time: float = 0.0
+    audio_start_time: float = 0.0
 
     def is_10bit_source(self) -> bool:
         """Return True if the source stream is 10-bit or higher (avoids 'yuv410p' false positive)."""
@@ -297,6 +301,16 @@ def _parse_positive_int(raw: Any) -> int | None:
     try:
         val = int(round(float(str(raw).strip())))
         return val if val > 0 else None
+    except Exception:
+        return None
+
+
+def _parse_finite_float(raw: Any) -> float | None:
+    if raw is None:
+        return None
+    try:
+        val = float(str(raw).strip())
+        return val if math.isfinite(val) else None
     except Exception:
         return None
 
@@ -361,11 +375,62 @@ def _normalize_rotation(angle: float | int | str | None) -> int:
     return int(round(deg / 90.0) * 90) % 360
 
 
-def _extract_rotation(stream: av.video.stream.VideoStream, first_frame: av.VideoFrame | None) -> int:
+def _rotation_from_displaymatrix_bytes(raw: bytes | bytearray | memoryview) -> int | None:
+    """Decode clockwise display rotation (0/90/180/270) from a 36-byte int32[9] FFmpeg display matrix."""
+    try:
+        buf = bytes(raw)
+        if len(buf) < 36:
+            return None
+        m0, m1, _m2, _m3, _m4, _m5, _m6, _m7, _m8 = struct.unpack("<9i", buf[:36])
+        if math.hypot(float(m0), float(m1)) < 1e-3:
+            return None
+        # FFmpeg displaymatrix rotation is CCW = -atan2(m1, m0), so CW = +atan2(m1, m0)
+        cw_deg = math.degrees(math.atan2(float(m1), float(m0)))
+        return _normalize_rotation(cw_deg)
+    except Exception:
+        return None
+
+
+def _extract_rotation_from_ffprobe(ffp_video: dict[str, Any] | None) -> int | None:
+    """Extract clockwise display rotation from ffprobe side_data_list or legacy rotate tag."""
+    if not isinstance(ffp_video, dict):
+        return None
+    side_list = ffp_video.get("side_data_list")
+    if isinstance(side_list, list):
+        for entry in side_list:
+            if not isinstance(entry, dict):
+                continue
+            sd_type = str(entry.get("side_data_type") or "").lower()
+            if "display matrix" in sd_type or "displaymatrix" in sd_type or "rotation" in entry:
+                raw_rot = entry.get("rotation")
+                rot_val = _parse_finite_float(raw_rot)
+                if rot_val is not None:
+                    # ffprobe Display Matrix rotation is CCW degrees -> negate for CW
+                    return _normalize_rotation(-rot_val)
+    tags = ffp_video.get("tags")
+    if isinstance(tags, dict):
+        legacy_rot = tags.get("rotate")
+        if legacy_rot is not None:
+            return _normalize_rotation(legacy_rot)
+    return None
+
+
+def _extract_rotation(
+    stream: av.video.stream.VideoStream,
+    first_frame: av.VideoFrame | None,
+    ffp_video: dict[str, Any] | None = None,
+) -> int:
+    # 1. Authoritative ffprobe Display Matrix (matches FFmpeg CLI auto-rotate)
+    ffp_rot = _extract_rotation_from_ffprobe(ffp_video)
+    if ffp_rot is not None:
+        return ffp_rot
+
+    # 2. Legacy stream metadata 'rotate' tag (already CW degrees)
     rot = stream.metadata.get("rotate")
     if rot is not None:
         return _normalize_rotation(rot)
 
+    # 3. PyAV stream/frame side_data (supports both attribute APIs and raw 36-byte int32[9] matrix)
     for container_obj in (stream, first_frame):
         if container_obj is None:
             continue
@@ -377,11 +442,18 @@ def _extract_rotation(stream: av.video.stream.VideoStream, first_frame: av.Video
             for key, val in items:
                 key_str = str(key).lower()
                 type_str = str(getattr(val, "type", "")).lower()
-                if "displaymatrix" in key_str or "displaymatrix" in type_str or "rotation" in key_str:
-                    # PyAV displaymatrix may expose rotation or angle, or raw bytes
+                is_dm = "displaymatrix" in key_str or "displaymatrix" in type_str
+                if is_dm or "rotation" in key_str:
                     for attr in ("rotation", "angle"):
-                        if hasattr(val, attr):
-                            return _normalize_rotation(getattr(val, attr))
+                        attr_val = getattr(val, attr, None)
+                        if attr_val is not None:
+                            num = _parse_finite_float(attr_val)
+                            if num is not None:
+                                return _normalize_rotation(-num if is_dm else num)
+                    if is_dm:
+                        dm_rot = _rotation_from_displaymatrix_bytes(val)
+                        if dm_rot is not None:
+                            return dm_rot
         except Exception:
             pass
 
@@ -494,12 +566,6 @@ class VideoReader:
             except Exception:
                 pass
 
-        rotation = _extract_rotation(s, first_frame)
-        if rotation in (90, 270):
-            disp_w, disp_h = coded_h, coded_w
-        else:
-            disp_w, disp_h = coded_w, coded_h
-
         ffp_data = probe_media_with_ffprobe(self.path)
         ffp_streams = ffp_data.get("streams") or []
         ffp_format = ffp_data.get("format") or {}
@@ -511,6 +577,12 @@ class VideoReader:
             (st for st in ffp_streams if isinstance(st, dict) and st.get("codec_type") == "audio"),
             {},
         )
+
+        rotation = _extract_rotation(s, first_frame, ffp_video=ffp_video)
+        if rotation in (90, 270):
+            disp_w, disp_h = coded_h, coded_w
+        else:
+            disp_w, disp_h = coded_w, coded_h
 
         primaries = (
             _normalize_color_attr(ffp_video.get("color_primaries"), _PRIMARIES_MAP)
@@ -594,6 +666,23 @@ class VideoReader:
                 gross = int((file_size_bytes * 8.0) / duration)
                 video_bitrate_bps = max(100_000, gross - est_audio)
 
+        video_start_time = _parse_finite_float(ffp_video.get("start_time"))
+        if video_start_time is None:
+            if s.start_time is not None and s.time_base is not None:
+                video_start_time = float(s.start_time * s.time_base)
+            else:
+                video_start_time = 0.0
+
+        audio_start_time = _parse_finite_float(ffp_audio.get("start_time")) if has_audio else 0.0
+        if has_audio and audio_start_time is None:
+            ast0 = self._container.streams.audio[0]
+            if ast0.start_time is not None and ast0.time_base is not None:
+                audio_start_time = float(ast0.start_time * ast0.time_base)
+            else:
+                audio_start_time = 0.0
+        if audio_start_time is None:
+            audio_start_time = 0.0
+
         return VideoMetadata(
             path=self.path,
             width=disp_w,
@@ -622,6 +711,8 @@ class VideoReader:
             container_bitrate_bps=container_bitrate_bps,
             file_size_bytes=file_size_bytes,
             video_codec=ffp_video.get("codec_name") or getattr(cc, "name", None),
+            video_start_time=float(video_start_time),
+            audio_start_time=float(audio_start_time),
         )
 
     def _frame_pts(self, frame: av.VideoFrame, fallback_index: int) -> float:
