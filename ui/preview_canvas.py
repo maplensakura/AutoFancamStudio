@@ -8,12 +8,13 @@ import math
 import cv2
 import numpy as np
 from PySide6.QtCore import QEvent, QPointF, QRectF, QTimer, Qt, Signal
-from PySide6.QtGui import QColor, QFont, QImage, QMouseEvent, QPainter, QPen, QPixmap, QWheelEvent
+from PySide6.QtGui import QAction, QColor, QFont, QImage, QMouseEvent, QPainter, QPen, QPixmap, QWheelEvent
 from PySide6.QtWidgets import (
     QComboBox,
     QFrame,
     QHBoxLayout,
     QLabel,
+    QMenu,
     QPushButton,
     QSlider,
     QToolTip,
@@ -132,6 +133,14 @@ def apply_preview_transition(
             src_old = dissolve_from_bgr
         return cv2.addWeighted(src_old, 1.0 - a, graded_bgr, a, 0.0)
     return graded_bgr
+
+
+def apply_master_fade(rendered_bgr: np.ndarray, gain: float) -> np.ndarray:
+    """Stage 5: Apply post-watermark master fade (fades video + watermark together to pure black)."""
+    g = max(0.0, min(1.0, float(gain)))
+    if g >= 0.9999:
+        return rendered_bgr
+    return cv2.convertScaleAbs(rendered_bgr, alpha=g, beta=0.0)
 
 
 def snap_watermark_position(
@@ -743,7 +752,11 @@ class PreviewCanvas(QWidget):
     high_res_needed_changed = Signal(bool)
     mute_toggled = Signal(bool)
     volume_changed = Signal(float)  # normalized 0.0 .. 1.0
+    audio_scrub_toggled = Signal(bool)
     proxy_button_clicked = Signal()
+    proxy_rebuild_segments_requested = Signal()
+    auto_proxy_toggled = Signal(bool)
+    hdr_tonemap_toggled = Signal(bool)
 
     def __init__(self, proxy_max_dim: int = 720, parent=None) -> None:
         super().__init__(parent)
@@ -757,10 +770,17 @@ class PreviewCanvas(QWidget):
         self._compare_toggle = False
         self._last_high_res_needed = False
         self._audio_available = True
+        self._audio_scrub_enabled: bool = True
         self._last_wm_draggable: bool | None = None
         self._last_info_text: str = ""
         self._proxy_state: str = "disabled"
         self._proxy_progress: int = 0
+        self._proxy_is_segmented: bool = False
+        self._has_trimmed_segments: bool = False
+        self._auto_proxy_enabled: bool = True
+        self._is_hdr_source: bool = False
+        self._hdr_format: str | None = None
+        self._hdr_tonemap_enabled: bool = True
 
         self._toast_timer = QTimer(self)
         self._toast_timer.setSingleShot(True)
@@ -839,10 +859,26 @@ class PreviewCanvas(QWidget):
         self.sl_volume.valueChanged.connect(self._on_volume_slider_changed)
         bl.addWidget(self.sl_volume)
 
+        self.btn_audio_scrub = QPushButton("🎧")
+        self.btn_audio_scrub.setCheckable(True)
+        self.btn_audio_scrub.setChecked(True)
+        self.btn_audio_scrub.setFixedWidth(30)
+        self.btn_audio_scrub.toggled.connect(self._on_audio_scrub_toggled)
+        bl.addWidget(self.btn_audio_scrub)
+
         self.btn_proxy = QPushButton()
         self.btn_proxy.setEnabled(False)
+        self.btn_proxy.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.btn_proxy.clicked.connect(self.proxy_button_clicked)
+        self.btn_proxy.customContextMenuRequested.connect(self._on_proxy_context_menu)
         bl.addWidget(self.btn_proxy)
+
+        self.btn_hdr_sdr = QPushButton()
+        self.btn_hdr_sdr.setCheckable(True)
+        self.btn_hdr_sdr.setChecked(True)
+        self.btn_hdr_sdr.toggled.connect(self._on_hdr_sdr_toggled)
+        self.btn_hdr_sdr.hide()
+        bl.addWidget(self.btn_hdr_sdr)
 
         bl.addStretch(1)
 
@@ -888,6 +924,7 @@ class PreviewCanvas(QWidget):
         self.btn_zoom_in.setToolTip(tip("preview.zoom_in"))
         self._refresh_audio_controls_ui()
         self.set_proxy_state(self._proxy_state, self._proxy_progress)
+        self._refresh_hdr_badge_ui()
         self.lbl_badge.setText(tr("preview.original_badge"))
         if self._last_ungraded_bgr is None:
             self._last_info_text = tr("preview.no_video")
@@ -902,21 +939,57 @@ class PreviewCanvas(QWidget):
     def _on_volume_slider_changed(self, value: int) -> None:
         self.volume_changed.emit(max(0.0, min(1.0, float(value) / 100.0)))
 
+    def _on_audio_scrub_toggled(self, checked: bool) -> None:
+        self._audio_scrub_enabled = bool(checked)
+        self._refresh_audio_controls_ui()
+        self.audio_scrub_toggled.emit(self._audio_scrub_enabled)
+
+    def set_audio_scrub_enabled(self, enabled: bool, emit: bool = False) -> None:
+        val = bool(enabled)
+        self._audio_scrub_enabled = val
+        if self.btn_audio_scrub.isChecked() != val:
+            self.btn_audio_scrub.blockSignals(True)
+            self.btn_audio_scrub.setChecked(val)
+            self.btn_audio_scrub.blockSignals(False)
+        self._refresh_audio_controls_ui()
+        if emit:
+            self.audio_scrub_toggled.emit(val)
+
     def _refresh_audio_controls_ui(self) -> None:
+        self.btn_audio_scrub.setText(tr("preview.audio_scrub"))
         if not self._audio_available:
             self.btn_mute.setText("🔇")
             self.btn_mute.setToolTip(tip("preview.audio_none"))
             self.sl_volume.setToolTip(tip("preview.audio_none"))
+            self.btn_audio_scrub.setToolTip(tip("preview.audio_none"))
+            self.btn_audio_scrub.setStyleSheet("")
             return
         muted = self.btn_mute.isChecked()
         self.btn_mute.setText("🔇" if muted else "🔊")
         self.btn_mute.setToolTip(tip("preview.audio_mute"))
         self.sl_volume.setToolTip(tip("preview.audio_volume"))
+        self.btn_audio_scrub.setToolTip(tip("preview.audio_scrub"))
+        if self._audio_scrub_enabled and not muted:
+            self.btn_audio_scrub.setStyleSheet(
+                "QPushButton { background: rgba(59, 130, 246, 0.22); border: 1px solid #3B82F6; "
+                "color: #DBEAFE; border-radius: 5px; }"
+            )
+        else:
+            self.btn_audio_scrub.setStyleSheet(
+                "QPushButton { background: rgba(148, 163, 184, 0.10); border: 1px solid #3A4254; "
+                "color: #94A3B8; border-radius: 5px; }"
+            )
 
-    def set_proxy_state(self, state: str, progress: int = 0) -> None:
+    def set_proxy_state(
+        self, state: str, progress: int = 0, is_segmented: bool | None = None
+    ) -> None:
         """Update smooth preview proxy button label, enabled state, and color feedback."""
         self._proxy_state = str(state)
         self._proxy_progress = int(max(0, min(100, progress)))
+        if is_segmented is not None:
+            self._proxy_is_segmented = bool(is_segmented)
+        elif state in ("disabled", "idle"):
+            self._proxy_is_segmented = False
         self.btn_proxy.setToolTip(tip("preview.proxy"))
         if state == "disabled":
             self.btn_proxy.setEnabled(False)
@@ -930,7 +1003,9 @@ class PreviewCanvas(QWidget):
             )
         elif state == "active":
             self.btn_proxy.setEnabled(True)
-            self.btn_proxy.setText(tr("preview.proxy_ready"))
+            self.btn_proxy.setText(
+                tr("preview.proxy_ready_segments" if self._proxy_is_segmented else "preview.proxy_ready")
+            )
             self.btn_proxy.setStyleSheet(
                 "QPushButton { background: rgba(34, 197, 94, 0.18); border: 1px solid #22C55E; color: #DCFCE7; font-weight: 600; }"
             )
@@ -945,10 +1020,80 @@ class PreviewCanvas(QWidget):
             self.btn_proxy.setText(tr("preview.proxy_build"))
             self.btn_proxy.setStyleSheet("")
 
+    def set_auto_proxy_enabled(self, enabled: bool) -> None:
+        self._auto_proxy_enabled = bool(enabled)
+
+    def set_has_trimmed_segments(self, has_trim: bool) -> None:
+        self._has_trimmed_segments = bool(has_trim)
+
+    def _on_proxy_context_menu(self, pos) -> None:
+        menu = QMenu(self.btn_proxy)
+        act = QAction(tr("preview.auto_proxy_action"), menu)
+        act.setCheckable(True)
+        act.setChecked(self._auto_proxy_enabled)
+        act.triggered.connect(self._on_auto_proxy_action_triggered)
+        menu.addAction(act)
+        if self._proxy_state != "disabled":
+            menu.addSeparator()
+            act_seg = QAction(tr("preview.proxy_rebuild_segments"), menu)
+            act_seg.setEnabled(self._has_trimmed_segments and self._proxy_state != "building")
+            act_seg.triggered.connect(self.proxy_rebuild_segments_requested.emit)
+            menu.addAction(act_seg)
+        menu.exec(self.btn_proxy.mapToGlobal(pos))
+
+    def _on_auto_proxy_action_triggered(self, checked: bool) -> None:
+        self._auto_proxy_enabled = bool(checked)
+        self.auto_proxy_toggled.emit(self._auto_proxy_enabled)
+
+    def set_hdr_source(
+        self, is_hdr: bool, hdr_format: str | None = None, enabled: bool = True
+    ) -> None:
+        """Show compact clickable HDR -> SDR badge strictly on HDR (PQ/HLG) footage."""
+        self._is_hdr_source = bool(is_hdr)
+        self._hdr_format = str(hdr_format).upper() if hdr_format else None
+        self._hdr_tonemap_enabled = bool(enabled)
+        self.btn_hdr_sdr.blockSignals(True)
+        self.btn_hdr_sdr.setChecked(self._hdr_tonemap_enabled)
+        self.btn_hdr_sdr.blockSignals(False)
+        self.btn_hdr_sdr.setVisible(self._is_hdr_source)
+        self._refresh_hdr_badge_ui()
+
+    def set_hdr_tonemap_enabled(self, enabled: bool, emit: bool = False) -> None:
+        val = bool(enabled)
+        self._hdr_tonemap_enabled = val
+        if self.btn_hdr_sdr.isChecked() != val:
+            self.btn_hdr_sdr.blockSignals(True)
+            self.btn_hdr_sdr.setChecked(val)
+            self.btn_hdr_sdr.blockSignals(False)
+        self._refresh_hdr_badge_ui()
+        if emit:
+            self.hdr_tonemap_toggled.emit(val)
+
+    def _on_hdr_sdr_toggled(self, checked: bool) -> None:
+        self._hdr_tonemap_enabled = bool(checked)
+        self._refresh_hdr_badge_ui()
+        self.hdr_tonemap_toggled.emit(self._hdr_tonemap_enabled)
+
+    def _refresh_hdr_badge_ui(self) -> None:
+        self.btn_hdr_sdr.setToolTip(tip("preview.hdr_sdr"))
+        if self._hdr_tonemap_enabled:
+            self.btn_hdr_sdr.setText(tr("preview.hdr_sdr_on"))
+            self.btn_hdr_sdr.setStyleSheet(
+                "QPushButton { background: rgba(56, 189, 248, 0.20); border: 1px solid #38BDF8; "
+                "color: #E0F2FE; font-weight: 700; padding: 3px 8px; border-radius: 5px; }"
+            )
+        else:
+            self.btn_hdr_sdr.setText(tr("preview.hdr_sdr_off"))
+            self.btn_hdr_sdr.setStyleSheet(
+                "QPushButton { background: rgba(148, 163, 184, 0.12); border: 1px solid #475569; "
+                "color: #CBD5E1; font-weight: 600; padding: 3px 8px; border-radius: 5px; }"
+            )
+
     def set_audio_available(self, has_audio: bool) -> None:
         self._audio_available = bool(has_audio)
         self.btn_mute.setEnabled(self._audio_available)
         self.sl_volume.setEnabled(self._audio_available)
+        self.btn_audio_scrub.setEnabled(self._audio_available)
         self._refresh_audio_controls_ui()
 
     def set_muted(self, muted: bool) -> None:
@@ -1146,6 +1291,7 @@ class PreviewCanvas(QWidget):
         transition_effect: PreviewTransitionEffect | None = None,
         dissolve_from_bgr: np.ndarray | None = None,
         tracking_status: str = "",
+        master_fade_gain: float = 1.0,
     ) -> None:
         """Render proxy preview using exact full-space affine geometry for zero-jump proxy switching."""
         sh, sw = source_bgr.shape[:2]
@@ -1212,6 +1358,9 @@ class PreviewCanvas(QWidget):
             self.display.set_watermark_draggable(wm_drag)
         if watermark_cfg.enabled:
             display_bgr = self._wm_renderer.apply(display_bgr, watermark_cfg)
+
+        # Stage 5: Post-watermark master fade (fades video + watermark together to pure black)
+        display_bgr = apply_master_fade(display_bgr, master_fade_gain)
 
         self._last_rendered_bgr = display_bgr
         self.display.set_tracking_status(tracking_status)

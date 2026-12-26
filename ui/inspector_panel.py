@@ -66,8 +66,11 @@ from core.transform import (
 )
 from core.video_io import VideoMetadata
 from core.segments import (
+    DEFAULT_MASTER_FADE_SEC,
     DEFAULT_TRANSITION_DURATION_SEC,
+    MAX_MASTER_FADE_SEC,
     MAX_TRANSITION_DURATION_SEC,
+    MIN_MASTER_FADE_SEC,
     MIN_TRANSITION_DURATION_SEC,
     ExportMode,
     SegmentPlan,
@@ -647,11 +650,14 @@ class InspectorPanel(QFrame):
     """Tabbed right inspector: Trim | Framing | Color | Watermark | Export."""
 
     segment_enable_toggled = Signal(int, bool)
+    segment_delete_requested = Signal(str)  # seg_id
     segment_label_changed = Signal(int, str)
     segment_bounds_changed = Signal(str, str, float, bool)  # seg_id, "start"|"end", new_sec, commit_undo
+    segment_preview_edge_requested = Signal(str, str)  # seg_id, "head"|"tail"
     segment_jump_requested = Signal(float)
     segment_reset_requested = Signal()
     transition_changed = Signal(str, float)
+    master_fade_changed = Signal(bool, float, bool, float)  # intro_en, intro_sec, outro_en, outro_sec
     pick_target_from_trim_requested = Signal()
     export_mode_changed = Signal(str)
     smart_cut_params_changed = Signal()
@@ -712,6 +718,7 @@ class InspectorPanel(QFrame):
         self._smart_rec: ExportRecommendation | None = None
         self._export_user_customized: bool = False
         self._applying_recommendation: bool = False
+        self._hdr_to_sdr_enabled: bool = True
         self._quick_preset_buttons: dict[str, QPushButton] = {}
         self._all_sliders: list[PrecisionSliderRow] = []
 
@@ -836,6 +843,92 @@ class InspectorPanel(QFrame):
         self.trim_segments_layout.addWidget(self.lbl_trim_empty)
         lay.addWidget(self.gb_trim_segments)
 
+        # 2.5) Independent Intro / Outro Master Fade card (post-watermark A/V fade to/from black)
+        self.gb_master_fade = QGroupBox()
+        mf_lay = QVBoxLayout(self.gb_master_fade)
+        mf_lay.setContentsMargins(8, 8, 8, 8)
+        mf_lay.setSpacing(6)
+
+        mf_btn_ss = (
+            "QPushButton { padding: 1px 6px; border: 1px solid #293040; border-radius: 4px; "
+            "background: #1C202B; color: #CBD5E1; font-size: 10px; font-weight: 600; } "
+            "QPushButton:hover { background: #263044; border-color: #60A5FA; color: #EFF6FF; }"
+        )
+
+        # Intro fade-in row
+        in_row = QHBoxLayout()
+        in_row.setContentsMargins(0, 0, 0, 0)
+        in_row.setSpacing(4)
+        self.chk_intro_fade = QCheckBox()
+        self.chk_intro_fade.setChecked(False)
+        self.chk_intro_fade.toggled.connect(lambda _c: self._on_master_fade_ui_changed(commit=True))
+        in_row.addWidget(self.chk_intro_fade, 1)
+
+        self.btn_intro_05 = QPushButton("0.5s")
+        self.btn_intro_05.setFixedHeight(22)
+        self.btn_intro_05.setStyleSheet(mf_btn_ss)
+        self.btn_intro_05.clicked.connect(lambda: self._apply_master_fade_quick("intro", 0.50))
+        in_row.addWidget(self.btn_intro_05)
+
+        self.btn_intro_10 = QPushButton("1.0s")
+        self.btn_intro_10.setFixedHeight(22)
+        self.btn_intro_10.setStyleSheet(mf_btn_ss)
+        self.btn_intro_10.clicked.connect(lambda: self._apply_master_fade_quick("intro", 1.00))
+        in_row.addWidget(self.btn_intro_10)
+
+        self.spin_intro_fade = QDoubleSpinBox()
+        self.spin_intro_fade.setRange(MIN_MASTER_FADE_SEC, MAX_MASTER_FADE_SEC)
+        self.spin_intro_fade.setSingleStep(0.10)
+        self.spin_intro_fade.setDecimals(2)
+        self.spin_intro_fade.setSuffix(" s")
+        self.spin_intro_fade.setFixedWidth(74)
+        self.spin_intro_fade.setValue(DEFAULT_MASTER_FADE_SEC)
+        self.spin_intro_fade.setEnabled(False)
+        self.spin_intro_fade.valueChanged.connect(lambda _v: self._on_master_fade_ui_changed(commit=False))
+        self.spin_intro_fade.editingFinished.connect(lambda: self._on_master_fade_ui_changed(commit=True))
+        in_row.addWidget(self.spin_intro_fade)
+        mf_lay.addLayout(in_row)
+
+        # Outro fade-out row
+        out_row = QHBoxLayout()
+        out_row.setContentsMargins(0, 0, 0, 0)
+        out_row.setSpacing(4)
+        self.chk_outro_fade = QCheckBox()
+        self.chk_outro_fade.setChecked(False)
+        self.chk_outro_fade.toggled.connect(lambda _c: self._on_master_fade_ui_changed(commit=True))
+        out_row.addWidget(self.chk_outro_fade, 1)
+
+        self.btn_outro_05 = QPushButton("0.5s")
+        self.btn_outro_05.setFixedHeight(22)
+        self.btn_outro_05.setStyleSheet(mf_btn_ss)
+        self.btn_outro_05.clicked.connect(lambda: self._apply_master_fade_quick("outro", 0.50))
+        out_row.addWidget(self.btn_outro_05)
+
+        self.btn_outro_10 = QPushButton("1.0s")
+        self.btn_outro_10.setFixedHeight(22)
+        self.btn_outro_10.setStyleSheet(mf_btn_ss)
+        self.btn_outro_10.clicked.connect(lambda: self._apply_master_fade_quick("outro", 1.00))
+        out_row.addWidget(self.btn_outro_10)
+
+        self.spin_outro_fade = QDoubleSpinBox()
+        self.spin_outro_fade.setRange(MIN_MASTER_FADE_SEC, MAX_MASTER_FADE_SEC)
+        self.spin_outro_fade.setSingleStep(0.10)
+        self.spin_outro_fade.setDecimals(2)
+        self.spin_outro_fade.setSuffix(" s")
+        self.spin_outro_fade.setFixedWidth(74)
+        self.spin_outro_fade.setValue(DEFAULT_MASTER_FADE_SEC)
+        self.spin_outro_fade.setEnabled(False)
+        self.spin_outro_fade.valueChanged.connect(lambda _v: self._on_master_fade_ui_changed(commit=False))
+        self.spin_outro_fade.editingFinished.connect(lambda: self._on_master_fade_ui_changed(commit=True))
+        out_row.addWidget(self.spin_outro_fade)
+        mf_lay.addLayout(out_row)
+
+        self.lbl_master_fade_hint = QLabel()
+        self.lbl_master_fade_hint.setObjectName("MutedLabel")
+        self.lbl_master_fade_hint.setWordWrap(True)
+        mf_lay.addWidget(self.lbl_master_fade_hint)
+        lay.addWidget(self.gb_master_fade)
+
         # 3) Transitions card (for Merge mode when >1 enabled segments)
         self.gb_trim_transition = QGroupBox()
         tr_lay = QVBoxLayout(self.gb_trim_transition)
@@ -884,6 +977,89 @@ class InspectorPanel(QFrame):
 
         lay.addStretch(1)
         return w
+
+    def _apply_master_fade_quick(self, which: str, sec: float) -> None:
+        val = max(MIN_MASTER_FADE_SEC, min(MAX_MASTER_FADE_SEC, float(sec)))
+        if which == "intro":
+            self.chk_intro_fade.blockSignals(True)
+            self.spin_intro_fade.blockSignals(True)
+            self.chk_intro_fade.setChecked(True)
+            self.spin_intro_fade.setValue(val)
+            self.chk_intro_fade.blockSignals(False)
+            self.spin_intro_fade.blockSignals(False)
+        else:
+            self.chk_outro_fade.blockSignals(True)
+            self.spin_outro_fade.blockSignals(True)
+            self.chk_outro_fade.setChecked(True)
+            self.spin_outro_fade.setValue(val)
+            self.chk_outro_fade.blockSignals(False)
+            self.spin_outro_fade.blockSignals(False)
+        self._on_master_fade_ui_changed(commit=True)
+
+    def _sync_master_fade_enabled_state(self) -> None:
+        in_on = self.chk_intro_fade.isChecked()
+        out_on = self.chk_outro_fade.isChecked()
+        self.spin_intro_fade.setEnabled(in_on)
+        self.spin_outro_fade.setEnabled(out_on)
+
+    def _on_master_fade_ui_changed(self, commit: bool = False) -> None:
+        self._sync_master_fade_enabled_state()
+        self.master_fade_changed.emit(
+            bool(self.chk_intro_fade.isChecked()),
+            float(self.spin_intro_fade.value()),
+            bool(self.chk_outro_fade.isChecked()),
+            float(self.spin_outro_fade.value()),
+        )
+        if commit:
+            self.edit_committed.emit("master_fade")
+        else:
+            self.edit_debounced.emit("master_fade")
+
+    def get_master_fade_settings(self) -> tuple[bool, float, bool, float]:
+        """Return (intro_enabled, intro_sec, outro_enabled, outro_sec)."""
+        return (
+            bool(self.chk_intro_fade.isChecked()),
+            float(self.spin_intro_fade.value()),
+            bool(self.chk_outro_fade.isChecked()),
+            float(self.spin_outro_fade.value()),
+        )
+
+    def set_master_fade_settings(
+        self,
+        intro_enabled: bool,
+        intro_sec: float,
+        outro_enabled: bool,
+        outro_sec: float,
+        emit: bool = False,
+    ) -> None:
+        """Update Intro/Outro fade widgets without triggering spurious signals."""
+        for wd in (
+            self.chk_intro_fade,
+            self.spin_intro_fade,
+            self.chk_outro_fade,
+            self.spin_outro_fade,
+        ):
+            wd.blockSignals(True)
+        self.chk_intro_fade.setChecked(bool(intro_enabled))
+        if not self.spin_intro_fade.hasFocus():
+            self.spin_intro_fade.setValue(
+                max(MIN_MASTER_FADE_SEC, min(MAX_MASTER_FADE_SEC, float(intro_sec)))
+            )
+        self.chk_outro_fade.setChecked(bool(outro_enabled))
+        if not self.spin_outro_fade.hasFocus():
+            self.spin_outro_fade.setValue(
+                max(MIN_MASTER_FADE_SEC, min(MAX_MASTER_FADE_SEC, float(outro_sec)))
+            )
+        for wd in (
+            self.chk_intro_fade,
+            self.spin_intro_fade,
+            self.chk_outro_fade,
+            self.spin_outro_fade,
+        ):
+            wd.blockSignals(False)
+        self._sync_master_fade_enabled_state()
+        if emit:
+            self._on_master_fade_ui_changed(commit=False)
 
     def _on_trim_transition_ui_changed(self) -> None:
         t_type = str(self.combo_transition.currentData() or TransitionType.HARD_CUT.value)
@@ -964,6 +1140,15 @@ class InspectorPanel(QFrame):
                     break
         self.lbl_trim_untracked_warn.setVisible(untracked_exists)
 
+        # Sync independent Intro/Outro master fade widgets without re-emitting signals
+        self.set_master_fade_settings(
+            plan.intro_fade_enabled,
+            plan.intro_fade_sec,
+            plan.outro_fade_enabled,
+            plan.outro_fade_sec,
+            emit=False,
+        )
+
         # Sync transition widgets without re-emitting signals
         self.combo_transition.blockSignals(True)
         idx_t = self.combo_transition.findData(plan.transition_type.value)
@@ -1016,35 +1201,63 @@ class InspectorPanel(QFrame):
                     lambda _c=False, _sid=sid: self._emit_segment_jump_by_id(_sid)
                 )
                 top_l.addWidget(btn_jump, 1)
+
+                btn_del = QPushButton("✕")
+                btn_del.setObjectName("SegDeleteBtn")
+                btn_del.setFixedSize(22, 22)
+                btn_del.setCursor(Qt.CursorShape.PointingHandCursor)
+                btn_del.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+                btn_del.setStyleSheet(
+                    "QPushButton#SegDeleteBtn {"
+                    "  background: transparent; color: #94A3B8; border: 1px solid transparent;"
+                    "  border-radius: 4px; font-size: 11px; font-weight: 700; padding: 0px;"
+                    "}"
+                    "QPushButton#SegDeleteBtn:hover {"
+                    "  background: rgba(239, 68, 68, 45); color: #FCA5A5; border-color: #EF4444;"
+                    "}"
+                    "QPushButton#SegDeleteBtn:disabled {"
+                    "  background: transparent; color: #3F4452; border-color: transparent;"
+                    "}"
+                )
+                btn_del.clicked.connect(
+                    lambda _c=False, _sid=sid: self.segment_delete_requested.emit(_sid)
+                )
+                top_l.addWidget(btn_del)
                 rl.addLayout(top_l)
 
                 bounds_row: dict[str, object] = {}
                 if seg.enabled:
                     nudge_btn_ss = (
-                        "QPushButton { padding: 1px 4px; border: 1px solid #293040; border-radius: 4px; "
+                        "QPushButton { padding: 1px 3px; border: 1px solid #293040; border-radius: 4px; "
                         "background: #1C202B; color: #CBD5E1; font-size: 10px; font-weight: 600; } "
                         "QPushButton:hover { background: #263044; border-color: #60A5FA; color: #EFF6FF; }"
+                    )
+                    preview_btn_ss = (
+                        "QPushButton { padding: 1px 5px; border: 1px solid #2A3C58; border-radius: 4px; "
+                        "background: rgba(59, 130, 246, 0.16); color: #93C5FD; font-size: 10px; font-weight: 700; } "
+                        "QPushButton:hover { background: rgba(59, 130, 246, 0.34); border-color: #60A5FA; color: #EFF6FF; }"
                     )
                     spin_ss = (
                         "QDoubleSpinBox { background: #0E1015; border: 1px solid #293040; border-radius: 4px; "
                         "padding: 1px 4px; font-family: Consolas, monospace; font-size: 11px; color: #F4F4F5; }"
                     )
-                    for edge_key, lbl_key, tip_key, init_val in (
-                        ("start", "trim.seg_start_short", "trim.seg_start", seg.start_sec),
-                        ("end", "trim.seg_end_short", "trim.seg_end", seg.end_sec),
+                    for edge_key, lbl_key, tip_key, prev_kind, prev_lbl_key, prev_tip_key, init_val in (
+                        ("start", "trim.seg_start_short", "trim.seg_start", "head", "trim.preview_head_short", "trim.preview_head", seg.start_sec),
+                        ("end", "trim.seg_end_short", "trim.seg_end", "tail", "trim.preview_tail_short", "trim.preview_tail", seg.end_sec),
                     ):
                         bl = QHBoxLayout()
                         bl.setContentsMargins(0, 0, 0, 0)
-                        bl.setSpacing(4)
+                        bl.setSpacing(3)
 
                         lbl_b = QLabel(tr(lbl_key))
-                        lbl_b.setFixedWidth(28)
+                        lbl_b.setFixedWidth(26)
                         lbl_b.setStyleSheet("color: #94A3B8; font-size: 10px; font-weight: 600; border: none; background: transparent;")
                         lbl_b.setToolTip(tip(tip_key))
                         bl.addWidget(lbl_b)
 
                         btn_dec = QPushButton("-0.1")
-                        btn_dec.setFixedSize(38, 22)
+                        btn_dec.setFixedSize(34, 22)
+                        btn_dec.setFocusPolicy(Qt.FocusPolicy.NoFocus)
                         btn_dec.setStyleSheet(nudge_btn_ss)
                         btn_dec.setToolTip(tip("trim.seg_nudge"))
                         bl.addWidget(btn_dec)
@@ -1053,7 +1266,7 @@ class InspectorPanel(QFrame):
                         spin_b.setDecimals(2)
                         spin_b.setSingleStep(0.10)
                         spin_b.setSuffix(" s")
-                        spin_b.setMinimumWidth(78)
+                        spin_b.setMinimumWidth(68)
                         spin_b.setFixedHeight(22)
                         spin_b.setStyleSheet(spin_ss)
                         spin_b.setRange(0.0, max(0.0, float(plan.duration_sec)))
@@ -1062,20 +1275,28 @@ class InspectorPanel(QFrame):
                         bl.addWidget(spin_b, 1)
 
                         btn_inc = QPushButton("+0.1")
-                        btn_inc.setFixedSize(38, 22)
+                        btn_inc.setFixedSize(34, 22)
+                        btn_inc.setFocusPolicy(Qt.FocusPolicy.NoFocus)
                         btn_inc.setStyleSheet(nudge_btn_ss)
                         btn_inc.setToolTip(tip("trim.seg_nudge"))
                         bl.addWidget(btn_inc)
 
+                        btn_prev = QPushButton(tr(prev_lbl_key))
+                        btn_prev.setFixedSize(46, 22)
+                        btn_prev.setCursor(Qt.CursorShape.PointingHandCursor)
+                        btn_prev.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+                        btn_prev.setStyleSheet(preview_btn_ss)
+                        btn_prev.setToolTip(tip(prev_tip_key))
+                        bl.addWidget(btn_prev)
+
                         btn_dec.clicked.connect(
-                            lambda _c=False, _sid=sid, _e=edge_key, _sp=spin_b: self.segment_bounds_changed.emit(
-                                _sid, _e, float(_sp.value()) - 0.10, True
-                            )
+                            lambda _c=False, _sid=sid, _e=edge_key: self._emit_segment_nudge(_sid, _e, -0.10)
                         )
                         btn_inc.clicked.connect(
-                            lambda _c=False, _sid=sid, _e=edge_key, _sp=spin_b: self.segment_bounds_changed.emit(
-                                _sid, _e, float(_sp.value()) + 0.10, True
-                            )
+                            lambda _c=False, _sid=sid, _e=edge_key: self._emit_segment_nudge(_sid, _e, +0.10)
+                        )
+                        btn_prev.clicked.connect(
+                            lambda _c=False, _sid=sid, _pk=prev_kind: self.segment_preview_edge_requested.emit(_sid, _pk)
                         )
                         spin_b.valueChanged.connect(
                             lambda val, _sid=sid, _e=edge_key: self.segment_bounds_changed.emit(
@@ -1094,6 +1315,7 @@ class InspectorPanel(QFrame):
                         bounds_row[f"btn_{prefix}_dec"] = btn_dec
                         bounds_row[f"spin_{prefix}"] = spin_b
                         bounds_row[f"btn_{prefix}_inc"] = btn_inc
+                        bounds_row[f"btn_{prefix}_prev"] = btn_prev
 
                 edit_lbl = QLineEdit()
                 edit_lbl.setPlaceholderText(tr("trim.label_placeholder"))
@@ -1111,17 +1333,19 @@ class InspectorPanel(QFrame):
                         "seg_id": sid,
                         "chk": chk,
                         "btn_jump": btn_jump,
+                        "btn_del": btn_del,
                         "edit": edit_lbl,
                         **bounds_row,
                     }
                 )
 
         # In-place active highlight, time header, bounds & label sync (never steals focus)
-        active_idx = plan.segment_index_at(self._trim_active_pts)
+        active_idx = plan.find_segment_index_at(self._trim_active_pts, strict=True)
         for i, (seg, row) in enumerate(zip(plan.segments, self._trim_rows)):
             row_w = row["widget"]
             chk = row["chk"]
             btn_jump = row["btn_jump"]
+            btn_del = row.get("btn_del")
             edit_lbl = row["edit"]
             assert isinstance(row_w, QWidget)
             assert isinstance(chk, QCheckBox)
@@ -1132,6 +1356,12 @@ class InspectorPanel(QFrame):
                 f"#{i + 1}  {self._fmt_seg_time(seg.start_sec)}–{self._fmt_seg_time(seg.end_sec)} "
                 f"({seg.duration_sec:.1f}s)"
             )
+            if isinstance(btn_del, QPushButton):
+                can_del = plan.can_delete_segment(seg.seg_id)
+                btn_del.setEnabled(can_del)
+                btn_del.setToolTip(
+                    tip("trim.segment_delete") if can_del else tip("trim.segment_delete_disabled")
+                )
             if i == active_idx:
                 border = "#3B82F6" if seg.enabled else "#71717A"
                 bg = "#17253B" if seg.enabled else "#26262E"
@@ -1166,6 +1396,16 @@ class InspectorPanel(QFrame):
                 chk.blockSignals(True)
                 chk.setChecked(seg.enabled)
                 chk.blockSignals(False)
+
+    def _emit_segment_nudge(self, seg_id: str, edge: str, delta_sec: float) -> None:
+        if self._trim_plan is None:
+            return
+        idx = self._trim_plan.segment_index_by_id(seg_id)
+        if idx < 0:
+            return
+        seg = self._trim_plan.segments[idx]
+        base = seg.start_sec if edge == "start" else seg.end_sec
+        self.segment_bounds_changed.emit(seg_id, edge, round(float(base) + float(delta_sec), 3), True)
 
     def _emit_segment_jump_by_id(self, seg_id: str) -> None:
         if self._trim_plan is None:
@@ -1218,7 +1458,7 @@ class InspectorPanel(QFrame):
         if self._trim_plan is None or not self._trim_rows:
             return
         self._trim_active_pts = float(active_pts)
-        active_idx = self._trim_plan.segment_index_at(self._trim_active_pts)
+        active_idx = self._trim_plan.find_segment_index_at(self._trim_active_pts, strict=True)
         for i, (seg, row) in enumerate(zip(self._trim_plan.segments, self._trim_rows)):
             row_w = row["widget"]
             assert isinstance(row_w, QWidget)
@@ -3040,6 +3280,11 @@ class InspectorPanel(QFrame):
         except Exception:
             return CQTier.NEAR_LOSSLESS
 
+    def set_hdr_to_sdr_enabled(self, enabled: bool) -> None:
+        """Toggle HDR -> SDR BT.709 export tone-mapping (GUI default True)."""
+        self._hdr_to_sdr_enabled = bool(enabled)
+        self._refresh_export_ui()
+
     def get_export_config(self) -> ExportConfig:
         codec = self.get_export_codec()
         try:
@@ -3061,6 +3306,7 @@ class InspectorPanel(QFrame):
             hevc_cq=cq,
             h264_cq=cq,
             preserve_color_metadata=self.chk_preserve_color.isChecked(),
+            hdr_to_sdr=self._hdr_to_sdr_enabled,
             copy_audio=self.chk_copy_audio.isChecked(),
         )
 
@@ -3075,6 +3321,7 @@ class InspectorPanel(QFrame):
         preserve_color_metadata: bool = True,
         copy_audio: bool = True,
         emit: bool = False,
+        hdr_to_sdr: bool | None = None,
     ) -> None:
         widgets = (
             self.combo_codec,
@@ -3108,6 +3355,8 @@ class InspectorPanel(QFrame):
         self.spin_cq_custom.setValue(max(1, min(51, int(cq_value))))
         self.chk_preserve_color.setChecked(bool(preserve_color_metadata))
         self.chk_copy_audio.setChecked(bool(copy_audio))
+        if hdr_to_sdr is not None:
+            self._hdr_to_sdr_enabled = bool(hdr_to_sdr)
 
         for wd in widgets:
             wd.blockSignals(False)
@@ -3210,7 +3459,10 @@ class InspectorPanel(QFrame):
         elif not cfg.copy_audio:
             self.lbl_audio_meta.setText(tr("export.audio_disabled"))
         else:
-            if self._trim_plan is not None and not self._trim_plan.is_full_single_segment():
+            if self._trim_plan is not None and (
+                not self._trim_plan.is_full_single_segment()
+                or self._trim_plan.has_master_fade()
+            ):
                 self.lbl_audio_meta.setText(
                     tr("export.audio_edited_pcm" if ext == ".mov" else "export.audio_edited_aac")
                 )
@@ -3286,6 +3538,19 @@ class InspectorPanel(QFrame):
         self.set_smart_cut_suggestion(self._smart_cut_suggestion, self._smart_cut_has_track)
         self.gb_trim_segments.setTitle(tr("trim.group_segments"))
         self.lbl_trim_empty.setText(tr("trim.no_video"))
+        self.gb_master_fade.setTitle(tr("trim.group_master_fade"))
+        self.gb_master_fade.setToolTip(tip("trim.master_fade"))
+        self.chk_intro_fade.setText(tr("trim.intro_fade"))
+        self.chk_intro_fade.setToolTip(tip("trim.intro_fade"))
+        self.spin_intro_fade.setToolTip(tip("trim.intro_fade"))
+        self.btn_intro_05.setToolTip(tip("trim.intro_fade"))
+        self.btn_intro_10.setToolTip(tip("trim.intro_fade"))
+        self.chk_outro_fade.setText(tr("trim.outro_fade"))
+        self.chk_outro_fade.setToolTip(tip("trim.outro_fade"))
+        self.spin_outro_fade.setToolTip(tip("trim.outro_fade"))
+        self.btn_outro_05.setToolTip(tip("trim.outro_fade"))
+        self.btn_outro_10.setToolTip(tip("trim.outro_fade"))
+        self.lbl_master_fade_hint.setText(tr("trim.master_fade_hint"))
         self.gb_trim_transition.setTitle(tr("trim.group_transition"))
         self.gb_trim_transition.setToolTip(tip("trim.transition"))
         self.combo_transition.setToolTip(tip("trim.transition"))
@@ -3315,6 +3580,7 @@ class InspectorPanel(QFrame):
             edit_lbl = row.get("edit")
             chk = row.get("chk")
             btn_jump = row.get("btn_jump")
+            btn_del = row.get("btn_del")
             if isinstance(edit_lbl, QLineEdit):
                 edit_lbl.setPlaceholderText(tr("trim.label_placeholder"))
                 edit_lbl.setToolTip(tip("trim.label_input"))
@@ -3322,6 +3588,12 @@ class InspectorPanel(QFrame):
                 chk.setToolTip(tip("trim.segment_toggle"))
             if isinstance(btn_jump, QPushButton):
                 btn_jump.setToolTip(tip("trim.segment_jump"))
+            if isinstance(btn_del, QPushButton):
+                btn_del.setToolTip(
+                    tip("trim.segment_delete")
+                    if btn_del.isEnabled()
+                    else tip("trim.segment_delete_disabled")
+                )
             for prefix, lbl_key, tip_key in (
                 ("s", "trim.seg_start_short", "trim.seg_start"),
                 ("e", "trim.seg_end_short", "trim.seg_end"),
@@ -3339,6 +3611,14 @@ class InspectorPanel(QFrame):
                     btn_dec.setToolTip(tip("trim.seg_nudge"))
                 if isinstance(btn_inc, QPushButton):
                     btn_inc.setToolTip(tip("trim.seg_nudge"))
+                btn_prev = row.get(f"btn_{prefix}_prev")
+                if isinstance(btn_prev, QPushButton):
+                    btn_prev.setText(
+                        tr("trim.preview_head_short" if prefix == "s" else "trim.preview_tail_short")
+                    )
+                    btn_prev.setToolTip(
+                        tip("trim.preview_head" if prefix == "s" else "trim.preview_tail")
+                    )
         self.set_segment_plan(
             self._trim_plan,
             active_pts=self._trim_active_pts,

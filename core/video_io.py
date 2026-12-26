@@ -16,7 +16,8 @@ import av
 import cv2
 import numpy as np
 
-from .env_check import find_ffmpeg, find_ffprobe
+from .env_check import find_ffmpeg, find_ffprobe, probe_opencl_tonemap_device
+from .hdr_tonemap import build_ffmpeg_hdr_tonemap_vf, tonemap_bgr_numpy
 from .paths import subprocess_no_window_kwargs
 
 
@@ -138,6 +139,28 @@ class ColorMetadata:
     trc: str | None = None
     colorspace: str | None = None
     color_range: str | None = None
+
+    def hdr_format(self) -> str | None:
+        """Return 'pq' for SMPTE ST 2084, 'hlg' for ARIB STD-B67, or None for SDR."""
+        if self.trc == "smpte2084":
+            return "pq"
+        if self.trc == "arib-std-b67":
+            return "hlg"
+        return None
+
+    def is_hdr(self) -> bool:
+        """Return True strictly for PQ/HLG HDR transfer curves (not plain BT.2020 SDR)."""
+        return self.hdr_format() is not None
+
+    @classmethod
+    def sdr_bt709(cls, color_range: str | None = "tv") -> ColorMetadata:
+        """Return canonical Rec.709 SDR metadata (used after HDR -> SDR tone-mapping)."""
+        return cls(
+            primaries="bt709",
+            trc="bt709",
+            colorspace="bt709",
+            color_range=color_range or "tv",
+        )
 
     def _resolved_tags(self, default_bt709: bool = True) -> tuple[str | None, str | None, str | None, str | None]:
         primaries = self.primaries or ("bt709" if default_bt709 else None)
@@ -283,6 +306,10 @@ class VideoMetadata:
         if pf:
             return any(tok in pf for tok in _HIGH_BIT_DEPTH_TOKENS)
         return self.color.trc in ("smpte2084", "arib-std-b67", "bt2020-10", "bt2020-12")
+
+    def is_hdr_source(self) -> bool:
+        """Return True when the source video uses PQ (SMPTE 2084) or HLG (ARIB STD-B67)."""
+        return self.color.is_hdr()
 
     def supports_cuda_hwdecode(self) -> bool:
         """Return False for 4:2:2/4:4:4/ProRes/12-bit+ streams where NVDEC hangs or fails."""
@@ -486,11 +513,17 @@ def _downscale_proxy(bgr: np.ndarray, proxy_max_dim: int | None) -> np.ndarray:
 class VideoReader:
     """VFR-safe PyAV video reader with accurate PTS timestamps and rotation handling."""
 
-    def __init__(self, path: str | Path) -> None:
+    def __init__(
+        self,
+        path: str | Path,
+        precomputed_meta: VideoMetadata | None = None,
+        hdr_tonemap: bool = True,
+    ) -> None:
         self.path = str(Path(path))
         self._container: av.container.InputContainer | None = None
         self._stream: av.video.stream.VideoStream | None = None
-        self._meta: VideoMetadata | None = None
+        self._meta: VideoMetadata | None = precomputed_meta
+        self.hdr_tonemap: bool = bool(hdr_tonemap)
         self._scrub_iter: Iterator[av.VideoFrame] | None = None
         self._scrub_last_pts: float | None = None
         self._open()
@@ -737,8 +770,16 @@ class VideoReader:
         return None
 
     def _to_bgr(self, frame: av.VideoFrame, proxy_max_dim: int | None) -> np.ndarray:
+        meta = self.metadata
+        if self.hdr_tonemap and meta.is_hdr_source():
+            # Preserve 10-bit shadow precision via bgr48le, downscale first, then tone-map to SDR BT.709
+            bgr16 = frame.to_ndarray(format="bgr48le")
+            bgr16 = _apply_rotation(bgr16, meta.rotation)
+            bgr16 = _downscale_proxy(bgr16, proxy_max_dim)
+            bgr = tonemap_bgr_numpy(bgr16, meta.color, use_gpu=True)
+            return np.ascontiguousarray(bgr)
         bgr = frame.to_ndarray(format="bgr24")
-        bgr = _apply_rotation(bgr, self.metadata.rotation)
+        bgr = _apply_rotation(bgr, meta.rotation)
         bgr = _downscale_proxy(bgr, proxy_max_dim)
         return np.ascontiguousarray(bgr)
 
@@ -987,9 +1028,15 @@ class FFmpegProxyReader:
         ffmpeg_path: str | None = None,
         queue_size: int = 16,
         first_frame_timeout: float = 10.0,
+        precomputed_meta: VideoMetadata | None = None,
+        hdr_tonemap: bool = True,
     ) -> None:
         self.path = str(Path(path))
-        self.metadata = VideoReader.probe(self.path)
+        self.metadata = (
+            precomputed_meta if precomputed_meta is not None else VideoReader.probe(self.path)
+        )
+        self.hdr_tonemap = bool(hdr_tonemap)
+        self._active_hdr_tonemap = bool(self.hdr_tonemap and self.metadata.is_hdr_source())
         self.proxy_max_dim = proxy_max_dim
         self.proxy_size = compute_proxy_size(
             self.metadata.width, self.metadata.height, proxy_max_dim
@@ -1045,7 +1092,28 @@ class FFmpegProxyReader:
 
     def _build_ffmpeg_cmd(self, ff: str, mode: str) -> list[str]:
         pw, ph = self.proxy_size
-        if mode == "cuda_gpu_scale":
+        if mode == "hdr_cuda_zscale":
+            input_args = ["-hwaccel", "cuda"]
+            scale_expr = build_ffmpeg_hdr_tonemap_vf(
+                self.metadata.color, pw, ph, mode="zscale", for_bgr24_pipe=True
+            )
+        elif mode == "hdr_zscale":
+            input_args = []
+            scale_expr = build_ffmpeg_hdr_tonemap_vf(
+                self.metadata.color, pw, ph, mode="zscale", for_bgr24_pipe=True
+            )
+        elif mode == "hdr_opencl":
+            ocl_dev = probe_opencl_tonemap_device(ff)
+            input_args = [
+                "-init_hw_device",
+                f"opencl=ocl:{ocl_dev}",
+                "-filter_hw_device",
+                "ocl",
+            ]
+            scale_expr = build_ffmpeg_hdr_tonemap_vf(
+                self.metadata.color, pw, ph, mode="opencl", for_bgr24_pipe=True
+            )
+        elif mode == "cuda_gpu_scale":
             input_args = ["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"]
             scale_expr = f"scale_cuda={pw}:{ph}:format=nv12,hwdownload,format=nv12"
         elif mode == "cuda_cpu_scale":
@@ -1186,6 +1254,14 @@ class FFmpegProxyReader:
     def _resolve_decode_modes(self, verbose: bool = True) -> list[str]:
         """Select safe FFmpeg decode modes, bypassing CUDA for 4:2:2/4:4:4/unsupported formats."""
         meta = self.metadata
+        if self._active_hdr_tonemap:
+            modes: list[str] = []
+            if self.use_hw_decode and meta.supports_cuda_hwdecode():
+                modes.append("hdr_cuda_zscale")
+            modes.append("hdr_zscale")
+            if self.use_hw_decode and probe_opencl_tonemap_device(self.ffmpeg_path):
+                modes.append("hdr_opencl")
+            return modes
         if not self.use_hw_decode:
             return ["cpu"]
         if not meta.supports_cuda_hwdecode():
@@ -1228,9 +1304,16 @@ class FFmpegProxyReader:
             for mode in modes:
                 started = self._start_ffmpeg(self.ffmpeg_path, mode, verbose=verbose)
                 if started is not None:
-                    self.backend = (
-                        "ffmpeg_cuda" if mode.startswith("cuda") else "ffmpeg_cpu"
-                    )
+                    if mode == "hdr_cuda_zscale":
+                        self.backend = "ffmpeg_hdr_cuda_zscale"
+                    elif mode == "hdr_zscale":
+                        self.backend = "ffmpeg_hdr_zscale"
+                    elif mode == "hdr_opencl":
+                        self.backend = "ffmpeg_hdr_opencl"
+                    else:
+                        self.backend = (
+                            "ffmpeg_cuda" if mode.startswith("cuda") else "ffmpeg_cpu"
+                        )
                     break
 
         if started is None:
@@ -1240,7 +1323,9 @@ class FFmpegProxyReader:
                     "[Decoder] Falling back to PyAV CPU decoder.",
                     flush=True,
                 )
-            with VideoReader(self.path) as vr:
+            with VideoReader(
+                self.path, precomputed_meta=meta, hdr_tonemap=self.hdr_tonemap
+            ) as vr:
                 yield from vr.iter_frames(
                     start_time=self.start_time,
                     end_time=self.end_time,

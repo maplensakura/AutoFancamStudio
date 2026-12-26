@@ -11,6 +11,9 @@ MIN_SEGMENT_DURATION_SEC: float = 0.10
 MIN_TRANSITION_DURATION_SEC: float = 0.20
 MAX_TRANSITION_DURATION_SEC: float = 1.00
 DEFAULT_TRANSITION_DURATION_SEC: float = 0.40
+MIN_MASTER_FADE_SEC: float = 0.10
+MAX_MASTER_FADE_SEC: float = 5.00
+DEFAULT_MASTER_FADE_SEC: float = 0.50
 
 _INVALID_FILENAME_CHARS_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]+')
 _WHITESPACE_RUN_RE = re.compile(r"\s+")
@@ -203,6 +206,45 @@ def clamp_timestamp_to_ranges(
     return float(best_t)
 
 
+def owning_range_for_timestamp(
+    ts: float,
+    keep_ranges: Sequence[tuple[float, float]],
+) -> tuple[float, float] | None:
+    """Return the normalized keep range (start, end) owning ts, or the nearest one."""
+    merged = normalize_keep_ranges(keep_ranges, duration=1e12, min_len=0.01)
+    if not merged:
+        return None
+    t = float(ts)
+    for s, e in merged:
+        if (s - 1e-4) <= t <= (e + 1e-4):
+            return (float(s), float(e))
+    best = merged[0]
+    best_dist = float("inf")
+    for s, e in merged:
+        dist = (s - t) if t < s else (t - e if t > e else 0.0)
+        if dist < best_dist:
+            best_dist = dist
+            best = (s, e)
+    return (float(best[0]), float(best[1]))
+
+
+def clamp_timestamp_to_owning_range(
+    orig_ts: float,
+    cand_ts: float,
+    keep_ranges: Sequence[tuple[float, float]],
+    edge_pad: float = 0.02,
+) -> float:
+    """Clamp cand_ts strictly within the single keep range that owns orig_ts."""
+    owner = owning_range_for_timestamp(orig_ts, keep_ranges)
+    if owner is None:
+        return max(0.0, float(cand_ts))
+    s, e = owner
+    pad = min(edge_pad, 0.25 * max(0.0, e - s))
+    lo = s + pad
+    hi = max(lo, e - pad)
+    return float(max(lo, min(hi, float(cand_ts))))
+
+
 def clamp_transition_duration(
     requested_sec: float,
     seg_a_dur: float,
@@ -212,6 +254,117 @@ def clamp_transition_duration(
     req = max(0.0, float(requested_sec))
     shorter = max(0.0, min(float(seg_a_dur), float(seg_b_dur)))
     return min(req, 0.45 * shorter)
+
+
+def resolve_master_fade_durations(
+    total_duration_sec: float,
+    intro_enabled: bool,
+    intro_sec: float,
+    outro_enabled: bool,
+    outro_sec: float,
+) -> tuple[float, float]:
+    """Resolve effective (intro_sec, outro_sec) clamped proportionally so fades never overlap."""
+    total = max(0.0, float(total_duration_sec))
+    if total <= 1e-4:
+        return (0.0, 0.0)
+    d_in = max(0.0, min(MAX_MASTER_FADE_SEC, float(intro_sec))) if intro_enabled else 0.0
+    d_out = max(0.0, min(MAX_MASTER_FADE_SEC, float(outro_sec))) if outro_enabled else 0.0
+    if d_in <= 1e-6 and d_out <= 1e-6:
+        return (0.0, 0.0)
+    if d_in > 0.0 and d_out > 0.0:
+        if (d_in + d_out) > total:
+            scale = total / (d_in + d_out)
+            d_in *= scale
+            d_out *= scale
+        return (d_in, d_out)
+    return (min(d_in, total), min(d_out, total))
+
+
+def evaluate_linear_fade_gain(
+    out_t: float,
+    total_duration_sec: float,
+    eff_intro_sec: float,
+    eff_outro_sec: float,
+) -> float:
+    """Evaluate linear master fade gain in [0.0, 1.0] for output timestamp out_t in [0, total_dur]."""
+    total = max(0.0, float(total_duration_sec))
+    if total <= 1e-4 or (eff_intro_sec <= 1e-6 and eff_outro_sec <= 1e-6):
+        return 1.0
+    t = max(0.0, min(total, float(out_t)))
+    gain = 1.0
+    if eff_intro_sec > 1e-6 and t < eff_intro_sec:
+        gain = min(gain, max(0.0, t / eff_intro_sec))
+    rem = total - t
+    if eff_outro_sec > 1e-6 and rem < eff_outro_sec:
+        gain = min(gain, max(0.0, rem / eff_outro_sec))
+    return max(0.0, min(1.0, gain))
+
+
+def evaluate_master_fade_gain(
+    plan: SegmentPlan | None,
+    pts: float,
+    total_duration_sec: float | None = None,
+) -> float:
+    """Evaluate post-watermark master fade gain (0.0=black/silent, 1.0=normal) at source PTS."""
+    if plan is None or not plan.has_master_fade():
+        return 1.0
+    enabled = plan.enabled_segments()
+    if not enabled:
+        return 1.0
+    t = max(0.0, float(pts))
+
+    # Batch Split: each enabled segment receives its own independent intro/outro fade
+    if plan.export_mode == ExportMode.BATCH_SPLIT and len(enabled) > 1:
+        tol = 0.03
+        for seg in enabled:
+            if (seg.start_sec - tol) <= t <= (seg.end_sec + tol):
+                dur = seg.duration_sec
+                eff_in, eff_out = resolve_master_fade_durations(
+                    dur,
+                    plan.intro_fade_enabled,
+                    plan.intro_fade_sec,
+                    plan.outro_fade_enabled,
+                    plan.outro_fade_sec,
+                )
+                return evaluate_linear_fade_gain(t - seg.start_sec, dur, eff_in, eff_out)
+        return 1.0
+
+    # Single-segment or Merge mode: map source PTS to merged output timeline
+    out_dur = plan.effective_duration_sec()
+    if out_dur <= 1e-4 and total_duration_sec is not None:
+        out_dur = max(0.0, float(total_duration_sec))
+    if out_dur <= 1e-4:
+        return 1.0
+
+    eff_in, eff_out = resolve_master_fade_durations(
+        out_dur,
+        plan.intro_fade_enabled,
+        plan.intro_fade_sec,
+        plan.outro_fade_enabled,
+        plan.outro_fade_sec,
+    )
+    if eff_in <= 1e-6 and eff_out <= 1e-6:
+        return 1.0
+
+    if len(enabled) == 1:
+        seg = enabled[0]
+        return evaluate_linear_fade_gain(t - seg.start_sec, out_dur, eff_in, eff_out)
+
+    tol = 0.03
+    acc = 0.0
+    is_cross = plan.transition_type == TransitionType.CROSS_DISSOLVE
+    for i, seg in enumerate(enabled):
+        if i > 0 and is_cross:
+            acc -= clamp_transition_duration(
+                plan.transition_duration_sec,
+                enabled[i - 1].duration_sec,
+                seg.duration_sec,
+            )
+        if (seg.start_sec - tol) <= t <= (seg.end_sec + tol):
+            local_t = max(0.0, min(seg.duration_sec, t - seg.start_sec))
+            return evaluate_linear_fade_gain(acc + local_t, out_dur, eff_in, eff_out)
+        acc += seg.duration_sec
+    return 1.0
 
 
 @dataclass
@@ -277,6 +430,11 @@ class SegmentPlan:
     transition_type: TransitionType = TransitionType.HARD_CUT
     transition_duration_sec: float = DEFAULT_TRANSITION_DURATION_SEC
     export_mode: ExportMode = ExportMode.MERGE
+    # v3.3.0 independent post-watermark Intro / Outro master fades (OFF by default)
+    intro_fade_enabled: bool = False
+    intro_fade_sec: float = DEFAULT_MASTER_FADE_SEC
+    outro_fade_enabled: bool = False
+    outro_fade_sec: float = DEFAULT_MASTER_FADE_SEC
 
     def __post_init__(self) -> None:
         self.duration_sec = max(0.0, float(self.duration_sec))
@@ -285,6 +443,14 @@ class SegmentPlan:
         self.transition_duration_sec = max(
             MIN_TRANSITION_DURATION_SEC,
             min(MAX_TRANSITION_DURATION_SEC, float(self.transition_duration_sec)),
+        )
+        self.intro_fade_enabled = bool(self.intro_fade_enabled)
+        self.outro_fade_enabled = bool(self.outro_fade_enabled)
+        self.intro_fade_sec = max(
+            MIN_MASTER_FADE_SEC, min(MAX_MASTER_FADE_SEC, float(self.intro_fade_sec))
+        )
+        self.outro_fade_sec = max(
+            MIN_MASTER_FADE_SEC, min(MAX_MASTER_FADE_SEC, float(self.outro_fade_sec))
         )
         if not self.segments:
             self.segments = [
@@ -343,15 +509,25 @@ class SegmentPlan:
             return False
         return True
 
-    def segment_index_at(self, t: float) -> int:
-        """Return the index of the segment containing timestamp t (clamped to valid range)."""
+    def find_segment_index_at(self, t: float, strict: bool = False) -> int:
+        """Return index of segment containing t; when strict=True, returns -1 inside deleted gaps."""
         if not self.segments:
-            return 0
+            return -1
         tt = max(0.0, min(self.duration_sec, float(t))) if self.duration_sec > 0.0 else max(0.0, float(t))
+        for i, seg in enumerate(self.segments):
+            if seg.start_sec - 1e-4 <= tt <= seg.end_sec + 1e-4:
+                return i
+        if strict:
+            return -1
         for i, seg in enumerate(self.segments):
             if tt <= seg.end_sec + 1e-6 or i == len(self.segments) - 1:
                 return i
         return len(self.segments) - 1
+
+    def segment_index_at(self, t: float) -> int:
+        """Return the index of the segment containing timestamp t (clamped to valid range)."""
+        idx = self.find_segment_index_at(t, strict=False)
+        return max(0, idx)
 
     def segment_index_by_id(self, seg_id: str) -> int:
         """Return the index of the segment matching seg_id, or -1 if not found."""
@@ -385,7 +561,7 @@ class SegmentPlan:
                 lo = 0.0
             else:
                 prev = self.segments[idx - 1]
-                lo = prev.start_sec if not prev.enabled else seg.start_sec
+                lo = prev.start_sec if not prev.enabled else prev.end_sec
             return (min(lo, hi), hi)
         if edge == "end":
             lo = min(seg.end_sec, seg.start_sec + md)
@@ -393,7 +569,7 @@ class SegmentPlan:
                 hi = self.duration_sec
             else:
                 nxt = self.segments[idx + 1]
-                hi = nxt.end_sec if not nxt.enabled else seg.end_sec
+                hi = nxt.end_sec if not nxt.enabled else nxt.start_sec
             return (lo, max(lo, hi))
         return (seg.start_sec, seg.end_sec)
 
@@ -424,23 +600,37 @@ class SegmentPlan:
                 if abs(clamped - seg.start_sec) > eps:
                     if idx > 0 and not self.segments[idx - 1].enabled:
                         prev = self.segments[idx - 1]
+                        contiguous = abs(prev.end_sec - seg.start_sec) <= eps
                         if clamped <= prev.start_sec + eps:
                             seg.start_sec = prev.start_sec
                             del self.segments[idx - 1]
-                        else:
+                        elif clamped < prev.end_sec - eps or contiguous:
                             prev.end_sec = clamped
+                            seg.start_sec = clamped
+                        else:
                             seg.start_sec = clamped
                     else:
                         if clamped - seg.start_sec > eps:
-                            gap = VideoSegment(
-                                seg_id=self._next_seg_id(),
-                                start_sec=seg.start_sec,
-                                end_sec=clamped,
-                                enabled=False,
-                                label="",
+                            # Insert disabled spacer only when shrinking away from a contiguous boundary
+                            contiguous_left = (
+                                (idx == 0 and seg.start_sec <= eps)
+                                or (idx > 0 and abs(self.segments[idx - 1].end_sec - seg.start_sec) <= eps)
                             )
+                            if contiguous_left:
+                                gap = VideoSegment(
+                                    seg_id=self._next_seg_id(),
+                                    start_sec=seg.start_sec,
+                                    end_sec=clamped,
+                                    enabled=False,
+                                    label="",
+                                )
+                                seg.start_sec = clamped
+                                self.segments.insert(idx, gap)
+                            else:
+                                seg.start_sec = clamped
+                        else:
+                            # Expanding start into a deleted empty gap
                             seg.start_sec = clamped
-                            self.segments.insert(idx, gap)
                     changed = True
 
         if new_end is not None:
@@ -452,23 +642,39 @@ class SegmentPlan:
                 if abs(clamped - seg.end_sec) > eps:
                     if idx < len(self.segments) - 1 and not self.segments[idx + 1].enabled:
                         nxt = self.segments[idx + 1]
+                        contiguous = abs(nxt.start_sec - seg.end_sec) <= eps
                         if nxt.end_sec - clamped <= eps:
                             seg.end_sec = nxt.end_sec
                             del self.segments[idx + 1]
-                        else:
+                        elif clamped > nxt.start_sec + eps or contiguous:
                             seg.end_sec = clamped
                             nxt.start_sec = clamped
+                        else:
+                            seg.end_sec = clamped
                     else:
                         if seg.end_sec - clamped > eps:
-                            gap = VideoSegment(
-                                seg_id=self._next_seg_id(),
-                                start_sec=clamped,
-                                end_sec=seg.end_sec,
-                                enabled=False,
-                                label="",
+                            contiguous_right = (
+                                (idx == len(self.segments) - 1 and abs(self.duration_sec - seg.end_sec) <= eps)
+                                or (
+                                    idx < len(self.segments) - 1
+                                    and abs(self.segments[idx + 1].start_sec - seg.end_sec) <= eps
+                                )
                             )
+                            if contiguous_right:
+                                gap = VideoSegment(
+                                    seg_id=self._next_seg_id(),
+                                    start_sec=clamped,
+                                    end_sec=seg.end_sec,
+                                    enabled=False,
+                                    label="",
+                                )
+                                seg.end_sec = clamped
+                                self.segments.insert(idx + 1, gap)
+                            else:
+                                seg.end_sec = clamped
+                        else:
+                            # Expanding end into a deleted empty gap
                             seg.end_sec = clamped
-                            self.segments.insert(idx + 1, gap)
                     changed = True
 
         return changed
@@ -478,7 +684,18 @@ class SegmentPlan:
         if not self.segments or self.duration_sec <= MIN_SEGMENT_DURATION_SEC:
             return False
         tt = max(0.0, min(self.duration_sec, float(t)))
-        idx = self.segment_index_at(tt)
+        idx = self.find_segment_index_at(tt, strict=True)
+        if idx < 0:
+            # Playhead inside a deleted gap: disable strictly earlier segments if at least one stays enabled
+            later_enabled = any(s.enabled and s.start_sec >= tt - 1e-4 for s in self.segments)
+            if not later_enabled:
+                return False
+            changed = False
+            for s in self.segments:
+                if s.end_sec <= tt + 1e-4 and s.enabled:
+                    s.enabled = False
+                    changed = True
+            return changed
         seg = self.segments[idx]
 
         # If playhead is near the boundary between segments, allow disabling strictly earlier ones
@@ -520,7 +737,18 @@ class SegmentPlan:
         if not self.segments or self.duration_sec <= MIN_SEGMENT_DURATION_SEC:
             return False
         tt = max(0.0, min(self.duration_sec, float(t)))
-        idx = self.segment_index_at(tt)
+        idx = self.find_segment_index_at(tt, strict=True)
+        if idx < 0:
+            # Playhead inside a deleted gap: disable strictly later segments if at least one stays enabled
+            earlier_enabled = any(s.enabled and s.end_sec <= tt + 1e-4 for s in self.segments)
+            if not earlier_enabled:
+                return False
+            changed = False
+            for s in self.segments:
+                if s.start_sec >= tt - 1e-4 and s.enabled:
+                    s.enabled = False
+                    changed = True
+            return changed
         seg = self.segments[idx]
 
         if abs(tt - seg.end_sec) <= 1e-4:
@@ -561,7 +789,9 @@ class SegmentPlan:
         if not self.segments or self.duration_sec <= 2.0 * MIN_SEGMENT_DURATION_SEC:
             return False
         tt = max(0.0, min(self.duration_sec, float(t)))
-        idx = self.segment_index_at(tt)
+        idx = self.find_segment_index_at(tt, strict=True)
+        if idx < 0:
+            return False
         seg = self.segments[idx]
         if (tt - seg.start_sec) < MIN_SEGMENT_DURATION_SEC or (seg.end_sec - tt) < MIN_SEGMENT_DURATION_SEC:
             return False
@@ -581,6 +811,26 @@ class SegmentPlan:
             label="",
         )
         self.segments[idx : idx + 1] = [left, right]
+        return True
+
+    def can_delete_segment(self, index_or_id: int | str) -> bool:
+        """Return True if segment can be removed while keeping >=1 segment and >=1 enabled segment."""
+        if len(self.segments) <= 1:
+            return False
+        idx = self._resolve_seg_index(index_or_id)
+        if idx < 0:
+            return False
+        seg = self.segments[idx]
+        if seg.enabled and len(self.enabled_segments()) <= 1:
+            return False
+        return True
+
+    def delete_segment(self, index_or_id: int | str) -> bool:
+        """Non-destructively remove a segment from the plan (Undo-safe, keeps >=1 enabled segment)."""
+        if not self.can_delete_segment(index_or_id):
+            return False
+        idx = self._resolve_seg_index(index_or_id)
+        del self.segments[idx]
         return True
 
     def set_segment_enabled(self, index: int, enabled: bool) -> bool:
@@ -635,6 +885,42 @@ class SegmentPlan:
         new_mode = _safe_export_mode(mode)
         changed = new_mode != self.export_mode
         self.export_mode = new_mode
+        return changed
+
+    def has_master_fade(self) -> bool:
+        """Return True when either intro fade-in or outro fade-out is enabled."""
+        return bool(self.intro_fade_enabled or self.outro_fade_enabled)
+
+    def set_master_fade(
+        self,
+        intro_enabled: bool | None = None,
+        intro_sec: float | None = None,
+        outro_enabled: bool | None = None,
+        outro_sec: float | None = None,
+    ) -> bool:
+        """Update independent Intro/Outro master fade settings and return True if changed."""
+        new_in_en = self.intro_fade_enabled if intro_enabled is None else bool(intro_enabled)
+        new_out_en = self.outro_fade_enabled if outro_enabled is None else bool(outro_enabled)
+        new_in_s = (
+            self.intro_fade_sec
+            if intro_sec is None
+            else max(MIN_MASTER_FADE_SEC, min(MAX_MASTER_FADE_SEC, float(intro_sec)))
+        )
+        new_out_s = (
+            self.outro_fade_sec
+            if outro_sec is None
+            else max(MIN_MASTER_FADE_SEC, min(MAX_MASTER_FADE_SEC, float(outro_sec)))
+        )
+        changed = (
+            new_in_en != self.intro_fade_enabled
+            or new_out_en != self.outro_fade_enabled
+            or abs(new_in_s - self.intro_fade_sec) > 1e-6
+            or abs(new_out_s - self.outro_fade_sec) > 1e-6
+        )
+        self.intro_fade_enabled = new_in_en
+        self.outro_fade_enabled = new_out_en
+        self.intro_fade_sec = new_in_s
+        self.outro_fade_sec = new_out_s
         return changed
 
     def reset_full(self) -> bool:
@@ -730,6 +1016,10 @@ class SegmentPlan:
             "transition_type": self.transition_type.value,
             "transition_duration_sec": round(float(self.transition_duration_sec), 4),
             "export_mode": self.export_mode.value,
+            "intro_fade_enabled": bool(self.intro_fade_enabled),
+            "intro_fade_sec": round(float(self.intro_fade_sec), 4),
+            "outro_fade_enabled": bool(self.outro_fade_enabled),
+            "outro_fade_sec": round(float(self.outro_fade_sec), 4),
         }
 
     @classmethod
@@ -747,7 +1037,14 @@ class SegmentPlan:
                     if seg.end_sec > seg.start_sec + 1e-4 or len(raw_segs) == 1:
                         segs.append(seg)
         if not segs:
-            return cls.full_video(dur)
+            plan = cls.full_video(dur)
+            plan.set_master_fade(
+                intro_enabled=bool(data.get("intro_fade_enabled", False)),
+                intro_sec=float(data.get("intro_fade_sec", DEFAULT_MASTER_FADE_SEC)),
+                outro_enabled=bool(data.get("outro_fade_enabled", False)),
+                outro_sec=float(data.get("outro_fade_sec", DEFAULT_MASTER_FADE_SEC)),
+            )
+            return plan
         segs.sort(key=lambda s: (s.start_sec, s.end_sec))
         if not any(s.enabled for s in segs):
             segs[0].enabled = True
@@ -757,4 +1054,8 @@ class SegmentPlan:
             transition_type=_safe_transition_type(data.get("transition_type", TransitionType.HARD_CUT.value)),
             transition_duration_sec=float(data.get("transition_duration_sec", DEFAULT_TRANSITION_DURATION_SEC)),
             export_mode=_safe_export_mode(data.get("export_mode", ExportMode.MERGE.value)),
+            intro_fade_enabled=bool(data.get("intro_fade_enabled", False)),
+            intro_fade_sec=float(data.get("intro_fade_sec", DEFAULT_MASTER_FADE_SEC)),
+            outro_fade_enabled=bool(data.get("outro_fade_enabled", False)),
+            outro_fade_sec=float(data.get("outro_fade_sec", DEFAULT_MASTER_FADE_SEC)),
         )

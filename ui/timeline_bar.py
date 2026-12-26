@@ -423,6 +423,13 @@ class TimelineScrubber(QWidget):
         # 2) Segment blocks (or legacy single-groove fill)
         enabled_x_spans: list[tuple[float, float]] = []
         if self.segments and self.duration_sec > 1e-4:
+            # Subtle hatched backdrop marks deleted / unkept gaps clearly against kept blue spans
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor("#13161E"))
+            p.drawRoundedRect(track_rect, 3, 3)
+            p.setBrush(QBrush(QColor(100, 116, 139, 60), Qt.BrushStyle.BDiagPattern))
+            p.drawRoundedRect(track_rect, 3, 3)
+
             active_idx = -1
             for i, seg in enumerate(self.segments):
                 if seg.start_sec - 1e-4 <= cur_t <= seg.end_sec + 1e-4:
@@ -573,10 +580,26 @@ class TimelineScrubber(QWidget):
 
         # 6) Cut dividers & interactive edge trim handles
         if self.segments and self.duration_sec > 1e-4:
+            divider_times: list[float] = []
             if len(self.segments) > 1:
-                p.setPen(QPen(QColor("#E4E4E7"), 1.4))
                 for seg in self.segments[:-1]:
-                    dx = self.time_to_x(seg.end_sec)
+                    divider_times.append(float(seg.end_sec))
+            for seg in self.segments:
+                if not seg.enabled:
+                    continue
+                if seg.start_sec > 0.05:
+                    divider_times.append(float(seg.start_sec))
+                if seg.end_sec < self.duration_sec - 0.05:
+                    divider_times.append(float(seg.end_sec))
+            if divider_times:
+                divider_times.sort()
+                dedup_times: list[float] = [divider_times[0]]
+                for dt in divider_times[1:]:
+                    if dt - dedup_times[-1] > 1e-3:
+                        dedup_times.append(dt)
+                p.setPen(QPen(QColor("#E4E4E7"), 1.4))
+                for dt in dedup_times:
+                    dx = self.time_to_x(dt)
                     if pad - 2 <= dx <= pad + w + 2:
                         p.drawLine(QPointF(dx, float(y0 - 2)), QPointF(dx, float(y0 + track_h + 2)))
 
@@ -645,6 +668,7 @@ class TimelineBar(QFrame):
         self._current_frame = 0
         self._last_pts: float | None = None
         self._is_playing = False
+        self._is_play_loading = False
         self._has_track_data = False
         self._has_track_result = False
         self._segment_plan: SegmentPlan | None = None
@@ -856,8 +880,16 @@ class TimelineBar(QFrame):
             self.btn_relock.setEnabled(self._has_track_result)
             self._refresh_toggle_seg_button()
 
+    def set_play_loading(self, loading: bool) -> None:
+        self._is_play_loading = bool(loading)
+        if self._is_play_loading:
+            self.btn_play.setText(tr("timeline.play_loading"))
+        else:
+            self.btn_play.setText(tr("timeline.pause") if self._is_playing else tr("timeline.play"))
+
     def set_playing(self, playing: bool) -> None:
         self._is_playing = playing
+        self._is_play_loading = False
         self.btn_play.setText(tr("timeline.pause") if playing else tr("timeline.play"))
 
     def set_segment_plan(self, plan: SegmentPlan | None) -> None:
@@ -878,7 +910,11 @@ class TimelineBar(QFrame):
             self.btn_toggle_seg.setText(tr("timeline.disable_seg"))
             self.btn_toggle_seg.setEnabled(False)
             return
-        idx = self._segment_plan.segment_index_at(self._current_pts_sec())
+        idx = self._segment_plan.find_segment_index_at(self._current_pts_sec(), strict=True)
+        if idx < 0:
+            self.btn_toggle_seg.setText(tr("timeline.disable_seg"))
+            self.btn_toggle_seg.setEnabled(False)
+            return
         seg = self._segment_plan.segments[idx]
         if seg.enabled:
             self.btn_toggle_seg.setText(tr("timeline.disable_seg"))
@@ -943,7 +979,10 @@ class TimelineBar(QFrame):
     def retranslate_ui(self) -> None:
         """Refresh all timeline labels, buttons, and hover tooltips live."""
         self.btn_prev_frame.setText(tr("timeline.prev_frame"))
-        self.btn_play.setText(tr("timeline.pause") if self._is_playing else tr("timeline.play"))
+        if self._is_play_loading:
+            self.btn_play.setText(tr("timeline.play_loading"))
+        else:
+            self.btn_play.setText(tr("timeline.pause") if self._is_playing else tr("timeline.play"))
         self.btn_next_frame.setText(tr("timeline.next_frame"))
         self.btn_set_in.setText(tr("timeline.set_in"))
         self.btn_set_in.setToolTip(tip("timeline.set_in"))

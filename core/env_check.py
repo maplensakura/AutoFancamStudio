@@ -202,6 +202,117 @@ _CAPABILITY_KEYS: tuple[str, ...] = (
     "libsvtav1",
 )
 _EXPORT_CAPS_MEM_CACHE: dict[str, dict[str, bool]] = {}
+_OPENCL_TONEMAP_MEM_CACHE: dict[str, str] = {}
+
+
+@lru_cache(maxsize=8)
+def _list_ffmpeg_filters(ffmpeg_path: str) -> str:
+    try:
+        proc = subprocess.run(
+            [ffmpeg_path, "-hide_banner", "-filters"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+            check=False,
+            **subprocess_no_window_kwargs(),
+        )
+        return proc.stdout + "\n" + proc.stderr
+    except Exception:
+        return ""
+
+
+def ffmpeg_supports_filter(ffmpeg_path: str | None, filter_name: str) -> bool:
+    """Return True if FFmpeg lists the requested video/audio filter."""
+    exe = ffmpeg_path or find_ffmpeg()
+    if not exe:
+        return False
+    text = _list_ffmpeg_filters(exe)
+    return any(filter_name in line.split() for line in text.splitlines() if line.strip())
+
+
+def probe_opencl_tonemap_device(ffmpeg_path: str | None = None) -> str | None:
+    """Probe and persistently cache the best OpenCL device ID (e.g. '0.0') for tonemap_opencl.
+
+    On multi-GPU Windows systems (e.g. RTX + Intel iGPU), omitting the device index fails with -19.
+    Prefers NVIDIA devices and persists the resolved ID into hw_probe_cache.json.
+    """
+    if is_force_cpu():
+        return None
+    exe = ffmpeg_path or find_ffmpeg()
+    if not exe:
+        return None
+
+    cache_key = _export_caps_cache_key(exe, probe_hw=True)
+    if cache_key in _OPENCL_TONEMAP_MEM_CACHE:
+        val = _OPENCL_TONEMAP_MEM_CACHE[cache_key]
+        return val or None
+
+    disk_hit = read_hw_probe_cache("opencl_tonemap_device", cache_key)
+    if isinstance(disk_hit, str):
+        _OPENCL_TONEMAP_MEM_CACHE[cache_key] = disk_hit
+        return disk_hit or None
+
+    if not ffmpeg_supports_filter(exe, "tonemap_opencl"):
+        _OPENCL_TONEMAP_MEM_CACHE[cache_key] = ""
+        write_hw_probe_cache("opencl_tonemap_device", cache_key, "")
+        return None
+
+    resolved = ""
+    fallback_dev = ""
+    for cand in ("0.0", "1.0", "0.1", "2.0"):
+        try:
+            cmd = [
+                exe,
+                "-hide_banner",
+                "-v",
+                "verbose",
+                "-init_hw_device",
+                f"opencl=ocl:{cand}",
+                "-filter_hw_device",
+                "ocl",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=gray:s=64x64:d=0.04",
+                "-frames:v",
+                "1",
+                "-vf",
+                (
+                    "format=p010le,"
+                    "setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc:range=tv,"
+                    "hwupload,"
+                    "tonemap_opencl=tonemap=hable:desat=0:peak=10:t=bt709:p=bt709:m=bt709:r=tv:format=nv12,"
+                    "hwdownload,format=nv12"
+                ),
+                "-f",
+                "null",
+                "-",
+            ]
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=12,
+                check=False,
+                **subprocess_no_window_kwargs(),
+            )
+            if proc.returncode == 0:
+                if "nvidia" in (proc.stderr or "").lower():
+                    resolved = cand
+                    break
+                if not fallback_dev:
+                    fallback_dev = cand
+        except Exception:
+            continue
+
+    final_dev = resolved or fallback_dev
+    _OPENCL_TONEMAP_MEM_CACHE[cache_key] = final_dev
+    write_hw_probe_cache("opencl_tonemap_device", cache_key, final_dev)
+    return final_dev or None
 
 
 def _export_caps_cache_key(exe: str, probe_hw: bool) -> str:

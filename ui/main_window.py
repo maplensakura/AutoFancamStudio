@@ -9,7 +9,7 @@ from typing import Any
 from pathlib import Path
 
 import numpy as np
-from PySide6.QtCore import QTimer, Qt, Signal
+from PySide6.QtCore import QSettings, QTimer, Qt, Signal
 from PySide6.QtGui import QDragEnterEvent, QDropEvent, QIcon, QKeyEvent, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
@@ -63,6 +63,7 @@ from core.segments import (
     SegmentPlan,
     TransitionType,
     clamp_transition_duration,
+    evaluate_master_fade_gain,
 )
 from core.smart_cut import SmartCutSuggestion, analyze_track_for_smart_cuts
 from core.tracker import (
@@ -86,12 +87,19 @@ from core.transform import (
 from core.video_io import VideoMetadata, VideoReader, _demux_frame_pts
 from core.preview_player import (
     AsyncFrameScrubber,
+    AudioScrubPlayer,
     FrameLRUCache,
     PlaybackClock,
+    PreparedAudioPipe,
     PreviewAudioPlayer,
     PreviewVideoStream,
+    ProxyCoverageMap,
+    ProxySpan,
     cleanup_preview_proxy,
+    compute_proxy_target_ranges,
+    should_auto_generate_proxy,
 )
+from core.waveform import DEFAULT_SCRUB_SAMPLE_RATE
 from ui.i18n import (
     SUPPORTED_LANGUAGES,
     get_language,
@@ -123,14 +131,85 @@ from ui.workers import (
     EncoderProbeWorker,
     ExcludeTrackWorker,
     ExportWorker,
+    PlaybackStartWorker,
     PreviewProxyWorker,
     RelockTrackWorker,
+    VideoWarmupWorker,
 )
 
 _VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".avi", ".webm", ".m4v", ".ts", ".mts"}
 _UI_DEFAULT_RES_BY_ASPECT: dict[str, tuple[int, int]] = {
     "9:16": (1440, 2560),
 }
+_AUTO_PROXY_SETTINGS_ORG = "AutoFancamStudio"
+_AUTO_PROXY_SETTINGS_APP = "AutoFancamStudio"
+_AUTO_PROXY_SETTINGS_KEY = "preview/auto_proxy"
+_AUDIO_SCRUB_SETTINGS_KEY = "preview/audio_scrub"
+EDGE_PREVIEW_DURATION_SEC: float = 2.5
+
+
+def load_auto_proxy_setting(settings: QSettings | None = None) -> bool:
+    """Restore persisted Auto Background Proxy preference from QSettings (default True)."""
+    try:
+        st = (
+            QSettings(_AUTO_PROXY_SETTINGS_ORG, _AUTO_PROXY_SETTINGS_APP)
+            if settings is None
+            else settings
+        )
+        if not st.contains(_AUTO_PROXY_SETTINGS_KEY):
+            return True
+        raw = st.value(_AUTO_PROXY_SETTINGS_KEY, True)
+        if isinstance(raw, bool):
+            return raw
+        return str(raw).strip().lower() not in ("0", "false", "no", "off")
+    except Exception:
+        return True
+
+
+def save_auto_proxy_setting(enabled: bool, settings: QSettings | None = None) -> None:
+    """Persist Auto Background Proxy preference to QSettings."""
+    try:
+        st = (
+            QSettings(_AUTO_PROXY_SETTINGS_ORG, _AUTO_PROXY_SETTINGS_APP)
+            if settings is None
+            else settings
+        )
+        st.setValue(_AUTO_PROXY_SETTINGS_KEY, bool(enabled))
+        st.sync()
+    except Exception:
+        pass
+
+
+def load_audio_scrub_setting(settings: QSettings | None = None) -> bool:
+    """Restore persisted Audio Scrubbing preference from QSettings (default True)."""
+    try:
+        st = (
+            QSettings(_AUTO_PROXY_SETTINGS_ORG, _AUTO_PROXY_SETTINGS_APP)
+            if settings is None
+            else settings
+        )
+        if not st.contains(_AUDIO_SCRUB_SETTINGS_KEY):
+            return True
+        raw = st.value(_AUDIO_SCRUB_SETTINGS_KEY, True)
+        if isinstance(raw, bool):
+            return raw
+        return str(raw).strip().lower() not in ("0", "false", "no", "off")
+    except Exception:
+        return True
+
+
+def save_audio_scrub_setting(enabled: bool, settings: QSettings | None = None) -> None:
+    """Persist Audio Scrubbing preference to QSettings."""
+    try:
+        st = (
+            QSettings(_AUTO_PROXY_SETTINGS_ORG, _AUTO_PROXY_SETTINGS_APP)
+            if settings is None
+            else settings
+        )
+        st.setValue(_AUDIO_SCRUB_SETTINGS_KEY, bool(enabled))
+        st.sync()
+    except Exception:
+        pass
 
 
 class MainWindow(QMainWindow):
@@ -170,6 +249,10 @@ class MainWindow(QMainWindow):
         self._proxy_reader: VideoReader | None = None
         self._play_stream: PreviewVideoStream | None = None
         self._audio_player = PreviewAudioPlayer(self)
+        self._audio_scrub_player = AudioScrubPlayer(self)
+        self._audio_scrub_enabled: bool = load_audio_scrub_setting()
+        self._audio_scrub_player.set_enabled(self._audio_scrub_enabled)
+        self._suppress_scrub_audio_until: float = 0.0
         self._playback_clock = PlaybackClock()
         self._demuxed_pts_table: list[float] | None = None
         self._last_played_frame: tuple[int, float, np.ndarray] | None = None
@@ -182,6 +265,12 @@ class MainWindow(QMainWindow):
         )
         self._current_frame_idx = 0
         self._is_playing = False
+        self._is_starting_playback = False
+        self._preview_stop_pts: float | None = None
+        self._playback_generation: int = 0
+        self._playback_start_worker: PlaybackStartWorker | None = None
+        self._orphan_playback_workers: set[PlaybackStartWorker] = set()
+        self._warmup_worker: VideoWarmupWorker | None = None
 
         self._export_worker: ExportWorker | None = None
         self._relock_worker: RelockTrackWorker | None = None
@@ -190,7 +279,15 @@ class MainWindow(QMainWindow):
         self._proxy_worker: PreviewProxyWorker | None = None
         self._waveform_worker: AudioWaveformWorker | None = None
         self._preview_proxy_path: str | None = None
+        self._preview_proxy_map: ProxyCoverageMap | None = None
+        self._proxy_partial_spans: list[ProxySpan] = []
+        self._proxy_deferred_until_pause: bool = False
         self._preview_proxy_enabled: bool = False
+        self._preview_proxy_baked_sdr: bool = True
+        self._proxy_build_hdr_tonemap: bool = True
+        self._proxy_cancelled_silently: bool = False
+        self._auto_proxy_enabled: bool = load_auto_proxy_setting()
+        self._hdr_to_sdr_enabled: bool = True
         self._encoder_caps: dict[str, bool] | None = None
         self._last_hist_update_t: float = 0.0
         self._applying_rec_res: bool = False
@@ -222,12 +319,22 @@ class MainWindow(QMainWindow):
         self._traj_timer.setSingleShot(True)
         self._traj_timer.timeout.connect(self._flush_recompute_trajectory)
 
+        self._auto_proxy_timer = QTimer(self)
+        self._auto_proxy_timer.setSingleShot(True)
+        self._auto_proxy_timer.timeout.connect(self._on_auto_proxy_timeout)
+
+        self._proxy_resume_timer = QTimer(self)
+        self._proxy_resume_timer.setSingleShot(True)
+        self._proxy_resume_timer.timeout.connect(self._on_proxy_resume_timeout)
+
         self._suppress_tutorial: bool = bool(suppress_tutorial)
         self._tutorial_auto_checked: bool = False
         self._suppress_model_setup: bool = bool(suppress_model_setup)
         self._model_setup_checked: bool = False
 
         self._build_ui()
+        self.preview.set_auto_proxy_enabled(self._auto_proxy_enabled)
+        self.preview.set_audio_scrub_enabled(self._audio_scrub_enabled, emit=False)
         self._tutorial_overlay = self._build_tutorial_overlay()
         self._connect_signals()
         self._populate_resolutions("9:16")
@@ -445,7 +552,7 @@ class MainWindow(QMainWindow):
 
     def _connect_signals(self) -> None:
         self.btn_open.clicked.connect(self._on_open_clicked)
-        self.btn_pick_target.clicked.connect(self._open_target_picker)
+        self.btn_pick_target.clicked.connect(lambda _c=False: self._open_target_picker(use_segments=True))
         self.combo_aspect.currentIndexChanged.connect(self._on_aspect_changed)
         self.combo_res.currentIndexChanged.connect(self._on_res_changed)
         self.spin_custom_w.valueChanged.connect(self._on_manual_res_changed)
@@ -493,10 +600,16 @@ class MainWindow(QMainWindow):
             lambda: self._commit_undo_snapshot("wm_drag")
         )
         self.preview.proxy_button_clicked.connect(self._on_proxy_button_clicked)
+        self.preview.proxy_rebuild_segments_requested.connect(
+            self._on_proxy_rebuild_segments_requested
+        )
+        self.preview.auto_proxy_toggled.connect(self._on_auto_proxy_toggled)
+        self.preview.hdr_tonemap_toggled.connect(self._on_hdr_tonemap_toggled)
         self.preview.compare_changed.connect(self._on_preview_compare_changed)
         self.preview.high_res_needed_changed.connect(self._on_high_res_needed_changed)
-        self.preview.mute_toggled.connect(self._audio_player.set_muted)
-        self.preview.volume_changed.connect(self._audio_player.set_volume)
+        self.preview.mute_toggled.connect(self._on_mute_toggled)
+        self.preview.volume_changed.connect(self._on_volume_changed)
+        self.preview.audio_scrub_toggled.connect(self._on_audio_scrub_toggled)
         self._async_frame_ready.connect(
             self._on_async_frame_ready, Qt.ConnectionType.QueuedConnection
         )
@@ -521,11 +634,16 @@ class MainWindow(QMainWindow):
 
         # Trim tab bindings
         self.inspector.segment_enable_toggled.connect(self._on_segment_enable_toggled)
+        self.inspector.segment_delete_requested.connect(self._on_segment_delete_requested)
         self.inspector.segment_label_changed.connect(self._on_segment_label_changed)
         self.inspector.segment_bounds_changed.connect(self._on_inspector_segment_bounds_changed)
+        self.inspector.segment_preview_edge_requested.connect(
+            self._on_segment_preview_edge_requested
+        )
         self.inspector.segment_jump_requested.connect(self._on_segment_jump_requested)
         self.inspector.segment_reset_requested.connect(self._on_segment_reset_requested)
         self.inspector.transition_changed.connect(self._on_transition_changed)
+        self.inspector.master_fade_changed.connect(self._on_master_fade_changed)
         self.inspector.export_mode_changed.connect(self._on_export_mode_changed)
         self.inspector.smart_cut_params_changed.connect(
             lambda: self._refresh_smart_cut_suggestion(show_toast=False)
@@ -538,7 +656,7 @@ class MainWindow(QMainWindow):
         # Timeline bindings
         self.timeline.play_toggled.connect(self.toggle_playback)
         self.timeline.step_requested.connect(self.step_frame)
-        self.timeline.frame_seeked.connect(self.seek_to_frame)
+        self.timeline.frame_seeked.connect(self._on_timeline_frame_seeked)
         self.timeline.relock_requested.connect(self._on_relock_requested)
         self.timeline.set_in_requested.connect(self._on_trim_set_in)
         self.timeline.set_out_requested.connect(self._on_trim_set_out)
@@ -787,7 +905,12 @@ class MainWindow(QMainWindow):
             )
             return
 
+        self._auto_proxy_timer.stop()
+        self._proxy_resume_timer.stop()
+        self._proxy_deferred_until_pause = False
         self._stop_playback()
+        self._audio_scrub_player.set_waveform(None)
+        self._stop_warmup_worker()
         self._stop_waveform_worker()
         if self._relock_worker is not None:
             w = self._relock_worker
@@ -838,17 +961,28 @@ class MainWindow(QMainWindow):
         self.video_path = str(p.resolve())
         self.video_meta = meta
         self.segment_plan = SegmentPlan.full_video(meta.duration)
-        self._proxy_reader = VideoReader(self.video_path)
+        hdr_on = bool(self._hdr_to_sdr_enabled)
+        self._proxy_reader = VideoReader(
+            self.video_path, precomputed_meta=meta, hdr_tonemap=hdr_on
+        )
         self._scrubber_async.configure(
             source_path=self.video_path,
             proxy_path=None,
             proxy_enabled=False,
             source_start_offset=float(getattr(meta, "video_start_time", 0.0) or 0.0),
+            source_meta=meta,
+            hdr_tonemap=hdr_on,
+            proxy_baked_sdr=True,
         )
         self._update_window_title()
         self.btn_pick_target.setEnabled(True)
         self.btn_export.setEnabled(False)
         self.preview.set_proxy_state("idle")
+        self.preview.set_hdr_source(
+            meta.is_hdr_source(),
+            hdr_format=meta.color.hdr_format(),
+            enabled=hdr_on,
+        )
         self.preview.set_audio_available(bool(meta.has_audio))
         self.timeline.set_track_result(None, meta.frame_count_estimate, meta.fps)
         self.timeline.reset_zoom()
@@ -861,6 +995,18 @@ class MainWindow(QMainWindow):
         self._undo_mgr.reset(self._capture_undo_state())
         self._refresh_undo_buttons()
         self._render_current_frame(sync_fallback=True)
+
+        # Background zero-freeze warmup: pre-demux PTS table & pre-decode initial frames
+        self._start_warmup_worker(self.video_path)
+        est_fps = meta.fps if meta.fps > 1e-3 else 30.0
+        est_frames = max(1, int(meta.frame_count_estimate or 1))
+        warmup_targets = [(i, i / est_fps) for i in range(1, min(7, est_frames))]
+        if warmup_targets:
+            self._scrubber_async.warmup(warmup_targets)
+
+        # Silent Auto Background Proxy for heavy 4K60 / >80Mbps / 4K 10-bit 4:2:2 / 4K 10-bit HDR
+        if self._auto_proxy_enabled and should_auto_generate_proxy(meta):
+            self._auto_proxy_timer.start(400)
 
         if auto_open_picker:
             self.onboarding_banner.hide()
@@ -884,6 +1030,10 @@ class MainWindow(QMainWindow):
     def _sync_segment_ui(self) -> None:
         cur_pts = self._pts_for_frame(self._current_frame_idx) if self.video_meta is not None else 0.0
         self.timeline.set_segment_plan(self.segment_plan)
+        has_trim = bool(
+            self.segment_plan is not None and not self.segment_plan.is_full_single_segment()
+        )
+        self.preview.set_has_trimmed_segments(has_trim)
         self.inspector.set_segment_plan(
             self.segment_plan,
             active_pts=cur_pts,
@@ -906,6 +1056,7 @@ class MainWindow(QMainWindow):
         self._sync_export_context()
         self._commit_undo_snapshot(undo_label)
         self._render_current_frame()
+        self._maybe_switch_full_proxy_to_segments()
 
     def _on_trim_set_in(self) -> None:
         if self.segment_plan is None or self.video_meta is None:
@@ -932,7 +1083,9 @@ class MainWindow(QMainWindow):
         if self.segment_plan is None or self.video_meta is None:
             return
         pts = self._pts_for_frame(self._current_frame_idx)
-        idx = self.segment_plan.segment_index_at(pts)
+        idx = self.segment_plan.find_segment_index_at(pts, strict=True)
+        if idx < 0:
+            return
         changed = self.segment_plan.toggle_segment_enabled(idx)
         self._apply_trim_mutation(changed, "trim_toggle_seg", "toast.trim_keep_one")
 
@@ -945,6 +1098,36 @@ class MainWindow(QMainWindow):
             self.preview.show_warning_toast(tr("toast.trim_keep_one"), duration_ms=2600)
             return
         self._apply_trim_mutation(changed, "trim_seg_enable")
+
+    def _on_segment_delete_requested(self, seg_id: str) -> None:
+        if self.segment_plan is None or self.video_meta is None:
+            return
+        changed = self.segment_plan.delete_segment(seg_id)
+        self._apply_trim_mutation(changed, "trim_delete_seg", "toast.trim_delete_keep_one")
+
+    def _stop_warmup_worker(self) -> None:
+        if self._warmup_worker is not None:
+            w = self._warmup_worker
+            self._warmup_worker = None
+            try:
+                w.request_cancel()
+                w.wait(2000)
+            except RuntimeError:
+                pass
+
+    def _start_warmup_worker(self, video_path: str) -> None:
+        self._stop_warmup_worker()
+        worker = VideoWarmupWorker(video_path=video_path, parent=self)
+        worker.finished_ok.connect(self._on_warmup_pts_ready)
+        worker.finished.connect(worker.deleteLater)
+        self._warmup_worker = worker
+        worker.start()
+
+    def _on_warmup_pts_ready(self, video_path: str, pts_table: object) -> None:
+        if self.sender() is self._warmup_worker:
+            self._warmup_worker = None
+        if self.video_path == video_path and isinstance(pts_table, list) and pts_table:
+            self._demuxed_pts_table = pts_table
 
     def _stop_waveform_worker(self) -> None:
         if self._waveform_worker is not None:
@@ -959,13 +1142,15 @@ class MainWindow(QMainWindow):
     def _start_waveform_worker(self, video_path: str, duration_sec: float, has_audio: bool) -> None:
         self._stop_waveform_worker()
         self.timeline.set_waveform(None)
+        self._audio_scrub_player.set_waveform(None)
         if not has_audio:
             return
         worker = AudioWaveformWorker(
             video_path=video_path,
             duration_sec=duration_sec,
             target_bins=3000,
-            sample_rate=2000,
+            sample_rate=DEFAULT_SCRUB_SAMPLE_RATE,
+            retain_scrub_pcm=True,
             parent=self,
         )
         worker.finished_ok.connect(self._on_waveform_ready)
@@ -978,11 +1163,57 @@ class MainWindow(QMainWindow):
             self._waveform_worker = None
         if self.video_path == video_path:
             self.timeline.set_waveform(data)  # type: ignore[arg-type]
+            self._audio_scrub_player.set_waveform(data)  # type: ignore[arg-type]
+
+    def _on_mute_toggled(self, muted: bool) -> None:
+        self._audio_player.set_muted(muted)
+        self._audio_scrub_player.set_muted(muted)
+
+    def _on_volume_changed(self, volume: float) -> None:
+        self._audio_player.set_volume(volume)
+        self._audio_scrub_player.set_volume(volume)
+
+    def _on_audio_scrub_toggled(self, enabled: bool) -> None:
+        val = bool(enabled)
+        self._audio_scrub_enabled = val
+        self._audio_scrub_player.set_enabled(val)
+        save_audio_scrub_setting(val)
+        self.preview.show_warning_toast(
+            tr("toast.audio_scrub_enabled" if val else "toast.audio_scrub_disabled"),
+            duration_ms=2200,
+        )
+
+    def _trigger_scrub_audio(
+        self,
+        pts: float,
+        duration_ms: float = 100.0,
+        throttle_ms: float = 65.0,
+        anchor: str = "start",
+    ) -> None:
+        if self._is_playing or self._is_starting_playback or not self._audio_scrub_enabled:
+            return
+        self._audio_scrub_player.play_snippet(
+            timestamp_sec=pts,
+            duration_ms=duration_ms,
+            throttle_ms=throttle_ms,
+            anchor=anchor,
+        )
+
+    def _on_timeline_frame_seeked(self, idx: int) -> None:
+        was_playing = self._is_playing or self._is_starting_playback
+        self.seek_to_frame(idx)
+        if was_playing:
+            # Suppress accidental scrub snippet from mouse jitter right after clicking timeline to stop
+            self._suppress_scrub_audio_until = time.perf_counter() + 0.18
+            return
+        if self.video_meta is not None and time.perf_counter() >= self._suppress_scrub_audio_until:
+            pts = self._pts_for_frame(self._current_frame_idx)
+            self._trigger_scrub_audio(pts, duration_ms=100.0, throttle_ms=65.0, anchor="start")
 
     def _on_segment_edge_previewed(self, seg_id: str, edge: str, new_sec: float) -> None:
         if self.segment_plan is None or self.video_meta is None:
             return
-        if self._is_playing:
+        if self._is_playing or self._is_starting_playback:
             self._stop_playback()
         changed = self.segment_plan.adjust_segment_bounds(
             seg_id,
@@ -1000,11 +1231,17 @@ class MainWindow(QMainWindow):
             self._sync_segment_ui()
             self._sync_export_context()
         self.seek_to_frame(self._match_frame_index_for_pts(actual_sec))
+        self._trigger_scrub_audio(
+            actual_sec,
+            duration_ms=100.0,
+            throttle_ms=65.0,
+            anchor="start" if edge == "start" else "end",
+        )
 
     def _on_segment_edge_committed(self, seg_id: str, edge: str, new_sec: float) -> None:
         if self.segment_plan is None or self.video_meta is None:
             return
-        if self._is_playing:
+        if self._is_playing or self._is_starting_playback:
             self._stop_playback()
         changed = self.segment_plan.adjust_segment_bounds(
             seg_id,
@@ -1023,13 +1260,14 @@ class MainWindow(QMainWindow):
             self._sync_export_context()
         self.seek_to_frame(self._match_frame_index_for_pts(actual_sec))
         self._commit_undo_snapshot("trim_bounds")
+        self._maybe_switch_full_proxy_to_segments()
 
     def _on_inspector_segment_bounds_changed(
         self, seg_id: str, edge: str, new_sec: float, commit_undo: bool
     ) -> None:
         if self.segment_plan is None or self.video_meta is None or self._restoring_undo:
             return
-        if self._is_playing:
+        if self._is_playing or self._is_starting_playback:
             self._stop_playback()
         changed = self.segment_plan.adjust_segment_bounds(
             seg_id,
@@ -1046,13 +1284,42 @@ class MainWindow(QMainWindow):
             self._clear_preview_transition_state()
             self._sync_segment_ui()
             self._sync_export_context()
-            self.seek_to_frame(self._match_frame_index_for_pts(actual_sec))
             if commit_undo:
                 self._commit_undo_snapshot("trim_bounds")
             else:
                 self._schedule_undo_snapshot("trim_bounds")
         elif commit_undo and self._undo_debounce_timer.isActive():
             self._commit_undo_snapshot("trim_bounds")
+        # Live Scrub: always jump preview to latest boundary frame & audition 120ms directional audio
+        self.seek_to_frame(self._match_frame_index_for_pts(actual_sec))
+        self._trigger_scrub_audio(
+            actual_sec,
+            duration_ms=120.0,
+            throttle_ms=35.0,
+            anchor="start" if edge == "start" else "end",
+        )
+        if changed and commit_undo:
+            self._maybe_switch_full_proxy_to_segments()
+
+    def _on_segment_preview_edge_requested(self, seg_id: str, which: str) -> None:
+        """One-click 2.5s A/V audition of a segment's head (In) or tail (Out, with Outro fade)."""
+        if self.segment_plan is None or self.video_meta is None:
+            return
+        idx = self.segment_plan.segment_index_by_id(seg_id)
+        if idx < 0:
+            return
+        seg = self.segment_plan.segments[idx]
+        if not seg.enabled:
+            return
+        if which == "tail":
+            start_pts = max(seg.start_sec, seg.end_sec - EDGE_PREVIEW_DURATION_SEC)
+            stop_pts = seg.end_sec
+        else:
+            start_pts = seg.start_sec
+            stop_pts = min(seg.end_sec, seg.start_sec + EDGE_PREVIEW_DURATION_SEC)
+        if self._is_playing or self._is_starting_playback:
+            self._stop_playback()
+        self._start_playback(override_start_pts=start_pts, stop_at_pts=stop_pts)
 
     def _on_segment_label_changed(self, seg_idx: int, label: str) -> None:
         if self.segment_plan is None:
@@ -1083,6 +1350,24 @@ class MainWindow(QMainWindow):
             if not self._is_playing:
                 self._render_current_frame()
 
+    def _on_master_fade_changed(
+        self,
+        intro_enabled: bool,
+        intro_sec: float,
+        outro_enabled: bool,
+        outro_sec: float,
+    ) -> None:
+        if self.segment_plan is not None:
+            self.segment_plan.set_master_fade(
+                intro_enabled=intro_enabled,
+                intro_sec=intro_sec,
+                outro_enabled=outro_enabled,
+                outro_sec=outro_sec,
+            )
+            self._sync_export_context()
+            if not self._is_playing:
+                self._render_current_frame()
+
     def _on_export_mode_changed(self, mode_str: str) -> None:
         if self.segment_plan is None:
             return
@@ -1091,94 +1376,368 @@ class MainWindow(QMainWindow):
             self._commit_undo_snapshot("export_mode")
 
     def _cleanup_preview_proxy(self) -> None:
+        self._auto_proxy_timer.stop()
+        self._proxy_resume_timer.stop()
+        self._proxy_deferred_until_pause = False
         if self._proxy_worker is not None:
             w = self._proxy_worker
             self._proxy_worker = None
+            self._proxy_cancelled_silently = True
             try:
                 w.request_cancel()
                 w.wait(3000)
             except RuntimeError:
                 pass
+        if self._preview_proxy_map is not None:
+            self._preview_proxy_map.cleanup()
+            self._preview_proxy_map = None
+        for sp in self._proxy_partial_spans:
+            cleanup_preview_proxy(sp.proxy_path)
+        self._proxy_partial_spans.clear()
         if self._preview_proxy_path:
             cleanup_preview_proxy(self._preview_proxy_path)
             self._preview_proxy_path = None
         self._preview_proxy_enabled = False
-        self._scrubber_async.set_proxy(None, False, 0.0)
+        self._preview_proxy_baked_sdr = True
+        self._scrubber_async.set_proxy_map(None, False)
         self.preview.set_proxy_state("disabled" if self.video_meta is None else "idle")
 
-    def _on_proxy_button_clicked(self) -> None:
-        # Cancel if currently building
-        if self._proxy_worker is not None and self._proxy_worker.isRunning():
-            self._proxy_worker.request_cancel()
+    def _yield_proxy_worker_for_heavy_task(self) -> None:
+        """Silently cancel background proxy generation so AI tracking or export gets full GPU/CPU."""
+        self._auto_proxy_timer.stop()
+        self._proxy_resume_timer.stop()
+        self._proxy_deferred_until_pause = False
+        if self._proxy_worker is not None:
+            w = self._proxy_worker
+            self._proxy_worker = None
+            self._proxy_cancelled_silently = True
+            try:
+                w.request_cancel()
+                w.wait(2500)
+            except RuntimeError:
+                pass
+            for sp in getattr(w, "partial_spans", []):
+                if sp not in self._proxy_partial_spans and Path(sp.proxy_path).is_file():
+                    self._proxy_partial_spans.append(sp)
+            self._refresh_proxy_idle_or_active_button()
+
+    def _yield_proxy_for_playback(self) -> None:
+        """Pause/yield background proxy build while live playback runs so NVDEC & CPU stay 100% free."""
+        self._auto_proxy_timer.stop()
+        self._proxy_resume_timer.stop()
+        if self._proxy_worker is None or not self._proxy_worker.isRunning():
             return
-        # Toggle bypass/active if proxy already exists for current video
-        if self._preview_proxy_path and Path(self._preview_proxy_path).is_file():
-            self._preview_proxy_enabled = not self._preview_proxy_enabled
-            self.preview.set_proxy_state("active" if self._preview_proxy_enabled else "bypassed")
-            start_off = (
-                float(getattr(self.video_meta, "video_start_time", 0.0) or 0.0)
-                if self.video_meta is not None
-                else 0.0
+        w = self._proxy_worker
+        self._proxy_worker = None
+        self._proxy_cancelled_silently = True
+        self._proxy_deferred_until_pause = True
+        try:
+            w.request_cancel()
+            w.wait(1200)
+        except RuntimeError:
+            pass
+        for sp in getattr(w, "partial_spans", []):
+            if sp not in self._proxy_partial_spans and Path(sp.proxy_path).is_file():
+                self._proxy_partial_spans.append(sp)
+        self._refresh_proxy_idle_or_active_button()
+
+    def _refresh_proxy_idle_or_active_button(self) -> None:
+        if self.video_meta is None:
+            self.preview.set_proxy_state("disabled")
+        elif self._preview_proxy_map is not None and bool(self._preview_proxy_map):
+            self.preview.set_proxy_state(
+                "active" if self._preview_proxy_enabled else "bypassed",
+                is_segmented=not self._preview_proxy_map.is_full,
             )
-            self._scrubber_async.set_proxy(
-                self._preview_proxy_path, self._preview_proxy_enabled, start_off
-            )
-            self._frame_cache.clear(only_normal=True)
-            self._last_played_frame = None
-            if self._is_playing:
-                self._stop_playback()
-                self._start_playback()
-            elif self.video_meta is not None:
-                self._render_current_frame()
+        else:
+            self.preview.set_proxy_state("idle")
+
+    def _maybe_switch_full_proxy_to_segments(self) -> None:
+        """If full-video proxy is still early (<65%) and user trimmed heavily (<75%), switch to kept segments."""
+        if (
+            self._proxy_worker is None
+            or not self._proxy_worker.isRunning()
+            or self._proxy_worker.is_segmented
+            or self.video_meta is None
+            or self.segment_plan is None
+        ):
             return
+        if self._proxy_worker.last_progress_pct >= 65:
+            return
+        target_ranges = compute_proxy_target_ranges(
+            self.segment_plan,
+            self.video_meta.duration,
+            full_coverage_ratio=0.75,
+        )
+        if not target_ranges:
+            return
+        w = self._proxy_worker
+        self._proxy_worker = None
+        self._proxy_cancelled_silently = True
+        try:
+            w.request_cancel()
+            w.wait(1500)
+        except RuntimeError:
+            pass
+        if self._is_playing or self._is_starting_playback:
+            self._proxy_deferred_until_pause = True
+            self._refresh_proxy_idle_or_active_button()
+            return
+        self._start_proxy_generation(auto=True, target_ranges=target_ranges)
+
+    def _on_proxy_resume_timeout(self) -> None:
+        if (
+            not self._proxy_deferred_until_pause
+            or self._is_playing
+            or self._is_starting_playback
+            or not self.video_path
+            or self.video_meta is None
+            or self._proxy_worker is not None
+            or self._export_worker is not None
+            or self._relock_worker is not None
+            or self._exclude_worker is not None
+        ):
+            return
+        self._proxy_deferred_until_pause = False
+        self._start_proxy_generation(auto=True)
+
+    def _on_proxy_rebuild_segments_requested(self) -> None:
         if not self.video_path or self.video_meta is None:
             return
+        if self._proxy_worker is not None and self._proxy_worker.isRunning():
+            return
+        target_ranges = compute_proxy_target_ranges(
+            self.segment_plan,
+            self.video_meta.duration,
+            full_coverage_ratio=0.95,
+        )
+        self._start_proxy_generation(auto=False, target_ranges=target_ranges, force_rebuild=True)
+
+    def _on_auto_proxy_toggled(self, enabled: bool) -> None:
+        self._auto_proxy_enabled = bool(enabled)
+        save_auto_proxy_setting(self._auto_proxy_enabled)
+        if not self._auto_proxy_enabled:
+            self._auto_proxy_timer.stop()
+            self._proxy_resume_timer.stop()
+            self._proxy_deferred_until_pause = False
+            self.preview.show_warning_toast(tr("toast.auto_proxy_disabled"), duration_ms=2600)
+        else:
+            self.preview.show_warning_toast(tr("toast.auto_proxy_enabled"), duration_ms=2600)
+            if (
+                self.video_meta is not None
+                and not self._preview_proxy_path
+                and self._proxy_worker is None
+                and not self._is_playing
+                and not self._is_starting_playback
+                and should_auto_generate_proxy(self.video_meta)
+            ):
+                self._auto_proxy_timer.start(400)
+
+    def _on_auto_proxy_timeout(self) -> None:
+        if (
+            not self._auto_proxy_enabled
+            or self._is_playing
+            or self._is_starting_playback
+            or not self.video_path
+            or self.video_meta is None
+            or self._preview_proxy_path is not None
+            or self._proxy_worker is not None
+            or self._export_worker is not None
+            or self._relock_worker is not None
+            or self._exclude_worker is not None
+        ):
+            if self._is_playing or self._is_starting_playback:
+                self._proxy_deferred_until_pause = True
+            return
+        if not should_auto_generate_proxy(self.video_meta):
+            return
+        self._start_proxy_generation(auto=True)
+
+    def _start_proxy_generation(
+        self,
+        auto: bool = False,
+        target_ranges: list[tuple[float, float]] | None = None,
+        force_rebuild: bool = False,
+    ) -> None:
+        if not self.video_path or self.video_meta is None:
+            return
+        if self._proxy_worker is not None and self._proxy_worker.isRunning():
+            return
+        self._auto_proxy_timer.stop()
+        self._proxy_resume_timer.stop()
+        self._proxy_deferred_until_pause = False
+
+        if target_ranges is None and self.segment_plan is not None:
+            target_ranges = compute_proxy_target_ranges(
+                self.segment_plan, self.video_meta.duration
+            )
+
+        reusable_spans: list[ProxySpan] = []
+        if not force_rebuild:
+            if self._preview_proxy_map is not None:
+                reusable_spans.extend(self._preview_proxy_map.spans)
+            reusable_spans.extend(self._proxy_partial_spans)
+        existing_map = ProxyCoverageMap(spans=reusable_spans, is_full=False) if reusable_spans else None
+
         prefer_nvenc = bool((self._encoder_caps or {}).get("h264_nvenc", True))
-        self.preview.set_proxy_state("building", progress=0)
+        self._proxy_cancelled_silently = False
+        self._proxy_build_hdr_tonemap = bool(self._hdr_to_sdr_enabled)
+        self.preview.set_proxy_state("building", progress=0, is_segmented=bool(target_ranges))
         worker = PreviewProxyWorker(
             source_video=self.video_path,
             video_meta=self.video_meta,
             proxy_max_dim=1280,
             prefer_nvenc=prefer_nvenc,
+            hdr_tonemap=self._proxy_build_hdr_tonemap,
+            target_ranges=target_ranges,
+            existing_map=existing_map,
+            low_priority=True,
             parent=self,
         )
-        worker.progress.connect(lambda pct: self.preview.set_proxy_state("building", progress=pct))
-        worker.finished_ok.connect(self._on_proxy_ready)
+        worker.progress.connect(
+            lambda pct, _seg=bool(target_ranges): self.preview.set_proxy_state(
+                "building", progress=pct, is_segmented=_seg
+            )
+        )
+        worker.finished_map.connect(self._on_proxy_map_ready)
         worker.cancelled.connect(self._on_proxy_cancelled)
         worker.failed.connect(self._on_proxy_failed)
         worker.finished.connect(worker.deleteLater)
         self._proxy_worker = worker
         worker.start()
 
-    def _on_proxy_ready(self, proxy_path: str) -> None:
-        self._proxy_worker = None
-        self._preview_proxy_path = proxy_path
+    def _on_proxy_button_clicked(self) -> None:
+        # Cancel if currently building
+        if self._proxy_worker is not None and self._proxy_worker.isRunning():
+            self._proxy_cancelled_silently = False
+            self._proxy_deferred_until_pause = False
+            self._proxy_worker.request_cancel()
+            return
+        # Toggle bypass/active if proxy already exists for current video
+        has_valid_proxy = bool(
+            self._preview_proxy_map is not None and bool(self._preview_proxy_map)
+        ) or bool(self._preview_proxy_path and Path(self._preview_proxy_path).is_file())
+        if has_valid_proxy:
+            self._preview_proxy_enabled = not self._preview_proxy_enabled
+            is_seg = bool(self._preview_proxy_map is not None and not self._preview_proxy_map.is_full)
+            self.preview.set_proxy_state(
+                "active" if self._preview_proxy_enabled else "bypassed",
+                is_segmented=is_seg,
+            )
+            if self._preview_proxy_map is not None:
+                self._scrubber_async.set_proxy_map(
+                    self._preview_proxy_map, self._preview_proxy_enabled
+                )
+            else:
+                start_off = (
+                    float(getattr(self.video_meta, "video_start_time", 0.0) or 0.0)
+                    if self.video_meta is not None
+                    else 0.0
+                )
+                self._scrubber_async.set_proxy(
+                    self._preview_proxy_path,
+                    self._preview_proxy_enabled,
+                    start_off,
+                    proxy_baked_sdr=self._preview_proxy_baked_sdr,
+                )
+            self._frame_cache.clear(only_normal=True)
+            self._last_played_frame = None
+            if self._is_playing or self._is_starting_playback:
+                self._stop_playback()
+                self._start_playback()
+            elif self.video_meta is not None:
+                self._render_current_frame()
+            return
+        self._start_proxy_generation(auto=False)
+
+    def _on_proxy_map_ready(self, proxy_map_obj: object) -> None:
+        if self.sender() is self._proxy_worker:
+            self._proxy_worker = None
+        else:
+            self._proxy_worker = None
+        if not isinstance(proxy_map_obj, ProxyCoverageMap) or not proxy_map_obj:
+            return
+        new_paths = set(proxy_map_obj.all_paths())
+        if self._preview_proxy_map is not None:
+            for old_p in self._preview_proxy_map.all_paths():
+                if old_p not in new_paths:
+                    cleanup_preview_proxy(old_p)
+        for sp in self._proxy_partial_spans:
+            if sp.proxy_path not in new_paths:
+                cleanup_preview_proxy(sp.proxy_path)
+        self._proxy_partial_spans.clear()
+
+        self._preview_proxy_map = proxy_map_obj
+        self._preview_proxy_path = proxy_map_obj.primary_path
         self._preview_proxy_enabled = True
-        start_off = (
-            float(getattr(self.video_meta, "video_start_time", 0.0) or 0.0)
-            if self.video_meta is not None
-            else 0.0
-        )
-        self._scrubber_async.set_proxy(proxy_path, True, start_off)
+        self._preview_proxy_baked_sdr = bool(proxy_map_obj.baked_sdr)
+        self._scrubber_async.set_proxy_map(proxy_map_obj, True)
         self._frame_cache.clear(only_normal=True)
         self._last_played_frame = None
-        self.preview.set_proxy_state("active")
-        self.preview.show_warning_toast(tr("toast.proxy_ready"), duration_ms=2800)
-        if self._is_playing:
+        is_seg = not proxy_map_obj.is_full
+        self.preview.set_proxy_state("active", is_segmented=is_seg)
+        self.preview.show_warning_toast(
+            tr("toast.proxy_ready_segments" if is_seg else "toast.proxy_ready"),
+            duration_ms=2800,
+        )
+        # Never interrupt active playback when background proxy finishes; next seek/play uses it seamlessly
+        if not self._is_playing and not self._is_starting_playback and self.video_meta is not None:
+            self._render_current_frame()
+
+    def _on_proxy_ready(self, proxy_path: str) -> None:
+        dur = float(self.video_meta.duration) if self.video_meta is not None else 0.0
+        off = float(getattr(self.video_meta, "video_start_time", 0.0) or 0.0) if self.video_meta else 0.0
+        pmap = ProxyCoverageMap.from_single_file(
+            proxy_path=proxy_path,
+            duration_sec=dur,
+            source_start_offset=off,
+            baked_sdr=bool(self._proxy_build_hdr_tonemap),
+        )
+        self._on_proxy_map_ready(pmap)
+
+    def _on_proxy_cancelled(self) -> None:
+        if self.sender() is self._proxy_worker:
+            self._proxy_worker = None
+        silent = self._proxy_cancelled_silently
+        self._proxy_cancelled_silently = False
+        self._refresh_proxy_idle_or_active_button()
+        if not silent:
+            self.preview.show_warning_toast(tr("toast.proxy_cancelled"), duration_ms=2200)
+
+    def _on_proxy_failed(self, err: str) -> None:
+        if self.sender() is self._proxy_worker:
+            self._proxy_worker = None
+        self._proxy_cancelled_silently = False
+        self._refresh_proxy_idle_or_active_button()
+        self.preview.show_warning_toast(tr("toast.proxy_failed", err=err), duration_ms=4500)
+
+    def _on_hdr_tonemap_toggled(self, enabled: bool) -> None:
+        val = bool(enabled)
+        self._hdr_to_sdr_enabled = val
+        self.inspector.set_hdr_to_sdr_enabled(val)
+        self._scrubber_async.set_hdr_tonemap(val)
+        if self._proxy_reader is not None and self.video_path and self.video_meta is not None:
+            try:
+                self._proxy_reader.close()
+            except Exception:
+                pass
+            self._proxy_reader = VideoReader(
+                self.video_path, precomputed_meta=self.video_meta, hdr_tonemap=val
+            )
+        self._frame_cache.clear()
+        self._hires_cache = None
+        self._last_played_frame = None
+        self.preview.show_warning_toast(
+            tr("toast.hdr_sdr_toggled_on" if val else "toast.hdr_sdr_toggled_off"),
+            duration_ms=2600,
+        )
+        if self._is_playing or self._is_starting_playback:
             self._stop_playback()
             self._start_playback()
         elif self.video_meta is not None:
             self._render_current_frame()
-
-    def _on_proxy_cancelled(self) -> None:
-        self._proxy_worker = None
-        self.preview.set_proxy_state("idle" if self.video_meta is not None else "disabled")
-        self.preview.show_warning_toast(tr("toast.proxy_cancelled"), duration_ms=2200)
-
-    def _on_proxy_failed(self, err: str) -> None:
-        self._proxy_worker = None
-        self.preview.set_proxy_state("idle" if self.video_meta is not None else "disabled")
-        self.preview.show_warning_toast(tr("toast.proxy_failed", err=err), duration_ms=4500)
+        if not self._restoring_undo:
+            self._commit_undo_snapshot("hdr_to_sdr")
 
     def _close_proxy_reader(self) -> None:
         if self._play_stream is not None:
@@ -1319,6 +1878,7 @@ class MainWindow(QMainWindow):
         if not self.video_path:
             return
         self._stop_playback()
+        self._yield_proxy_worker_for_heavy_task()
         self.onboarding_banner.hide()
 
         keep_ranges: list[tuple[float, float]] | None = None
@@ -1449,6 +2009,12 @@ class MainWindow(QMainWindow):
             new_plan.transition_type = self.segment_plan.transition_type
             new_plan.transition_duration_sec = self.segment_plan.transition_duration_sec
             new_plan.export_mode = self.segment_plan.export_mode
+            new_plan.set_master_fade(
+                intro_enabled=self.segment_plan.intro_fade_enabled,
+                intro_sec=self.segment_plan.intro_fade_sec,
+                outro_enabled=self.segment_plan.outro_fade_enabled,
+                outro_sec=self.segment_plan.outro_fade_sec,
+            )
         self.segment_plan = new_plan
         self._sync_segment_ui()
         self._sync_export_context()
@@ -1750,6 +2316,9 @@ class MainWindow(QMainWindow):
     ) -> None:
         self._async_frame_ready.emit(gen, idx, pts, bgr, high_res)
 
+    def _is_scrubber_dragging(self) -> bool:
+        return self.timeline.scrubber._drag_mode in ("seek", "edge")
+
     def _on_async_frame_ready(
         self, gen: int, idx: int, pts: float, bgr: object, high_res: bool
     ) -> None:
@@ -1762,10 +2331,11 @@ class MainWindow(QMainWindow):
             self._hires_cache = (idx, pts, bgr)
         if self._is_playing:
             return
+        dragging = self._is_scrubber_dragging()
         if high_res:
             if (
                 idx != self._current_frame_idx
-                or self.timeline.scrubber._drag_mode == "seek"
+                or dragging
                 or not self.preview.needs_high_res_preview()
             ):
                 return
@@ -1773,14 +2343,14 @@ class MainWindow(QMainWindow):
             return
         if idx == self._current_frame_idx:
             self._render_frame_bgr(idx, pts, bgr, is_hires=False, sync_playhead=True)
-        elif self.timeline.scrubber._drag_mode == "seek":
+        elif dragging:
             self._render_frame_bgr(idx, pts, bgr, is_hires=False, sync_playhead=False)
 
     def _on_high_res_needed_changed(self, need_hi: bool) -> None:
         if self._is_playing or self.video_meta is None:
             return
         if need_hi:
-            if self.timeline.scrubber._drag_mode == "seek":
+            if self._is_scrubber_dragging():
                 self._hires_settle_timer.start(150)
             else:
                 self._request_hires_for_current()
@@ -1794,8 +2364,8 @@ class MainWindow(QMainWindow):
             return
         if not self.preview.needs_high_res_preview():
             return
-        if self.timeline.scrubber._drag_mode == "seek":
-            # User still holding mouse on scrubber; wait until settled
+        if self._is_scrubber_dragging():
+            # User still holding mouse on scrubber or segment edge; wait until settled
             self._hires_settle_timer.start(120)
             return
         self._request_hires_for_current()
@@ -1875,6 +2445,9 @@ class MainWindow(QMainWindow):
         except Exception:
             pass
         trans_eff, diss_bgr = self._compute_preview_transition(pts, is_playing=False)
+        fade_gain = evaluate_master_fade_gain(
+            self.segment_plan, pts, total_duration_sec=self.video_meta.duration
+        )
         self.preview.render_frame(
             source_bgr=bgr,
             src_full_w=self.video_meta.width,
@@ -1889,6 +2462,7 @@ class MainWindow(QMainWindow):
             transition_effect=trans_eff,
             dissolve_from_bgr=diss_bgr,
             tracking_status=self._tracking_status_for_frame(idx),
+            master_fade_gain=fade_gain,
         )
         self.inspector.update_scope(self.preview.last_graded_bgr)
         self._last_hist_update_t = time.perf_counter()
@@ -1900,7 +2474,7 @@ class MainWindow(QMainWindow):
         if self.video_meta is None:
             return
         idx = self._current_frame_idx
-        actively_scrubbing = self.timeline.scrubber._drag_mode == "seek"
+        actively_scrubbing = self._is_scrubber_dragging()
         wb_active = bool(self.preview.display.eyedropper_active)
         want_hires = (
             (not self._is_playing)
@@ -1946,13 +2520,14 @@ class MainWindow(QMainWindow):
         self._current_frame_idx = clamped
         cur_pts = self._pts_for_frame(clamped)
         self.timeline.set_current_frame(clamped, pts=cur_pts)
-        is_dragging = self.timeline.scrubber._drag_mode == "seek"
+        is_dragging = self._is_scrubber_dragging()
         if not is_dragging:
             self.timeline.ensure_time_visible(cur_pts, playing=False)
         self.inspector.refresh_trim_active_playhead(cur_pts)
-        if self._is_playing:
+        if self._is_playing or self._is_starting_playback:
             self._stop_playback()
         else:
+            self._audio_player.set_fade_gain(1.0)
             self._clear_preview_transition_state()
 
         # UX Refinement #1: During scrubbing (including zoom > 1.5x), always prioritize fast
@@ -1995,14 +2570,20 @@ class MainWindow(QMainWindow):
         self.seek_to_frame(self._current_frame_idx + int(delta))
 
     def toggle_playback(self) -> None:
-        if self._is_playing:
+        if self._is_playing or self._is_starting_playback:
             self._stop_playback()
         else:
             self._start_playback()
 
-    def _start_playback(self) -> None:
+    def _start_playback(
+        self,
+        override_start_pts: float | None = None,
+        stop_at_pts: float | None = None,
+    ) -> None:
         if not self.video_path or self.video_meta is None:
             return
+        self._audio_scrub_player.stop()
+        self._yield_proxy_for_playback()
         self._hires_settle_timer.stop()
         self._scrubber_async.cancel_pending()
         if self._pending_scrub_idx is not None:
@@ -2011,101 +2592,234 @@ class MainWindow(QMainWindow):
             self._current_frame_idx = self._pending_scrub_idx
             self._pending_scrub_idx = None
 
-        total = self._total_frames()
-        if total > 0 and self._current_frame_idx >= total - 1:
-            self._current_frame_idx = 0
-        start_pts = self._pts_for_frame(self._current_frame_idx)
+        if override_start_pts is not None:
+            start_pts = max(0.0, min(float(self.video_meta.duration or 0.0), float(override_start_pts)))
+            self._current_frame_idx = self._match_frame_index_for_pts(start_pts)
+            self.timeline.set_current_frame(self._current_frame_idx, pts=start_pts)
+            self.timeline.ensure_time_visible(start_pts, playing=False)
+            self.inspector.refresh_trim_active_playhead(start_pts)
+        else:
+            total = self._total_frames()
+            if total > 0 and self._current_frame_idx >= total - 1:
+                self._current_frame_idx = 0
+            start_pts = self._pts_for_frame(self._current_frame_idx)
 
-        if self.segment_plan is not None and not self.segment_plan.is_full_single_segment():
-            resolved = self.segment_plan.resolve_playback_start(start_pts)
-            if resolved is None:
-                return
-            if abs(resolved - start_pts) > 0.05:
-                start_pts = resolved
-                self._current_frame_idx = self._match_frame_index_for_pts(start_pts)
+            if self.segment_plan is not None and not self.segment_plan.is_full_single_segment():
+                resolved = self.segment_plan.resolve_playback_start(start_pts)
+                if resolved is None:
+                    return
+                if abs(resolved - start_pts) > 0.05:
+                    start_pts = resolved
+                    self._current_frame_idx = self._match_frame_index_for_pts(start_pts)
+                    self.timeline.set_current_frame(self._current_frame_idx, pts=start_pts)
+                    self.timeline.ensure_time_visible(start_pts, playing=False)
+                    self.inspector.refresh_trim_active_playhead(start_pts)
 
-        self._open_playback_streams(start_pts)
+        self._preview_stop_pts = (
+            max(start_pts + 0.05, float(stop_at_pts))
+            if stop_at_pts is not None
+            else None
+        )
         self._clear_preview_transition_state()
         if self.segment_plan is not None and self.segment_plan.segments:
-            sidx = self.segment_plan.segment_index_at(start_pts)
-            self._play_seg_id = self.segment_plan.segments[sidx].seg_id
+            sidx = self.segment_plan.find_segment_index_at(start_pts, strict=True)
+            self._play_seg_id = self.segment_plan.segments[sidx].seg_id if sidx >= 0 else None
         self._last_hist_update_t = 0.0
-        self._is_playing = True
-        self.timeline.set_playing(True)
-        self._play_timer.start(8)
+        self._is_playing = False
+        self._is_starting_playback = True
+        self.timeline.set_play_loading(True)
+        self._launch_playback_start_worker(start_pts)
 
-    def _open_playback_streams(self, start_pts: float) -> None:
+    def _launch_playback_start_worker(self, start_pts: float) -> None:
         if self.video_path is None or self.video_meta is None:
+            self._is_starting_playback = False
+            self.timeline.set_playing(False)
             return
+
         if self._play_stream is not None:
-            self._play_stream.close()
+            self._play_stream.close(async_cleanup=True)
             self._play_stream = None
+
+        # Detach any previous startup worker without blocking UI thread
+        self._playback_generation += 1
+        gen = self._playback_generation
+        if self._playback_start_worker is not None:
+            old_w = self._playback_start_worker
+            self._playback_start_worker = None
+            self._orphan_playback_workers.add(old_w)
+            try:
+                old_w.request_cancel()
+            except RuntimeError:
+                self._orphan_playback_workers.discard(old_w)
 
         pts_table: list[float] | None
         if self.track_result is not None and self.track_result.frames:
             pts_table = [tf.pts for tf in self.track_result.frames]
+            need_demux_pts = False
         else:
-            if self._demuxed_pts_table is None:
-                try:
-                    self._demuxed_pts_table = _demux_frame_pts(self.video_path) or None
-                except Exception:
-                    self._demuxed_pts_table = None
             pts_table = self._demuxed_pts_table
-        use_proxy_file = bool(
-            self._preview_proxy_enabled
-            and self._preview_proxy_path
-            and Path(self._preview_proxy_path).is_file()
+            need_demux_pts = pts_table is None
+
+        src_is_hdr = bool(self.video_meta.is_hdr_source())
+        resolved_span: ProxySpan | None = None
+        if self._preview_proxy_enabled:
+            if self._preview_proxy_map is not None:
+                resolved_span = self._preview_proxy_map.resolve(start_pts)
+            elif self._preview_proxy_path and Path(self._preview_proxy_path).is_file():
+                resolved_span = ProxySpan(
+                    src_start=float(getattr(self.video_meta, "video_start_time", 0.0) or 0.0),
+                    src_end=float(self.video_meta.duration or 0.0),
+                    proxy_path=self._preview_proxy_path,
+                    is_full=True,
+                    baked_sdr=self._preview_proxy_baked_sdr,
+                )
+        span_baked_sdr = (
+            resolved_span.baked_sdr if resolved_span is not None else self._preview_proxy_baked_sdr
         )
-        stream_path = self._preview_proxy_path if use_proxy_file else self.video_path
+        proxy_hdr_ok = (not src_is_hdr) or (self._hdr_to_sdr_enabled == span_baked_sdr)
+        use_proxy_file = bool(resolved_span is not None and proxy_hdr_ok)
+        stream_path = resolved_span.proxy_path if (use_proxy_file and resolved_span is not None) else self.video_path
         rot_override = 0 if use_proxy_file else None
         source_start_offset = (
-            float(getattr(self.video_meta, "video_start_time", 0.0) or 0.0)
-            if use_proxy_file
+            float(resolved_span.src_start)
+            if (use_proxy_file and resolved_span is not None)
             else 0.0
         )
         assert stream_path is not None
-        self._play_stream = PreviewVideoStream(
-            path=stream_path,
-            meta=self.video_meta,
-            start_time=start_pts,
-            proxy_max_dim=960,
+
+        worker = PlaybackStartWorker(
+            generation=gen,
+            stream_path=stream_path,
+            audio_source_path=self.video_path,
+            video_meta=self.video_meta,
+            start_pts=start_pts,
             pts_table=pts_table,
-            buffer_size=24,
+            need_demux_pts=need_demux_pts,
             source_rotation_override=rot_override,
             source_start_offset=source_start_offset,
+            hdr_tonemap=(self._hdr_to_sdr_enabled and not use_proxy_file),
+            has_audio=bool(self.video_meta.has_audio),
+            audio_backend_available=bool(self._audio_player.backend_available),
+            proxy_max_dim=960,
+            buffer_size=24,
+            parent=self,
         )
-        self._play_stream.start()
-        audio_started = self._audio_player.start(
-            self.video_path, start_pts, bool(self.video_meta.has_audio)
+        worker.ready.connect(self._on_playback_start_ready)
+        worker.failed.connect(self._on_playback_start_failed)
+        worker.finished.connect(self._on_playback_worker_finished)
+        self._playback_start_worker = worker
+        worker.start()
+
+    def _on_playback_worker_finished(self) -> None:
+        w = self.sender()
+        if w is self._playback_start_worker:
+            self._playback_start_worker = None
+        if isinstance(w, PlaybackStartWorker):
+            self._orphan_playback_workers.discard(w)
+            w.deleteLater()
+
+    def _on_playback_start_ready(
+        self,
+        gen: int,
+        start_pts: float,
+        stream: object,
+        audio_pipe: object,
+        pts_table: object,
+    ) -> None:
+        s_obj = stream if isinstance(stream, PreviewVideoStream) else None
+        a_obj = audio_pipe if isinstance(audio_pipe, PreparedAudioPipe) else None
+        if (
+            gen != self._playback_generation
+            or not self._is_starting_playback
+            or self.video_meta is None
+            or s_obj is None
+        ):
+            if a_obj is not None:
+                a_obj.close()
+            if s_obj is not None:
+                s_obj.close()
+            return
+
+        if (
+            isinstance(pts_table, list)
+            and pts_table
+            and self._demuxed_pts_table is None
+            and self.track_result is None
+        ):
+            self._demuxed_pts_table = pts_table
+
+        if self._play_stream is not None:
+            self._play_stream.close(async_cleanup=True)
+        self._play_stream = s_obj
+
+        init_fade = evaluate_master_fade_gain(
+            self.segment_plan, start_pts, total_duration_sec=self.video_meta.duration
         )
+        # Strictly construct & attach QAudioSink on the Qt main thread
+        audio_started = (
+            self._audio_player.attach_prepared(a_obj, fade_gain=init_fade)
+            if a_obj is not None
+            else False
+        )
+        if not audio_started:
+            self._audio_player.set_fade_gain(init_fade)
         self._playback_clock.start(start_pts, expect_audio=bool(audio_started))
+        self._is_starting_playback = False
+        self._is_playing = True
+        self.timeline.set_playing(True)
+        self._play_timer.start(8)
+
+    def _on_playback_start_failed(self, gen: int, err: str) -> None:
+        if gen != self._playback_generation:
+            return
+        logger.error("Async playback startup failed: %s", err)
+        self._stop_playback()
 
     def _jump_playback_to_pts(self, target_pts: float) -> None:
         if not self._is_playing or self.video_meta is None:
             return
         prev_seg_id = self._play_seg_id
         self._capture_dissolve_tail(prev_seg_id, target_pts)
-        self._audio_player.stop()
+        self._play_timer.stop()
+        self._audio_player.stop(async_cleanup=True)
+        self._audio_scrub_player.stop()
+        self._audio_player.set_fade_gain(1.0)
         if self._play_stream is not None:
-            self._play_stream.close()
+            self._play_stream.close(async_cleanup=True)
             self._play_stream = None
         self._current_frame_idx = self._match_frame_index_for_pts(target_pts)
-        self._open_playback_streams(target_pts)
         if self.segment_plan is not None and self.segment_plan.segments:
-            sidx = self.segment_plan.segment_index_at(target_pts)
-            self._play_seg_id = self.segment_plan.segments[sidx].seg_id
+            sidx = self.segment_plan.find_segment_index_at(target_pts, strict=True)
+            self._play_seg_id = self.segment_plan.segments[sidx].seg_id if sidx >= 0 else None
         self.timeline.set_current_frame(self._current_frame_idx, pts=target_pts)
         self.timeline.ensure_time_visible(target_pts, playing=True)
         self.inspector.refresh_trim_active_playhead(target_pts)
+        self._is_playing = False
+        self._is_starting_playback = True
+        self.timeline.set_play_loading(True)
+        self._launch_playback_start_worker(target_pts)
 
     def _stop_playback(self) -> None:
         was_playing = self._is_playing
+        self._playback_generation += 1
+        self._is_starting_playback = False
         self._is_playing = False
+        self._preview_stop_pts = None
+        if self._playback_start_worker is not None:
+            old_w = self._playback_start_worker
+            self._playback_start_worker = None
+            self._orphan_playback_workers.add(old_w)
+            try:
+                old_w.request_cancel()
+            except RuntimeError:
+                self._orphan_playback_workers.discard(old_w)
         self._clear_preview_transition_state()
         self._play_timer.stop()
-        self._audio_player.stop()
+        self._audio_player.stop(async_cleanup=True)
+        self._audio_scrub_player.stop()
+        self._audio_player.set_fade_gain(1.0)
         if self._play_stream is not None:
-            self._play_stream.close()
+            self._play_stream.close(async_cleanup=True)
             self._play_stream = None
         self.timeline.set_playing(False)
         if was_playing:
@@ -2113,6 +2827,8 @@ class MainWindow(QMainWindow):
                 self._render_current_frame()
             elif self.preview.last_graded_bgr is not None:
                 self.inspector.update_scope(self.preview.last_graded_bgr)
+        if self._proxy_deferred_until_pause and self.video_meta is not None:
+            self._proxy_resume_timer.start(800)
 
     def _match_frame_index_for_pts(self, pts: float) -> int:
         if self.track_result is not None and self.track_result.frames:
@@ -2140,6 +2856,23 @@ class MainWindow(QMainWindow):
         self._audio_player.pump()
         self._playback_clock.update_audio_elapsed(self._audio_player.elapsed_sec())
         master_pts = self._playback_clock.current_pts()
+        self._play_stream.update_master_pts(master_pts)
+        audio_fade_gain = evaluate_master_fade_gain(
+            self.segment_plan, master_pts, total_duration_sec=self.video_meta.duration
+        )
+        self._audio_player.set_fade_gain(audio_fade_gain)
+
+        # Auto-stop for one-click 2.5s Head/Tail edge audition
+        if self._preview_stop_pts is not None:
+            frame_dt = 1.0 / max(1.0, float(self.video_meta.fps or 30.0))
+            stop_target = self._preview_stop_pts
+            if master_pts >= stop_target - 0.5 * frame_dt:
+                self._stop_playback()
+                self._current_frame_idx = self._match_frame_index_for_pts(stop_target)
+                self.timeline.set_current_frame(self._current_frame_idx, pts=stop_target)
+                self.inspector.refresh_trim_active_playhead(stop_target)
+                self._render_current_frame()
+                return
 
         if self.segment_plan is not None and not self.segment_plan.is_full_single_segment():
             action, target_pts = self.segment_plan.resolve_playback_tick(
@@ -2151,6 +2884,7 @@ class MainWindow(QMainWindow):
                     self._current_frame_idx = self._match_frame_index_for_pts(target_pts)
                     self.timeline.set_current_frame(self._current_frame_idx, pts=target_pts)
                     self.inspector.refresh_trim_active_playhead(target_pts)
+                    self._render_current_frame()
                 return
             if action == "jump" and target_pts is not None:
                 self._jump_playback_to_pts(target_pts)
@@ -2171,13 +2905,18 @@ class MainWindow(QMainWindow):
             self._frame_cache.put(idx, fdata.pts, fdata.bgr, high_res=False)
         # Detect contiguous enabled segment crossing to trigger Cross Dissolve without seeking
         if self.segment_plan is not None and self.segment_plan.segments:
-            cur_seg = self.segment_plan.segments[self.segment_plan.segment_index_at(fdata.pts)]
-            if self._play_seg_id is not None and cur_seg.seg_id != self._play_seg_id and cur_seg.enabled:
-                self._capture_dissolve_tail(self._play_seg_id, cur_seg.start_sec)
-            if cur_seg.enabled:
-                self._play_seg_id = cur_seg.seg_id
+            sidx = self.segment_plan.find_segment_index_at(fdata.pts, strict=True)
+            if sidx >= 0:
+                cur_seg = self.segment_plan.segments[sidx]
+                if self._play_seg_id is not None and cur_seg.seg_id != self._play_seg_id and cur_seg.enabled:
+                    self._capture_dissolve_tail(self._play_seg_id, cur_seg.start_sec)
+                if cur_seg.enabled:
+                    self._play_seg_id = cur_seg.seg_id
         center, state = self._center_and_state_for_frame(idx)
         trans_eff, diss_bgr = self._compute_preview_transition(fdata.pts, is_playing=True)
+        fade_gain = evaluate_master_fade_gain(
+            self.segment_plan, fdata.pts, total_duration_sec=self.video_meta.duration
+        )
         self.preview.render_frame(
             source_bgr=fdata.bgr,
             src_full_w=self.video_meta.width,
@@ -2191,6 +2930,7 @@ class MainWindow(QMainWindow):
             transition_effect=trans_eff,
             dissolve_from_bgr=diss_bgr,
             tracking_status=self._tracking_status_for_frame(idx),
+            master_fade_gain=fade_gain,
         )
         # Re-pump audio immediately after heavy LUT/warp rendering so 80ms sink stays fed
         self._audio_player.pump()
@@ -2217,7 +2957,11 @@ class MainWindow(QMainWindow):
             return
         self._stop_playback()
         pts = self._pts_for_frame(frame_idx)
-        with VideoReader(self.video_path) as vr:
+        with VideoReader(
+            self.video_path,
+            precomputed_meta=self.video_meta,
+            hdr_tonemap=self._hdr_to_sdr_enabled,
+        ) as vr:
             fdata = vr.read_frame_at_time(pts, proxy_max_dim=None, seek_back_margin=0.0)
         if fdata is None or fdata.bgr is None:
             QMessageBox.warning(
@@ -2291,6 +3035,7 @@ class MainWindow(QMainWindow):
             or self._exclude_worker is not None
         ):
             return
+        self._yield_proxy_worker_for_heavy_task()
         self.btn_export.setEnabled(False)
         self.btn_open.setEnabled(False)
         self.btn_pick_target.setEnabled(False)
@@ -2340,6 +3085,7 @@ class MainWindow(QMainWindow):
             or self._exclude_worker is not None
         ):
             return
+        self._yield_proxy_worker_for_heavy_task()
         self.btn_export.setEnabled(False)
         self.btn_open.setEnabled(False)
         self.btn_pick_target.setEnabled(False)
@@ -2528,7 +3274,12 @@ class MainWindow(QMainWindow):
             cq_tier=self.inspector.get_cq_tier().value,
             cq_value=exp_cfg.effective_cq(),
             preserve_color_metadata=exp_cfg.preserve_color_metadata,
+            hdr_to_sdr=exp_cfg.hdr_to_sdr,
             copy_audio=exp_cfg.copy_audio,
+            intro_fade_enabled=self.inspector.chk_intro_fade.isChecked(),
+            intro_fade_sec=float(self.inspector.spin_intro_fade.value()),
+            outro_fade_enabled=self.inspector.chk_outro_fade.isChecked(),
+            outro_fade_sec=float(self.inspector.spin_outro_fade.value()),
         )
 
     # ------------------------------------------------------------------
@@ -2704,7 +3455,39 @@ class MainWindow(QMainWindow):
                 preserve_color_metadata=preset.preserve_color_metadata,
                 copy_audio=preset.copy_audio,
                 emit=False,
+                hdr_to_sdr=preset.hdr_to_sdr,
             )
+            if self._hdr_to_sdr_enabled != bool(preset.hdr_to_sdr):
+                self._hdr_to_sdr_enabled = bool(preset.hdr_to_sdr)
+                self.preview.set_hdr_tonemap_enabled(self._hdr_to_sdr_enabled, emit=False)
+                self._scrubber_async.set_hdr_tonemap(self._hdr_to_sdr_enabled)
+                if self._proxy_reader is not None and self.video_path and self.video_meta is not None:
+                    try:
+                        self._proxy_reader.close()
+                    except Exception:
+                        pass
+                    self._proxy_reader = VideoReader(
+                        self.video_path,
+                        precomputed_meta=self.video_meta,
+                        hdr_tonemap=self._hdr_to_sdr_enabled,
+                    )
+                self._frame_cache.clear()
+                self._hires_cache = None
+                self._last_played_frame = None
+            self.inspector.set_master_fade_settings(
+                preset.intro_fade_enabled,
+                preset.intro_fade_sec,
+                preset.outro_fade_enabled,
+                preset.outro_fade_sec,
+                emit=False,
+            )
+            if self.segment_plan is not None:
+                self.segment_plan.set_master_fade(
+                    intro_enabled=preset.intro_fade_enabled,
+                    intro_sec=preset.intro_fade_sec,
+                    outro_enabled=preset.outro_fade_enabled,
+                    outro_sec=preset.outro_fade_sec,
+                )
             self._on_inspector_export_changed()
             self._sync_export_context()
 
@@ -2782,6 +3565,7 @@ class MainWindow(QMainWindow):
             return
 
         self._stop_playback()
+        self._yield_proxy_worker_for_heavy_task()
         if self._traj_timer.isActive():
             self._traj_timer.stop()
             self._recompute_trajectory()
@@ -3038,9 +3822,20 @@ class MainWindow(QMainWindow):
         if getattr(self, "_tutorial_overlay", None) is not None and self._tutorial_overlay.is_active:
             self.removeEventFilter(self._tutorial_overlay)
             self._tutorial_overlay.hide()
+        self._auto_proxy_timer.stop()
+        self._proxy_resume_timer.stop()
         self._stop_playback()
+        self._stop_warmup_worker()
         self._stop_waveform_worker()
         self._audio_player.stop()
+        self._audio_scrub_player.stop()
+        for w_pb in list(self._orphan_playback_workers):
+            try:
+                w_pb.request_cancel()
+                w_pb.wait(2500)
+            except RuntimeError:
+                pass
+        self._orphan_playback_workers.clear()
         if self._relock_worker is not None:
             w = self._relock_worker
             self._relock_worker = None

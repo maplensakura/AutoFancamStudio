@@ -17,7 +17,14 @@ from core.exporter import BatchExportResult, ExportConfig, ExportResult, VideoEx
 from core.paths import flush_app_logs, release_cuda_cache
 
 logger = logging.getLogger("autofancam.workers")
-from core.preview_player import generate_preview_proxy
+from core.preview_player import (
+    PreparedAudioPipe,
+    PreviewVideoStream,
+    ProxyCoverageMap,
+    ProxySpan,
+    generate_preview_proxy,
+    generate_segmented_preview_proxy,
+)
 from core.segments import ExportMode, SegmentPlan
 from core.reid import AppearanceReIDExtractor
 from core.sampler import (
@@ -37,9 +44,10 @@ from core.tracker import (
     TrackerConfig,
 )
 from core.transform import TransformParams
-from core.video_io import VideoMetadata
+from core.video_io import VideoMetadata, _demux_frame_pts
 from core.watermark import WatermarkConfig
 from core.waveform import (
+    DEFAULT_SCRUB_SAMPLE_RATE,
     DEFAULT_WAVEFORM_BINS,
     DEFAULT_WAVEFORM_SAMPLE_RATE,
     extract_audio_waveform,
@@ -281,7 +289,7 @@ class ExportWorker(QThread):
                 self.progress.emit(done, total, fps, eta)
 
             plan = self.segment_plan
-            if plan is None or plan.is_full_single_segment():
+            if plan is None or (plan.is_full_single_segment() and not plan.has_master_fade()):
                 res: ExportResult = exporter.export(
                     source_video=self.source_video,
                     output_path=self.output_path,
@@ -294,7 +302,7 @@ class ExportWorker(QThread):
                     cancel_event=self._cancel_event,
                 )
                 self.finished_ok.emit(res)
-            elif plan.export_mode == ExportMode.BATCH_SPLIT:
+            elif plan.export_mode == ExportMode.BATCH_SPLIT and not plan.is_full_single_segment():
                 def _on_batch_prog(
                     overall_done: int,
                     overall_total: int,
@@ -692,6 +700,7 @@ class SingleKeyframeResampleWorker(QThread):
         proxy_max_dim: int = 1280,
         duration_hint: float | None = None,
         keep_ranges: Sequence[tuple[float, float]] | None = None,
+        anchor_timestamp: float | None = None,
         parent=None,
     ) -> None:
         super().__init__(parent)
@@ -704,6 +713,7 @@ class SingleKeyframeResampleWorker(QThread):
         self.proxy_max_dim = int(proxy_max_dim)
         self.duration_hint = duration_hint
         self.keep_ranges = list(keep_ranges) if keep_ranges else None
+        self.anchor_timestamp = float(anchor_timestamp) if anchor_timestamp is not None else None
         self._cancel_event = threading.Event()
 
     def request_cancel(self) -> None:
@@ -725,6 +735,7 @@ class SingleKeyframeResampleWorker(QThread):
                 proxy_max_dim=self.proxy_max_dim,
                 duration_hint=self.duration_hint,
                 keep_ranges=self.keep_ranges,
+                anchor_timestamp=self.anchor_timestamp,
             )
             if self._cancel_event.is_set():
                 return
@@ -748,10 +759,11 @@ class SingleKeyframeResampleWorker(QThread):
 
 
 class PreviewProxyWorker(QThread):
-    """Generates a 720p 8-bit H.264 smooth preview proxy in a background thread."""
+    """Generates a 720p 8-bit H.264 smooth preview proxy (full or segment-buffered) off the UI thread."""
 
     progress = Signal(int)
-    finished_ok = Signal(str)  # proxy file path
+    finished_ok = Signal(str)  # primary proxy file path (legacy signal)
+    finished_map = Signal(object)  # ProxyCoverageMap
     cancelled = Signal()
     failed = Signal(str)
 
@@ -762,6 +774,10 @@ class PreviewProxyWorker(QThread):
         proxy_max_dim: int = 1280,
         prefer_nvenc: bool = True,
         ffmpeg_path: str | None = None,
+        hdr_tonemap: bool = True,
+        target_ranges: Sequence[tuple[float, float]] | None = None,
+        existing_map: ProxyCoverageMap | None = None,
+        low_priority: bool = True,
         parent=None,
     ) -> None:
         super().__init__(parent)
@@ -770,26 +786,44 @@ class PreviewProxyWorker(QThread):
         self.proxy_max_dim = int(proxy_max_dim)
         self.prefer_nvenc = bool(prefer_nvenc)
         self.ffmpeg_path = ffmpeg_path
+        self.hdr_tonemap = bool(hdr_tonemap)
+        self.target_ranges = list(target_ranges) if target_ranges else None
+        self.existing_map = existing_map
+        self.low_priority = bool(low_priority)
+        self.is_segmented: bool = bool(self.target_ranges)
+        self.last_progress_pct: int = 0
+        self.partial_spans: list[ProxySpan] = []
         self._cancel_event = threading.Event()
 
     def request_cancel(self) -> None:
         self._cancel_event.set()
 
     def run(self) -> None:
+        def _emit_prog(pct: int) -> None:
+            self.last_progress_pct = int(pct)
+            self.progress.emit(int(pct))
+
         try:
-            out_path = generate_preview_proxy(
+            proxy_map = generate_segmented_preview_proxy(
                 source_path=self.source_video,
                 meta=self.video_meta,
+                target_ranges=self.target_ranges,
+                existing_map=self.existing_map,
                 proxy_max_dim=self.proxy_max_dim,
                 prefer_nvenc=self.prefer_nvenc,
-                progress_callback=lambda pct: self.progress.emit(int(pct)),
+                progress_callback=_emit_prog,
                 cancel_event=self._cancel_event,
                 ffmpeg_path=self.ffmpeg_path,
+                hdr_tonemap=self.hdr_tonemap,
+                low_priority=self.low_priority,
+                partial_spans_out=self.partial_spans,
             )
             if self._cancel_event.is_set():
                 self.cancelled.emit()
                 return
-            self.finished_ok.emit(str(out_path))
+            self.finished_map.emit(proxy_map)
+            if proxy_map.primary_path:
+                self.finished_ok.emit(str(proxy_map.primary_path))
         except InterruptedError:
             self.cancelled.emit()
         except Exception as exc:
@@ -800,7 +834,7 @@ class PreviewProxyWorker(QThread):
 
 
 class AudioWaveformWorker(QThread):
-    """Extracts a lightweight mono audio waveform envelope in a background thread."""
+    """Extracts audio waveform envelope and in-memory mono scrub PCM in one FFmpeg pass."""
 
     finished_ok = Signal(str, object)  # video_path, AudioWaveformData | None
 
@@ -809,8 +843,9 @@ class AudioWaveformWorker(QThread):
         video_path: str,
         duration_sec: float = 0.0,
         target_bins: int = DEFAULT_WAVEFORM_BINS,
-        sample_rate: int = DEFAULT_WAVEFORM_SAMPLE_RATE,
+        sample_rate: int = DEFAULT_SCRUB_SAMPLE_RATE,
         ffmpeg_path: str | None = None,
+        retain_scrub_pcm: bool = True,
         parent=None,
     ) -> None:
         super().__init__(parent)
@@ -819,6 +854,7 @@ class AudioWaveformWorker(QThread):
         self.target_bins = int(target_bins)
         self.sample_rate = int(sample_rate)
         self.ffmpeg_path = ffmpeg_path
+        self.retain_scrub_pcm = bool(retain_scrub_pcm)
         self._cancel_event = threading.Event()
 
     def request_cancel(self) -> None:
@@ -833,9 +869,162 @@ class AudioWaveformWorker(QThread):
                 sample_rate=self.sample_rate,
                 ffmpeg_path=self.ffmpeg_path,
                 cancel_event=self._cancel_event,
+                retain_scrub_pcm=self.retain_scrub_pcm,
             )
             if not self._cancel_event.is_set():
                 self.finished_ok.emit(self.video_path, data)
         except Exception:
             if not self._cancel_event.is_set():
                 self.finished_ok.emit(self.video_path, None)
+
+
+class VideoWarmupWorker(QThread):
+    """Pre-demuxes the packet PTS table off the UI thread right after video load."""
+
+    finished_ok = Signal(str, object)  # video_path, list[float] | None
+
+    def __init__(self, video_path: str, parent=None) -> None:
+        super().__init__(parent)
+        self.video_path = str(video_path)
+        self._cancel_event = threading.Event()
+
+    def request_cancel(self) -> None:
+        self._cancel_event.set()
+
+    def run(self) -> None:
+        try:
+            if self._cancel_event.is_set():
+                return
+            pts_table = _demux_frame_pts(self.video_path) or None
+            if not self._cancel_event.is_set():
+                self.finished_ok.emit(self.video_path, pts_table)
+        except Exception:
+            if not self._cancel_event.is_set():
+                self.finished_ok.emit(self.video_path, None)
+
+
+class PlaybackStartWorker(QThread):
+    """Starts PreviewVideoStream and prepares FFmpeg PCM audio pipe off the UI thread.
+
+    Strictly avoids constructing QAudioSink inside the worker thread; emits a PreparedAudioPipe
+    for the Qt main thread to attach to QAudioSink after verifying generation freshness.
+    """
+
+    ready = Signal(int, float, object, object, object)  # gen, start_pts, stream, audio_pipe, pts_table
+    failed = Signal(int, str)
+
+    def __init__(
+        self,
+        generation: int,
+        stream_path: str,
+        audio_source_path: str,
+        video_meta: VideoMetadata,
+        start_pts: float,
+        pts_table: list[float] | None = None,
+        need_demux_pts: bool = False,
+        source_rotation_override: int | None = None,
+        source_start_offset: float = 0.0,
+        hdr_tonemap: bool = True,
+        has_audio: bool = False,
+        audio_backend_available: bool = False,
+        proxy_max_dim: int = 960,
+        buffer_size: int = 24,
+        ffmpeg_path: str | None = None,
+        parent=None,
+    ) -> None:
+        super().__init__(parent)
+        self.generation = int(generation)
+        self.stream_path = str(stream_path)
+        self.audio_source_path = str(audio_source_path)
+        self.video_meta = video_meta
+        self.start_pts = max(0.0, float(start_pts))
+        self.pts_table = list(pts_table) if pts_table else None
+        self.need_demux_pts = bool(need_demux_pts)
+        self.source_rotation_override = source_rotation_override
+        self.source_start_offset = float(source_start_offset or 0.0)
+        self.hdr_tonemap = bool(hdr_tonemap)
+        self.has_audio = bool(has_audio)
+        self.audio_backend_available = bool(audio_backend_available)
+        self.proxy_max_dim = int(proxy_max_dim)
+        self.buffer_size = int(buffer_size)
+        self.ffmpeg_path = ffmpeg_path
+        self._cancel_event = threading.Event()
+
+    def request_cancel(self) -> None:
+        self._cancel_event.set()
+
+    def run(self) -> None:
+        stream: PreviewVideoStream | None = None
+        audio_pipe: PreparedAudioPipe | None = None
+        try:
+            if self._cancel_event.is_set():
+                return
+
+            resolved_pts = self.pts_table
+            if resolved_pts is None and self.need_demux_pts:
+                try:
+                    resolved_pts = _demux_frame_pts(self.audio_source_path) or None
+                except Exception:
+                    resolved_pts = None
+            if self._cancel_event.is_set():
+                return
+
+            stream = PreviewVideoStream(
+                path=self.stream_path,
+                meta=self.video_meta,
+                start_time=self.start_pts,
+                proxy_max_dim=self.proxy_max_dim,
+                pts_table=resolved_pts,
+                buffer_size=self.buffer_size,
+                source_rotation_override=self.source_rotation_override,
+                source_start_offset=self.source_start_offset,
+                hdr_tonemap=self.hdr_tonemap,
+                ffmpeg_path=self.ffmpeg_path,
+            )
+
+            # Start audio PCM pipe in parallel with video stream to cut startup latency
+            audio_box: list[PreparedAudioPipe | None] = [None]
+            audio_thread: threading.Thread | None = None
+            if self.has_audio and self.audio_backend_available:
+                def _prep_audio() -> None:
+                    audio_box[0] = PreparedAudioPipe.start(
+                        path=self.audio_source_path,
+                        start_time=self.start_pts,
+                        ffmpeg_path=self.ffmpeg_path,
+                        cancel_event=self._cancel_event,
+                    )
+
+                audio_thread = threading.Thread(target=_prep_audio, daemon=True)
+                audio_thread.start()
+
+            ok = stream.start()
+            if audio_thread is not None:
+                audio_thread.join(timeout=2.0)
+                audio_pipe = audio_box[0]
+
+            if not ok or self._cancel_event.is_set():
+                if audio_pipe is not None:
+                    audio_pipe.close()
+                    audio_pipe = None
+                stream.close()
+                stream = None
+                return
+
+            self.ready.emit(self.generation, self.start_pts, stream, audio_pipe, resolved_pts)
+            stream = None
+            audio_pipe = None
+        except Exception as exc:
+            if audio_pipe is not None:
+                try:
+                    audio_pipe.close()
+                except Exception:
+                    pass
+            if stream is not None:
+                try:
+                    stream.close()
+                except Exception:
+                    pass
+            if not self._cancel_event.is_set():
+                logger.exception("PlaybackStartWorker failed for %s", self.stream_path)
+                flush_app_logs()
+                self.failed.emit(self.generation, str(exc))

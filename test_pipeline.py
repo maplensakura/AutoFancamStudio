@@ -2143,8 +2143,12 @@ def run_v31_tests() -> None:
             assert win.combo_aspect.currentData() == "2:3"
             assert abs(win.inspector.sl_zoom.value() - 1.4) < 1e-3
 
-            # Playback start/stop smoke in offscreen mode (no hang, clean close)
+            # Playback start/stop smoke in offscreen mode (async non-blocking start, no hang, clean close)
             win._start_playback()
+            t_v31_pb = time.perf_counter()
+            while (time.perf_counter() - t_v31_pb) < 4.0 and not win._is_playing:
+                app.processEvents()
+                time.sleep(0.01)
             assert win._is_playing is True
             win._on_play_tick()
             win._stop_playback()
@@ -4675,6 +4679,7 @@ def run_self_test() -> int:
     run_v310_tests()
     run_v311_tests()
     run_v320_tests()
+    run_v330_tests()
     exporter = VideoExporter(ffmpeg_path=ffmpeg_path)
     export_transform = TransformParams.from_aspect(
         "9:16", zoom=1.10, rotation_deg=8.5, headroom_y=0.08
@@ -8166,6 +8171,46 @@ def run_v310_tests() -> None:
     )
     assert calls[0][1] == 0.0, f"Expected volume muted to 0.0 before reset, got {calls[0]}"
 
+    # 1a-2) PySide6 6.7+ QtAudio.State != QAudio.State enum compatibility & output latency compensation
+    from enum import Enum as _Enum
+
+    class _FakeQtAudioState(_Enum):
+        ActiveState = 0
+        SuspendedState = 1
+        StoppedState = 2
+        IdleState = 3
+
+    class _MockClockSink(_MockSink):
+        def __init__(self, st, proc_us: int) -> None:
+            self._st = st
+            self._proc_us = proc_us
+
+        def state(self):
+            return self._st
+
+        def processedUSecs(self) -> int:
+            return self._proc_us
+
+    ap._sink = _MockClockSink(_FakeQtAudioState.ActiveState, 500_000)
+    ap._active = True
+    el_active = ap.elapsed_sec()
+    expected_el = 0.500 - PreviewAudioPlayer.OUTPUT_LATENCY_SEC
+    assert el_active is not None and abs(el_active - expected_el) < 1e-6, (
+        f"Expected latency-compensated elapsed_sec={expected_el}, got {el_active}"
+    )
+    # Early tick (< OUTPUT_LATENCY_SEC) still locks PlaybackClock as audio master without racing ahead
+    ap._sink = _MockClockSink(_FakeQtAudioState.ActiveState, 10_000)
+    el_early = ap.elapsed_sec()
+    assert el_early is not None and 0.0 < el_early <= 1e-4, f"Unexpected early elapsed_sec: {el_early}"
+    ap._sink = _MockClockSink(_FakeQtAudioState.StoppedState, 500_000)
+    assert ap.elapsed_sec() is None, "StoppedState must return None"
+    # Verify non-blocking async_cleanup stop path
+    calls.clear()
+    ap._sink = _MockClockSink(_FakeQtAudioState.ActiveState, 500_000)
+    ap._active = True
+    ap.stop(async_cleanup=True)
+    assert not ap.is_active and [c[0] for c in calls] == ["setVolume", "reset", "stop", "deleteLater"]
+
     # 1b) Audio Pending master clock discipline (wall clock must not race ahead during WASAPI startup)
     fake_now = [10.0]
     clk = PlaybackClock(wall_clock_fn=lambda: fake_now[0])
@@ -9725,6 +9770,960 @@ def run_v320_tests() -> None:
     )
 
 
+def run_v330_tests() -> None:
+    """Comprehensive v3.3.0 verification: HDR->SDR 4-path PQ/HLG parity, Intro/Outro master fade,
+    0-freeze background warmup, async non-blocking playback (<50ms), audio fade gain & Auto Proxy."""
+    import os
+    import subprocess
+    import tempfile
+    import threading
+    import time
+
+    from core.color_grade import ColorGradeParams
+    from core.env_check import find_ffmpeg
+    from core.exporter import ExportCodec, ExportConfig, VideoExporter
+    from core.hdr_tonemap import is_hdr_color, tonemap_bgr_numpy
+    from core.paths import safe_cuda_available, subprocess_no_window_kwargs
+    from core.preview_player import (
+        AsyncFrameScrubber,
+        PreviewAudioPlayer,
+        PreviewVideoStream,
+        auto_proxy_reason,
+        generate_preview_proxy,
+        should_auto_generate_proxy,
+    )
+    from core.segments import (
+        ExportMode,
+        SegmentPlan,
+        TransitionType,
+        VideoSegment,
+        evaluate_master_fade_gain,
+        resolve_master_fade_durations,
+    )
+    from core.tracker import TrackFrame, TrackResult, TrackerConfig
+    from core.transform import TransformParams
+    from core.video_io import ColorMetadata, FFmpegProxyReader, VideoMetadata, VideoReader
+    from core.watermark import WatermarkConfig
+
+    print("[Test-v330] Running v3.3.0 HDR->SDR, Intro/Outro Fade, Warmup, Async Play & Auto Proxy tests...", flush=True)
+
+    ff = find_ffmpeg()
+    assert ff, "FFmpeg is required for --test-v330"
+
+    # ------------------------------------------------------------------
+    # 1) HDR Detection & Zero-Touch SDR Guard + CUDA vs CPU Shaper Parity
+    # ------------------------------------------------------------------
+    c_pq = ColorMetadata(primaries="bt2020", trc="smpte2084", colorspace="bt2020nc", color_range="tv")
+    c_hlg = ColorMetadata(primaries="bt2020", trc="arib-std-b67", colorspace="bt2020nc", color_range="tv")
+    c_sdr_709 = ColorMetadata(primaries="bt709", trc="bt709", colorspace="bt709", color_range="tv")
+    c_sdr_2020 = ColorMetadata(primaries="bt2020", trc="bt2020-10", colorspace="bt2020nc", color_range="tv")
+    assert c_pq.is_hdr() and c_pq.hdr_format() == "pq" and is_hdr_color(c_pq)
+    assert c_hlg.is_hdr() and c_hlg.hdr_format() == "hlg" and is_hdr_color(c_hlg)
+    assert (not c_sdr_709.is_hdr()) and (not is_hdr_color(c_sdr_709))
+    assert (not c_sdr_2020.is_hdr()) and (not is_hdr_color(c_sdr_2020)), "Plain BT.2020 SDR must NOT trigger HDR tone-mapping"
+
+    # 16-bit synthetic ramp CUDA vs CPU parity
+    ramp16 = np.zeros((64, 64, 3), dtype=np.uint16)
+    vals = np.linspace(0, 65535, 64, dtype=np.uint16)
+    ramp16[:, :, 0] = vals[None, :]
+    ramp16[:, :, 1] = vals[:, None]
+    ramp16[:, :, 2] = ((vals[None, :].astype(np.uint32) + vals[:, None].astype(np.uint32)) // 2).astype(np.uint16)
+    for tag, cm in (("pq", c_pq), ("hlg", c_hlg)):
+        out_cpu = tonemap_bgr_numpy(ramp16, cm, use_gpu=False)
+        assert out_cpu.dtype == np.uint8 and out_cpu.shape == (64, 64, 3)
+        if safe_cuda_available()[0]:
+            out_gpu = tonemap_bgr_numpy(ramp16, cm, use_gpu=True)
+            diff = np.abs(out_cpu.astype(np.int16) - out_gpu.astype(np.int16))
+            assert int(diff.max()) <= 1 and float(diff.mean()) < 0.05, (
+                f"{tag.upper()} CUDA vs CPU shaper diverged: max={diff.max()}, mean={diff.mean():.4f}"
+            )
+    # SDR input must pass through untouched
+    sdr_sample = np.full((16, 16, 3), 123, dtype=np.uint8)
+    assert np.array_equal(tonemap_bgr_numpy(sdr_sample, c_sdr_709, use_gpu=False), sdr_sample)
+    assert np.array_equal(tonemap_bgr_numpy(sdr_sample, c_sdr_2020, use_gpu=False), sdr_sample)
+
+    # ------------------------------------------------------------------
+    # 2) Auto Proxy Threshold Truth Table (4 triggers + SDR negatives)
+    # ------------------------------------------------------------------
+    def _mk_meta(
+        w: int, h: int, fps: float, pix_fmt: str = "yuv420p",
+        br_mbps: float = 30.0, color: ColorMetadata | None = None, codec: str = "hevc",
+    ) -> VideoMetadata:
+        return VideoMetadata(
+            path="dummy.mp4", width=w, height=h, coded_width=w, coded_height=h,
+            rotation=0, fps=fps, duration=10.0, frame_count_estimate=int(fps * 10),
+            time_base=1.0 / 90000.0, color=color or c_sdr_709, has_audio=True,
+            pix_fmt=pix_fmt, video_bitrate_bps=int(br_mbps * 1_000_000), video_codec=codec,
+        )
+
+    assert should_auto_generate_proxy(_mk_meta(3840, 2160, 59.94, "yuv420p", 40.0)) is True
+    assert auto_proxy_reason(_mk_meta(3840, 2160, 59.94, "yuv420p", 40.0)) == "4k60"
+    assert should_auto_generate_proxy(_mk_meta(1920, 1080, 60.0, "yuv420p", 95.0)) is True
+    assert auto_proxy_reason(_mk_meta(1920, 1080, 60.0, "yuv420p", 95.0)) == "high_bitrate"
+    assert should_auto_generate_proxy(_mk_meta(3840, 2160, 30.0, "yuv422p10le", 50.0)) is True
+    assert auto_proxy_reason(_mk_meta(3840, 2160, 30.0, "yuv422p10le", 50.0)) == "4k_10bit_422"
+    assert should_auto_generate_proxy(_mk_meta(3840, 2160, 30.0, "yuv420p10le", 45.0, color=c_pq)) is True
+    assert auto_proxy_reason(_mk_meta(3840, 2160, 30.0, "yuv420p10le", 45.0, color=c_pq)) == "4k_10bit_hdr"
+    assert should_auto_generate_proxy(_mk_meta(3840, 2160, 30.0, "yuv420p10le", 45.0, color=c_hlg)) is True
+    assert auto_proxy_reason(_mk_meta(3840, 2160, 30.0, "yuv420p10le", 45.0, color=c_hlg)) == "4k_10bit_hdr"
+    assert should_auto_generate_proxy(_mk_meta(1920, 1080, 30.0, "yuv420p", 20.0)) is False
+    assert should_auto_generate_proxy(_mk_meta(3840, 2160, 30.0, "yuv420p", 45.0)) is False
+
+    # ------------------------------------------------------------------
+    # 3) Master Fade Pure-Math Unit Checks
+    # ------------------------------------------------------------------
+    i_eff, o_eff = resolve_master_fade_durations(True, 2.0, True, 2.0, 1.0)
+    assert abs(i_eff - 0.5) < 1e-4 and abs(o_eff - 0.5) < 1e-4, f"Short clip fade clamp failed: {(i_eff, o_eff)}"
+    plan_f = SegmentPlan.full_video(3.0)
+    plan_f.set_master_fade(True, 0.5, True, 0.5)
+    assert evaluate_master_fade_gain(plan_f, 0.0) <= 1e-4
+    assert abs(evaluate_master_fade_gain(plan_f, 0.25) - 0.5) < 0.02
+    assert abs(evaluate_master_fade_gain(plan_f, 1.5) - 1.0) < 1e-4
+    assert abs(evaluate_master_fade_gain(plan_f, 2.75) - 0.5) < 0.02
+    assert evaluate_master_fade_gain(plan_f, 3.0) <= 1e-4
+
+    def _extract_audio_rms(video_p: Path, start_s: float, dur_s: float) -> float:
+        cmd = [
+            ff, "-hide_banner", "-loglevel", "error",
+            "-ss", f"{start_s:.4f}", "-t", f"{dur_s:.4f}", "-i", str(video_p),
+            "-vn", "-ac", "1", "-ar", "16000", "-f", "s16le", "pipe:1",
+        ]
+        res = subprocess.run(cmd, capture_output=True, check=True, **subprocess_no_window_kwargs())
+        pcm = np.frombuffer(res.stdout, dtype=np.int16).astype(np.float32) / 32768.0
+        return float(np.sqrt(np.mean(pcm * pcm))) if pcm.size > 0 else 0.0
+
+    def _make_hdr_clip(out_p: Path, trc_tag: str, n_frames: int = 15, w: int = 640, h: int = 360) -> None:
+        # 4 distinct 16-bit BGR patches: skin-like, mid-gray, warm highlight, deep blue
+        img16 = np.zeros((h, w, 3), dtype=np.uint16)
+        img16[: h // 2, : w // 2] = (24000, 31000, 41000)
+        img16[: h // 2, w // 2 :] = (32000, 32000, 32000)
+        img16[h // 2 :, : w // 2] = (26000, 46000, 56000)
+        img16[h // 2 :, w // 2 :] = (42000, 26000, 18000)
+        raw_one = img16.tobytes()
+        cmd = [
+            ff, "-y", "-hide_banner", "-loglevel", "error",
+            "-f", "rawvideo", "-pix_fmt", "bgr48le", "-s", f"{w}x{h}", "-r", "30", "-i", "pipe:0",
+            "-vf", (
+                f"scale=out_color_matrix=bt2020:out_range=tv,"
+                f"format=yuv420p10le,"
+                f"setparams=color_primaries=bt2020:color_trc={trc_tag}:colorspace=bt2020nc:range=tv"
+            ),
+            "-c:v", "libx265", "-preset", "ultrafast", "-crf", "16",
+            "-x265-params", f"log-level=error:colorprim=bt2020:transfer={trc_tag}:colormatrix=bt2020nc",
+            "-color_primaries", "bt2020", "-color_trc", trc_tag, "-colorspace", "bt2020nc", "-color_range", "tv",
+            str(out_p),
+        ]
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE, **subprocess_no_window_kwargs())
+        assert proc.stdin is not None
+        for _ in range(n_frames):
+            proc.stdin.write(raw_one)
+        proc.stdin.close()
+        rc = proc.wait(timeout=30)
+        assert rc == 0 and out_p.is_file(), f"Failed to synthesize {trc_tag} HDR clip (rc={rc})"
+
+    def _patch_means(bgr: np.ndarray) -> np.ndarray:
+        h, w = bgr.shape[:2]
+        m = []
+        for ry0, ry1, rx0, rx1 in (
+            (int(h * 0.12), int(h * 0.38), int(w * 0.12), int(w * 0.38)),
+            (int(h * 0.12), int(h * 0.38), int(w * 0.62), int(w * 0.88)),
+            (int(h * 0.62), int(h * 0.88), int(w * 0.12), int(w * 0.38)),
+            (int(h * 0.62), int(h * 0.88), int(w * 0.62), int(w * 0.88)),
+        ):
+            m.append(bgr[ry0:ry1, rx0:rx1].mean(axis=(0, 1)))
+        return np.array(m, dtype=np.float32)
+
+    with tempfile.TemporaryDirectory(prefix="autofancam_v330_") as td:
+        tdp = Path(td)
+        exporter = VideoExporter(ffmpeg_path=ff)
+        pq_summary = ""
+        hlg_summary = ""
+
+        # ------------------------------------------------------------------
+        # 4) PQ & HLG 4-Path Consistency + bt709 Tags + HDR-OFF Proxy Bypass
+        # ------------------------------------------------------------------
+        pq_clip = tdp / "src_pq.mp4"
+        hlg_clip = tdp / "src_hlg.mp4"
+        _make_hdr_clip(pq_clip, "smpte2084", n_frames=12)
+        _make_hdr_clip(hlg_clip, "arib-std-b67", n_frames=12)
+
+        for fmt_name, clip_p, proxy_tol in (("pq", pq_clip, 4.5), ("hlg", hlg_clip, 10.0)):
+            meta_h = VideoReader.probe(clip_p)
+            assert meta_h.is_hdr_source() and meta_h.color.hdr_format() == fmt_name
+
+            # Path 1a: Direct VideoReader
+            with VideoReader(clip_p, precomputed_meta=meta_h, hdr_tonemap=True) as vr:
+                f_vr = vr.read_frame_at_time(0.1, proxy_max_dim=None, seek_back_margin=0.0)
+            assert f_vr is not None and f_vr.bgr is not None
+            pm_vr = _patch_means(f_vr.bgr)
+
+            # Path 1b: PreviewVideoStream direct
+            pvs = PreviewVideoStream(str(clip_p), meta_h, start_time=0.0, proxy_max_dim=640, hdr_tonemap=True)
+            assert pvs.start()
+            f_pvs = None
+            t0 = time.perf_counter()
+            while (time.perf_counter() - t0) < 3.0:
+                f_pvs, _ = pvs.pop_for_time(0.05)
+                if f_pvs is not None:
+                    break
+                time.sleep(0.01)
+            pvs.close()
+            assert f_pvs is not None and f_pvs.bgr is not None
+            mae_pvs = float(np.abs(_patch_means(f_pvs.bgr) - pm_vr).mean())
+            assert mae_pvs <= 3.0, f"{fmt_name.upper()} PreviewVideoStream MAE too high: {mae_pvs:.2f}"
+
+            # Path 2: Preview Proxy (baked BT.709 SDR)
+            prx_p = generate_preview_proxy(clip_p, meta_h, output_path=tdp / f"proxy_{fmt_name}.mp4", proxy_max_dim=640, hdr_tonemap=True)
+            meta_prx = VideoReader.probe(prx_p)
+            assert not meta_prx.is_hdr_source(), f"{fmt_name.upper()} proxy must be SDR BT.709"
+            assert meta_prx.color.trc == "bt709" and meta_prx.color.primaries == "bt709"
+            with VideoReader(prx_p, hdr_tonemap=False) as vr_p:
+                f_prx = vr_p.read_frame_at_time(0.1, proxy_max_dim=None, seek_back_margin=0.0)
+            assert f_prx is not None and f_prx.bgr is not None
+            mae_prx = float(np.abs(_patch_means(f_prx.bgr) - pm_vr).mean())
+            assert mae_prx <= proxy_tol, f"{fmt_name.upper()} Proxy MAE too high: {mae_prx:.2f} > {proxy_tol}"
+
+            # Path 3: AI Tracking FFmpegProxyReader
+            with FFmpegProxyReader(clip_p, proxy_max_dim=640, precomputed_meta=meta_h, hdr_tonemap=True) as fpr:
+                f_ai = next(iter(fpr.iter_frames()))
+            assert f_ai.bgr is not None
+            mae_ai = float(np.abs(_patch_means(f_ai.bgr) - pm_vr).mean())
+            assert mae_ai <= proxy_tol, f"{fmt_name.upper()} AI ProxyReader MAE too high: {mae_ai:.2f} > {proxy_tol}"
+
+            # Path 4: Final Export (GPU & CPU) + BT.709 tag check
+            tf_list = [
+                TrackFrame(
+                    frame_index=i, pts=i / meta_h.fps,
+                    raw_center=(meta_h.width * 0.5, meta_h.height * 0.5),
+                    smoothed_center=(meta_h.width * 0.5, meta_h.height * 0.5),
+                    bbox=(160.0, 40.0, 480.0, 320.0), confidence=0.95,
+                    face_similarity=0.8, body_similarity=0.8, state="locked_face",
+                )
+                for i in range(12)
+            ]
+            tr_h = TrackResult(video_meta=meta_h, config=TrackerConfig(), frames=tf_list, warnings=[])
+            tp_h = TransformParams(output_width=640, output_height=360, zoom=1.0)
+            exp_maes: dict[str, float] = {}
+            backends = [("cpu", False)] + ([("gpu", True)] if safe_cuda_available()[0] else [])
+            for b_lbl, use_gpu_b in backends:
+                out_e = tdp / f"exp_{fmt_name}_{b_lbl}.mp4"
+                ecfg = ExportConfig(
+                    codec=ExportCodec.H264_8BIT,
+                    use_gpu_pipeline=use_gpu_b,
+                    use_gpu_grade=use_gpu_b,
+                    hdr_to_sdr=True,
+                    copy_audio=False,
+                    verbose=False,
+                )
+                exporter.export(
+                    source_video=clip_p, output_path=out_e, track_result=tr_h,
+                    transform_params=tp_h, grade_params=ColorGradeParams(),
+                    watermark_cfg=WatermarkConfig(enabled=False), export_config=ecfg,
+                )
+                em = VideoReader.probe(out_e)
+                assert em.color.primaries == "bt709" and em.color.trc == "bt709" and em.color.colorspace == "bt709", (
+                    f"{fmt_name.upper()} {b_lbl} export missing bt709 tags: {em.color}"
+                )
+                with VideoReader(out_e, hdr_tonemap=False) as vr_e:
+                    f_e = vr_e.read_frame_at_time(0.1, proxy_max_dim=None, seek_back_margin=0.0)
+                assert f_e is not None and f_e.bgr is not None
+                exp_maes[b_lbl] = float(np.abs(_patch_means(f_e.bgr) - pm_vr).mean())
+                assert exp_maes[b_lbl] <= 4.0, f"{fmt_name.upper()} {b_lbl} export MAE too high: {exp_maes[b_lbl]:.2f}"
+
+            msg = f"{fmt_name.upper()}(pvs={mae_pvs:.2f},prx={mae_prx:.2f},ai={mae_ai:.2f},cpu={exp_maes['cpu']:.2f}" + (
+                f",gpu={exp_maes['gpu']:.2f})" if "gpu" in exp_maes else ")"
+            )
+            if fmt_name == "pq":
+                pq_summary = msg
+                # Verify Scrubber bypasses baked-SDR proxy when user turns HDR->SDR OFF
+                ev_s = threading.Event()
+                sc_b = AsyncFrameScrubber(on_frame_ready=lambda *_a: ev_s.set())
+                try:
+                    sc_b.configure(str(clip_p), proxy_path=str(prx_p), proxy_enabled=True, source_meta=meta_h, hdr_tonemap=True, proxy_baked_sdr=True)
+                    sc_b.request(2, 2 / 30.0)
+                    assert ev_s.wait(timeout=3.0) and sc_b.last_used_proxy is True
+                    ev_s.clear()
+                    sc_b.set_hdr_tonemap(False)
+                    sc_b.request(4, 4 / 30.0)
+                    assert ev_s.wait(timeout=3.0) and sc_b.last_used_proxy is False, "Disabling HDR->SDR must bypass baked-SDR proxy"
+                finally:
+                    sc_b.close()
+            else:
+                hlg_summary = msg
+
+        # ------------------------------------------------------------------
+        # 5) Intro/Outro Post-Watermark Master Fade (Single / Merge / Batch Split)
+        # ------------------------------------------------------------------
+        sdr_clip = tdp / "sdr_audio_3s.mp4"
+        cmd_sdr = [
+            ff, "-y", "-hide_banner", "-loglevel", "error",
+            "-f", "lavfi", "-i", "color=c=0x5090D0:s=640x360:r=30:d=3.0",
+            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=3.0",
+            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "18", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", "192k", "-shortest", str(sdr_clip),
+        ]
+        subprocess.run(cmd_sdr, check=True, **subprocess_no_window_kwargs())
+        meta_s = VideoReader.probe(sdr_clip)
+        sn = 90
+        tr_s = TrackResult(
+            video_meta=meta_s,
+            config=TrackerConfig(),
+            frames=[
+                TrackFrame(
+                    frame_index=i, pts=i / 30.0,
+                    raw_center=(320.0, 180.0), smoothed_center=(320.0, 180.0),
+                    bbox=(220.0, 40.0, 420.0, 320.0), confidence=0.95,
+                    face_similarity=0.8, body_similarity=0.8, state="locked_face",
+                )
+                for i in range(sn)
+            ],
+            warnings=[],
+        )
+        tp_s = TransformParams(output_width=360, output_height=640, zoom=1.0)
+        lift_grade = ColorGradeParams(blacks=80.0, shadows=60.0)
+        wm_white = WatermarkConfig(
+            enabled=True, mode="text", text="FADE TEST",
+            text_color=(255, 255, 255), opacity=1.0,
+            position="custom", custom_x=0.5, custom_y=0.5, font_size_ratio=0.06,
+        )
+
+        def _assert_black_ends_and_audio_fade(out_p: Path, label: str) -> None:
+            with VideoReader(out_p, hdr_tonemap=False) as vr_c:
+                frames_c = [f.bgr for f in vr_c.iter_frames(proxy_max_dim=None) if f.bgr is not None]
+            assert len(frames_c) >= 15, f"{label}: too few frames ({len(frames_c)})"
+            first_max = int(frames_c[0].max())
+            last_max = int(frames_c[-1].max())
+            mid_mean = float(frames_c[len(frames_c) // 2].mean())
+            assert first_max <= 3 and last_max <= 3, (
+                f"{label}: first/last frame (incl. watermark) must be pure black, got first_max={first_max}, last_max={last_max}"
+            )
+            assert mid_mean >= 60.0, f"{label}: mid frame unexpectedly dark ({mid_mean:.1f})"
+            dur_c = VideoReader.probe(out_p).duration
+            rms_head = _extract_audio_rms(out_p, 0.0, 0.12)
+            rms_mid = _extract_audio_rms(out_p, max(0.3, dur_c * 0.45), 0.20)
+            rms_tail = _extract_audio_rms(out_p, max(0.0, dur_c - 0.12), 0.12)
+            assert rms_mid > 0.05, f"{label}: mid audio RMS too quiet ({rms_mid:.4f})"
+            assert rms_head < rms_mid * 0.40 and rms_tail < rms_mid * 0.40, (
+                f"{label}: audio did not fade cleanly (head={rms_head:.4f}, mid={rms_mid:.4f}, tail={rms_tail:.4f})"
+            )
+
+        # 5a) Single unedited with Intro/Outro OFF preserves -c:a copy
+        out_copy = tdp / "single_copy.mp4"
+        res_copy = exporter.export(
+            source_video=sdr_clip, output_path=out_copy, track_result=tr_s,
+            transform_params=tp_s, grade_params=ColorGradeParams(),
+            watermark_cfg=WatermarkConfig(enabled=False),
+            export_config=ExportConfig(
+                codec=ExportCodec.H264_8BIT,
+                use_gpu_pipeline=False,
+                use_gpu_grade=False,
+                copy_audio=True,
+                verbose=False,
+            ),
+        )
+        assert res_copy.audio_mode_used == "copy", f"Single unedited no-fade must preserve copy, got {res_copy.audio_mode_used}"
+
+        # 5b) Single segment with Intro/Outro ON (GPU if CUDA, plus CPU)
+        plan_single_fade = SegmentPlan.full_video(3.0)
+        plan_single_fade.set_master_fade(True, 0.5, True, 0.5)
+        out_sf = tdp / "single_fade.mp4"
+        exporter.export_segments_merged(
+            source_video=sdr_clip, output_path=out_sf, track_result=tr_s,
+            transform_params=tp_s, segment_plan=plan_single_fade,
+            grade_params=lift_grade, watermark_cfg=wm_white,
+            export_config=ExportConfig(
+                codec=ExportCodec.H264_8BIT,
+                use_gpu_pipeline=safe_cuda_available()[0],
+                use_gpu_grade=safe_cuda_available()[0],
+                copy_audio=True,
+                verbose=False,
+            ),
+        )
+        _assert_black_ends_and_audio_fade(out_sf, "Single+Fade")
+
+        # 5c) Multi-segment Merge + Cross Dissolve + Intro/Outro
+        plan_merge = SegmentPlan(
+            duration_sec=3.0,
+            segments=[
+                VideoSegment("s1", 0.0, 1.35, True, "part1"),
+                VideoSegment("s2", 1.35, 1.65, False, "cut"),
+                VideoSegment("s3", 1.65, 3.0, True, "part2"),
+            ],
+            transition_type=TransitionType.CROSS_DISSOLVE,
+            transition_duration_sec=0.30,
+            export_mode=ExportMode.MERGE,
+            intro_fade_enabled=True, intro_fade_sec=0.40,
+            outro_fade_enabled=True, outro_fade_sec=0.40,
+        )
+        out_mg = tdp / "merge_fade.mp4"
+        exporter.export_segments_merged(
+            source_video=sdr_clip, output_path=out_mg, track_result=tr_s,
+            transform_params=tp_s, segment_plan=plan_merge,
+            grade_params=lift_grade, watermark_cfg=wm_white,
+            export_config=ExportConfig(
+                codec=ExportCodec.H264_8BIT,
+                use_gpu_pipeline=safe_cuda_available()[0],
+                use_gpu_grade=safe_cuda_available()[0],
+                copy_audio=True,
+                verbose=False,
+            ),
+        )
+        _assert_black_ends_and_audio_fade(out_mg, "Merge+CrossDissolve+Fade")
+
+        # 5d) Batch Split + Independent Intro/Outro per clip
+        plan_batch = SegmentPlan(
+            duration_sec=3.0,
+            segments=[
+                VideoSegment("b1", 0.0, 1.3, True, "clipA"),
+                VideoSegment("b2", 1.3, 1.7, False, "skip"),
+                VideoSegment("b3", 1.7, 3.0, True, "clipB"),
+            ],
+            export_mode=ExportMode.BATCH_SPLIT,
+            intro_fade_enabled=True, intro_fade_sec=0.35,
+            outro_fade_enabled=True, outro_fade_sec=0.35,
+        )
+        batch_dir = tdp / "batch_fade"
+        batch_res = exporter.export_segments_batch(
+            source_video=sdr_clip, output_dir=batch_dir, track_result=tr_s,
+            transform_params=tp_s, segment_plan=plan_batch,
+            grade_params=lift_grade, watermark_cfg=wm_white,
+            export_config=ExportConfig(
+                codec=ExportCodec.H264_8BIT,
+                use_gpu_pipeline=False,
+                use_gpu_grade=False,
+                copy_audio=True,
+                verbose=False,
+            ),
+        )
+        assert batch_res.total_segments == 2
+        for bi, b_item in enumerate(batch_res.results):
+            _assert_black_ends_and_audio_fade(Path(b_item.output_path), f"BatchSplit[{bi}]")
+
+        # ------------------------------------------------------------------
+        # 6) Scrubber Background Warmup + Preemption & Audio Fade Gain API
+        # ------------------------------------------------------------------
+        warmed_ids: list[int] = []
+        warm_ev = threading.Event()
+        user_ev = threading.Event()
+
+        def _on_w_frame(_gen: int, fidx: int, _pts: float, _bgr: np.ndarray, _hi: bool) -> None:
+            warmed_ids.append(fidx)
+            if len(warmed_ids) >= 6:
+                warm_ev.set()
+            if fidx == 60:
+                user_ev.set()
+
+        sc_w = AsyncFrameScrubber(on_frame_ready=_on_w_frame)
+        try:
+            sc_w.configure(str(sdr_clip), precomputed_meta=meta_s, hdr_tonemap=False)
+            sc_w.warmup(6)
+            assert warm_ev.wait(timeout=4.0), f"Warmup did not decode 6 frames (got {warmed_ids})"
+            assert sc_w.warmup_decode_count >= 6
+
+            # Preemption: enqueue warmup then immediately issue user scrub request(60)
+            sc_w.warmup([(i, i / 30.0) for i in range(10, 26)])
+            sc_w.request(60, 60 / 30.0)
+            assert user_ev.wait(timeout=3.0), "User scrub request must preempt warmup queue promptly"
+        finally:
+            sc_w.close()
+
+        # PreviewAudioPlayer.set_fade_gain() unit check
+        ap = PreviewAudioPlayer()
+        ap.set_volume(0.8)
+        ap.set_fade_gain(0.5)
+        assert abs(ap.fade_gain - 0.5) < 1e-6 and abs(ap.effective_volume - 0.4) < 1e-6
+        ap.set_muted(True)
+        assert ap.effective_volume == 0.0
+        ap.set_muted(False)
+        ap.stop()
+        assert abs(ap.fade_gain - 1.0) < 1e-6 and abs(ap.effective_volume - 0.8) < 1e-6
+
+        # ------------------------------------------------------------------
+        # 7) Headless MainWindow UI Integration: Warmup, Async Play (<50ms),
+        #    Proxy Ready No-Interrupt, HDR Badge Toggle + Undo, QSettings Auto Proxy
+        # ------------------------------------------------------------------
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtCore import QSettings
+        from PySide6.QtWidgets import QApplication
+        from ui.i18n import tr
+        from ui.main_window import MainWindow, load_auto_proxy_setting, save_auto_proxy_setting
+
+        app = QApplication.instance() or QApplication([])
+
+        # Isolated QSettings persistence check (never modifies user registry)
+        tmp_ini = tdp / "test_settings.ini"
+        st_iso = QSettings(str(tmp_ini), QSettings.Format.IniFormat)
+        assert load_auto_proxy_setting(st_iso) is True, "Auto Proxy must default to True"
+        save_auto_proxy_setting(False, st_iso)
+        assert load_auto_proxy_setting(st_iso) is False
+        save_auto_proxy_setting(True, st_iso)
+        assert load_auto_proxy_setting(st_iso) is True
+
+        win = MainWindow(suppress_tutorial=True, suppress_model_setup=True)
+        try:
+            # Load ordinary SDR clip -> HDR badge hidden, warmup fills PTS & cache
+            win.load_video(str(sdr_clip))
+            assert win.preview.btn_hdr_sdr.isHidden(), "HDR->SDR badge must stay hidden on SDR video"
+            t_wait0 = time.perf_counter()
+            while (time.perf_counter() - t_wait0) < 4.0:
+                app.processEvents()
+                if win._demuxed_pts_table and len(win._frame_cache) >= 5:
+                    break
+                time.sleep(0.01)
+            assert win._demuxed_pts_table and len(win._demuxed_pts_table) >= 60, (
+                "VideoWarmupWorker must pre-demux PTS table in background"
+            )
+            assert len(win._frame_cache) >= 5, f"AsyncFrameScrubber.warmup must prefill cache (got {len(win._frame_cache)})"
+
+            # Enable Intro Fade so we verify audio fade gain during async playback & reset on stop
+            win.inspector.chk_intro_fade.setChecked(True)
+            win.inspector.spin_intro_fade.setValue(0.5)
+
+            # Non-blocking async playback start (<50ms UI main-thread return!)
+            t_play0 = time.perf_counter()
+            win._start_playback()
+            start_call_ms = (time.perf_counter() - t_play0) * 1000.0
+            assert start_call_ms < 50.0, f"_start_playback() blocked UI thread for {start_call_ms:.1f}ms (>=50ms)"
+            assert win._is_starting_playback is True and win.timeline.btn_play.text() == tr("timeline.play_loading")
+
+            # Wait for PlaybackStartWorker to finish and hand off to Qt main thread
+            t_rdy0 = time.perf_counter()
+            while (time.perf_counter() - t_rdy0) < 4.0:
+                app.processEvents()
+                if win._is_playing:
+                    break
+                time.sleep(0.01)
+            assert win._is_playing is True and win._play_stream is not None
+            assert win._audio_player.fade_gain < 0.2, (
+                f"Starting at t=0 with Intro Fade ON should initialize low audio fade_gain, got {win._audio_player.fade_gain}"
+            )
+
+            # Background proxy finishing while playing must NOT interrupt active _play_stream
+            stream_before = win._play_stream
+            fake_prx = tdp / "proxy_pq.mp4"
+            win._on_proxy_ready(str(fake_prx))
+            assert win._is_playing is True and win._play_stream is stream_before, (
+                "Proxy completion during playback must not stop or restart active stream"
+            )
+
+            # Pause resets audio fade_gain immediately to 1.0
+            win._stop_playback()
+            assert not win._is_playing and abs(win._audio_player.fade_gain - 1.0) < 1e-6
+
+            # Race protection: rapid start -> immediate cancel leaves no active stream
+            win._start_playback()
+            win._stop_playback()
+            t_race0 = time.perf_counter()
+            while (time.perf_counter() - t_race0) < 0.6:
+                app.processEvents()
+                time.sleep(0.01)
+            assert not win._is_playing and win._play_stream is None
+
+            # Load PQ HDR clip -> HDR->SDR badge auto-shown, toggleable, synced to Export & Undo
+            win.load_video(str(pq_clip))
+            assert not win.preview.btn_hdr_sdr.isHidden(), "HDR->SDR badge must auto-show on PQ HDR clip"
+            assert win.preview.btn_hdr_sdr.isChecked() is True
+            assert win.inspector.get_export_config().hdr_to_sdr is True
+            win.preview.btn_hdr_sdr.setChecked(False)
+            app.processEvents()
+            assert win.inspector.get_export_config().hdr_to_sdr is False
+            assert win.undo() is True
+            app.processEvents()
+            assert win.preview.btn_hdr_sdr.isChecked() is True
+            assert win.inspector.get_export_config().hdr_to_sdr is True
+
+            # ------------------------------------------------------------------
+            # 8) Segment Delete + Undo/Redo + Transition Auto-Disable +
+            #    Strict Keep-Range 12-Keyframe Sampling & Single-Tile Refresh
+            # ------------------------------------------------------------------
+            from core.sampler import extract_keyframes, resample_single_keyframe
+            from core.segments import clamp_timestamp_to_owning_range
+            import ui.main_window as _mw_mod
+
+            class _StubDet:
+                def detect(self, _frame, **_kw):
+                    return []
+
+            # 8a) Pure-Python SegmentPlan delete & non-contiguous bounds checks
+            p_del = SegmentPlan(
+                duration_sec=10.0,
+                segments=[
+                    VideoSegment("a", 0.0, 3.0, True, "p1"),
+                    VideoSegment("b", 3.0, 6.0, False, "cut"),
+                    VideoSegment("c", 6.0, 10.0, True, "p2"),
+                ],
+            )
+            assert p_del.can_delete_segment("b") is True
+            assert p_del.delete_segment("b") is True
+            assert [s.seg_id for s in p_del.segments] == ["a", "c"]
+            assert p_del.find_segment_index_at(4.5, strict=True) == -1
+            # Expanding 'c' start into deleted gap [3.0, 6.0] is allowed down to 3.0
+            lo_c, _hi_c = p_del.segment_bound_limits("c", "start")
+            assert abs(lo_c - 3.0) < 1e-4, f"Expected lo=3.0 into deleted gap, got {lo_c}"
+            assert p_del.adjust_segment_bounds("c", new_start=4.0) is True
+            assert abs(p_del.segments[1].start_sec - 4.0) < 1e-4 and len(p_del.segments) == 2
+            # Deleting 'c' leaves only 1 segment 'a', which must refuse further deletion
+            assert p_del.delete_segment("c") is True
+            assert len(p_del.segments) == 1 and p_del.can_delete_segment("a") is False
+            assert p_del.delete_segment("a") is False
+            # Protecting sole enabled segment when disabled segments exist
+            p_guard = SegmentPlan(
+                duration_sec=10.0,
+                segments=[
+                    VideoSegment("d1", 0.0, 4.0, False, ""),
+                    VideoSegment("e1", 4.0, 8.0, True, ""),
+                ],
+            )
+            assert p_guard.can_delete_segment("e1") is False
+            assert p_guard.delete_segment("e1") is False
+            assert p_guard.can_delete_segment("d1") is True
+
+            # 8b) Strict 12-keyframe extraction & single-tile refresh inside owning keep segment
+            stub_det = _StubDet()
+            single_keep = [(0.80, 2.20)]
+            _m1, kfs_single = extract_keyframes(
+                sdr_clip, num_samples=12, detector=stub_det, keep_ranges=single_keep, hdr_tonemap=False
+            )
+            assert len(kfs_single) == 12, f"Expected 12 keyframes, got {len(kfs_single)}"
+            for kf in kfs_single:
+                assert 0.80 - 1e-3 <= kf.timestamp <= 2.20 + 1e-3, (
+                    f"Single-keep keyframe leaked outside [0.80, 2.20]: {kf.timestamp:.3f}s"
+                )
+
+            multi_keep = [(0.20, 1.00), (2.00, 2.80)]
+            _m2, kfs_multi = extract_keyframes(
+                sdr_clip, num_samples=12, detector=stub_det, keep_ranges=multi_keep, hdr_tonemap=False
+            )
+            assert len(kfs_multi) == 12
+            in_seg1 = sum(1 for kf in kfs_multi if 0.20 - 1e-3 <= kf.timestamp <= 1.00 + 1e-3)
+            in_seg2 = sum(1 for kf in kfs_multi if 2.00 - 1e-3 <= kf.timestamp <= 2.80 + 1e-3)
+            assert in_seg1 + in_seg2 == 12 and in_seg1 >= 4 and in_seg2 >= 4, (
+                f"Multi-keep keyframes leaked or unbalanced: seg1={in_seg1}, seg2={in_seg2}, "
+                f"ts={[round(k.timestamp, 3) for k in kfs_multi]}"
+            )
+            # Single-tile refresh anchored in seg1 (0.90s) with +3.0s offset must stay in seg1 [0.20, 1.00]
+            clamped_own = clamp_timestamp_to_owning_range(0.90, 3.90, multi_keep)
+            assert 0.20 <= clamped_own <= 1.00, f"Owning clamp jumped across gap: {clamped_own}"
+            kf_ref = resample_single_keyframe(
+                sdr_clip,
+                sample_index=0,
+                target_timestamp=3.90,
+                detector=stub_det,
+                keep_ranges=multi_keep,
+                anchor_timestamp=0.90,
+                hdr_tonemap=False,
+            )
+            assert kf_ref is not None and 0.20 - 1e-3 <= kf_ref.timestamp <= 1.00 + 1e-3, (
+                f"Single-tile refresh leaked out of owning segment [0.20, 1.00]: {kf_ref.timestamp if kf_ref else None}"
+            )
+
+            # 8c) Headless MainWindow delete button, transition disable, Undo/Redo, Reset & Top-Bar Pick Target
+            win.load_video(str(sdr_clip))
+            app.processEvents()
+            assert win.segment_plan is not None
+            # Initially 1 segment -> delete button must be disabled
+            assert len(win.inspector._trim_rows) == 1
+            assert win.inspector._trim_rows[0]["btn_del"].isEnabled() is False
+
+            # Split into 3 enabled segments -> transitions enabled, delete buttons enabled
+            assert win.segment_plan.split_at(1.0) is True
+            win._apply_trim_mutation(True, "test_split1")
+            assert win.segment_plan.split_at(2.0) is True
+            win._apply_trim_mutation(True, "test_split2")
+            app.processEvents()
+            assert len(win.segment_plan.segments) == 3
+            assert win.inspector.combo_transition.isEnabled() is True
+            assert all(r["btn_del"].isEnabled() for r in win.inspector._trim_rows)
+
+            # Delete middle & last segment via UI signal -> 1 segment left
+            mid_id = win.segment_plan.segments[1].seg_id
+            last_id = win.segment_plan.segments[2].seg_id
+            win.inspector.segment_delete_requested.emit(mid_id)
+            app.processEvents()
+            assert len(win.segment_plan.segments) == 2
+            win.inspector.segment_delete_requested.emit(last_id)
+            app.processEvents()
+            assert len(win.segment_plan.segments) == 1
+            assert win.inspector._trim_rows[0]["btn_del"].isEnabled() is False, "Last segment delete button must disable"
+            assert win.inspector.combo_transition.isEnabled() is False, "Transition must grey out when 1 segment remains"
+            assert win.inspector.chk_intro_fade.isEnabled() is True and win.inspector.chk_outro_fade.isEnabled() is True
+
+            # Top-Bar Pick Target click (emits clicked(False)) must still pass active keep_ranges [(0.0, 1.0)]
+            captured_keep: list[object] = []
+
+            class _FakePicker:
+                class DialogCode:
+                    Accepted = 1
+
+                def __init__(self, **kwargs) -> None:
+                    captured_keep.append(kwargs.get("keep_ranges"))
+                    self.keyframes = []
+                    self.detector = kwargs.get("detector")
+                    self.reid_extractor = None
+                    self.face_extractor = None
+                    self.track_result = None
+                    self.identity_bank = None
+
+                def active_keep_ranges(self):
+                    return captured_keep[-1]
+
+                def exec(self) -> int:
+                    return 0
+
+            orig_picker_cls = _mw_mod.TargetPickerDialog
+            _mw_mod.TargetPickerDialog = _FakePicker  # type: ignore[assignment]
+            try:
+                win.btn_pick_target.click()
+                app.processEvents()
+            finally:
+                _mw_mod.TargetPickerDialog = orig_picker_cls  # type: ignore[assignment]
+            assert len(captured_keep) == 1 and captured_keep[0] is not None, (
+                f"Top Bar btn_pick_target dropped keep_ranges: {captured_keep}"
+            )
+            kr0 = captured_keep[0]
+            assert len(kr0) == 1 and abs(kr0[0][0] - 0.0) < 0.05 and abs(kr0[0][1] - 1.0) < 0.05, (
+                f"Unexpected keep_ranges from Top Bar Pick Target: {kr0}"
+            )
+
+            # Ctrl+Z Undo restores deleted segments; Redo re-deletes; Reset restores full video
+            assert win.undo() is True
+            app.processEvents()
+            assert len(win.segment_plan.segments) == 2 and win.inspector.combo_transition.isEnabled() is True
+            assert win.redo() is True
+            app.processEvents()
+            assert len(win.segment_plan.segments) == 1 and win.inspector.combo_transition.isEnabled() is False
+            win._on_segment_reset_requested()
+            app.processEvents()
+            assert win.segment_plan.is_full_single_segment() is True
+
+            # ------------------------------------------------------------------
+            # 9. HDR VRAM Scale / Clock-Aware Drop, Segmented Proxy, Edge Audition & Audio Scrubbing
+            # ------------------------------------------------------------------
+            print("    [9/9] Verifying HDR VRAM scale, clock-aware drop, range proxy, edge audition & audio scrub...", flush=True)
+            from PySide6.QtCore import QSettings as _QSettings
+            from core.preview_player import (
+                AudioScrubPlayer,
+                PreviewVideoStream,
+                ProxyCoverageMap,
+                compute_proxy_target_ranges,
+                generate_segmented_preview_proxy,
+            )
+            from core.waveform import (
+                DEFAULT_SCRUB_SAMPLE_RATE,
+                MAX_SCRUB_AUDIO_BYTES,
+                choose_scrub_sample_rate,
+                extract_audio_waveform,
+                slice_scrub_audio_chunk,
+            )
+            from ui.main_window import load_audio_scrub_setting, save_audio_scrub_setting
+
+            # 9a) HDR VRAM scale ladder & 0.8s hybrid seek command + clock-aware producer drop
+            if safe_cuda_available()[0]:
+                pq_meta_9 = VideoReader.probe(pq_clip)
+                hdr_stream = PreviewVideoStream(
+                    path=str(pq_clip),
+                    meta=pq_meta_9,
+                    start_time=2.2,
+                    proxy_max_dim=960,
+                    hdr_tonemap=True,
+                )
+                hdr_modes = hdr_stream._candidate_modes()
+                assert hdr_modes[0] == "hdr_cuda_scale_bgr48", f"Expected VRAM scale first: {hdr_modes}"
+                cmd_vram = hdr_stream._build_ffmpeg_cmd(ff, "hdr_cuda_scale_bgr48")
+                cmd_str = " ".join(cmd_vram)
+                assert "scale_cuda=" in cmd_str and "format=p010le,hwdownload,format=p010le" in cmd_str
+                assert "0.800000" in cmd_vram
+
+            # 9b) Synthesize 10s A/V clip for segmented proxy & audio scrubbing tests
+            import subprocess as _sp
+
+            av10_clip = tdp / "av_10s.mp4"
+            _sp.run(
+                [
+                    ff, "-y", "-hide_banner", "-loglevel", "error",
+                    "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=30:duration=10",
+                    "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=10",
+                    "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+                    "-c:a", "aac", "-b:a", "128k",
+                    str(av10_clip),
+                ],
+                check=True,
+                **subprocess_no_window_kwargs(),
+            )
+            av10_meta = VideoReader.probe(av10_clip)
+
+            # Clock-aware producer drop check: push master_pts well ahead and confirm stream drops stale frames
+            drop_stream = PreviewVideoStream(
+                path=str(av10_clip),
+                meta=av10_meta,
+                start_time=0.0,
+                proxy_max_dim=320,
+                hdr_tonemap=False,
+                use_hw_decode=False,
+            )
+            drop_stream.update_master_pts(4.0)
+            assert drop_stream.start() is True
+            try:
+                t_wait = time.perf_counter()
+                while drop_stream.producer_dropped_count == 0 and (time.perf_counter() - t_wait) < 2.0:
+                    time.sleep(0.02)
+                assert drop_stream.producer_dropped_count > 0, "Expected clock-aware producer frame drops"
+            finally:
+                drop_stream.close()
+
+            # Compute buffered kept-segment ranges (+/-2.5s pad) & full-coverage bypass
+            plan_cut = SegmentPlan(
+                duration_sec=10.0,
+                segments=[VideoSegment("seg_1", 4.0, 6.0, enabled=True)],
+            )
+            r_buf = compute_proxy_target_ranges(plan_cut, 10.0, pad_sec=2.5)
+            assert r_buf == [(1.5, 8.5)], f"Unexpected buffered proxy range: {r_buf}"
+            plan_wide = SegmentPlan(
+                duration_sec=10.0,
+                segments=[VideoSegment("seg_1", 1.0, 9.5, enabled=True)],
+            )
+            assert compute_proxy_target_ranges(plan_wide, 10.0, pad_sec=2.5) is None
+
+            # Real segmented proxy generation & ProxyCoverageMap PTS resolution
+            pmap = generate_segmented_preview_proxy(
+                source_path=av10_clip,
+                meta=av10_meta,
+                target_ranges=[(4.0, 6.0)],
+                proxy_max_dim=320,
+                prefer_nvenc=False,
+                hdr_tonemap=False,
+                low_priority=True,
+            )
+            try:
+                assert not pmap.is_full and len(pmap.spans) == 1
+                sp_hit = pmap.resolve(5.0)
+                assert sp_hit is not None and abs(sp_hit.src_start - 4.0) < 1e-3
+                assert pmap.resolve(1.0) is None
+                prx_meta = VideoReader.probe(sp_hit.proxy_path)
+                assert 1.7 <= prx_meta.duration <= 2.3, f"Unexpected segmented proxy dur: {prx_meta.duration}"
+            finally:
+                pmap.cleanup()
+                assert not pmap
+
+            # 9c) In-memory scrub PCM cache, 64MB cap, 5ms raised-cosine envelope & AudioScrubPlayer
+            wf_scrub = extract_audio_waveform(
+                av10_clip,
+                duration_sec=10.0,
+                sample_rate=DEFAULT_SCRUB_SAMPLE_RATE,
+                retain_scrub_pcm=True,
+            )
+            assert wf_scrub is not None and wf_scrub.num_bins == 3000
+            assert wf_scrub.has_scrub_audio and wf_scrub.scrub_sample_rate == DEFAULT_SCRUB_SAMPLE_RATE
+            assert wf_scrub.scrub_pcm_i16 is not None and wf_scrub.scrub_pcm_i16.nbytes <= MAX_SCRUB_AUDIO_BYTES
+
+            # Long-clip RAM safety: 1-hour clip drops sample rate so total stays <= 64MB
+            sr_long = choose_scrub_sample_rate(3600.0)
+            assert 8000 <= sr_long < DEFAULT_SCRUB_SAMPLE_RATE
+            assert int(sr_long * 2 * 3600.0) <= MAX_SCRUB_AUDIO_BYTES
+
+            chunk_start = slice_scrub_audio_chunk(
+                wf_scrub.scrub_pcm_i16, wf_scrub.scrub_sample_rate, 3.0, duration_ms=120.0, fade_ms=5.0, anchor="start"
+            )
+            chunk_end = slice_scrub_audio_chunk(
+                wf_scrub.scrub_pcm_i16, wf_scrub.scrub_sample_rate, 6.0, duration_ms=120.0, fade_ms=5.0, anchor="end"
+            )
+            assert len(chunk_start) > 1000 and len(chunk_end) > 1000
+            arr_s = np.frombuffer(chunk_start, dtype="<i2")
+            arr_e = np.frombuffer(chunk_end, dtype="<i2")
+            assert int(arr_s[0]) == 0 and int(arr_s[-1]) == 0, "Start scrub chunk must fade cleanly to zero"
+            assert int(arr_e[0]) == 0 and int(arr_e[-1]) == 0, "End scrub chunk must fade cleanly to zero"
+            assert int(np.abs(arr_s).max()) > 500 and int(np.abs(arr_e).max()) > 500
+            assert slice_scrub_audio_chunk(
+                wf_scrub.scrub_pcm_i16, wf_scrub.scrub_sample_rate, 3.0, volume=0.0
+            ) == b""
+
+            sp_player = AudioScrubPlayer()
+            sp_player.set_waveform(wf_scrub)
+            assert sp_player.play_snippet(2.0, duration_ms=100.0, throttle_ms=80.0, anchor="start") is True
+            assert sp_player.play_snippet(2.1, duration_ms=100.0, throttle_ms=80.0, anchor="start") is False  # throttled
+            sp_player.set_muted(True)
+            assert sp_player.play_snippet(2.2, duration_ms=100.0, throttle_ms=0.0, anchor="start") is False
+            sp_player.set_muted(False)
+            sp_player.set_enabled(False)
+            assert sp_player.play_snippet(2.2, duration_ms=100.0, throttle_ms=0.0, anchor="start") is False
+            sp_player.stop()
+
+            # QSettings persistence for audio scrub toggle
+            qs_scrub = _QSettings(str(tdp / "audio_scrub_test.ini"), _QSettings.Format.IniFormat)
+            assert load_audio_scrub_setting(qs_scrub) is True
+            save_audio_scrub_setting(False, qs_scrub)
+            assert load_audio_scrub_setting(qs_scrub) is False
+            save_audio_scrub_setting(True, qs_scrub)
+            assert load_audio_scrub_setting(qs_scrub) is True
+
+            # 9d) Headless MainWindow: Live Scrub + directional 120ms scrub audio + Head/Tail 2.5s audition
+            win.load_video(str(av10_clip))
+            app.processEvents()
+            win._audio_scrub_player.set_waveform(wf_scrub)
+            win.segment_plan = SegmentPlan(
+                duration_sec=10.0,
+                segments=[VideoSegment("seg_1", 3.0, 7.0, enabled=True)],
+                outro_fade_enabled=True,
+                outro_fade_sec=1.0,
+            )
+            win._sync_segment_ui()
+            app.processEvents()
+            assert len(win.inspector._trim_rows) == 1
+            row0 = win.inspector._trim_rows[0]
+            assert "btn_s_prev" in row0 and "btn_e_prev" in row0
+
+            # Nudge Start +0.1s -> Live Scrub jumps to 3.1s & triggers 120ms 'start' audio snippet
+            win._audio_scrub_player._last_trigger_ts = 0.0
+            win.inspector._emit_segment_nudge("seg_1", "start", +0.10)
+            app.processEvents()
+            assert abs(win._pts_for_frame(win._current_frame_idx) - 3.10) < 0.08
+            info_s = win._audio_scrub_player.last_snippet_info
+            assert info_s is not None and info_s[2] == "start" and abs(info_s[1] - 120.0) < 1e-3
+
+            # Nudge End -0.1s -> Live Scrub jumps to 6.9s & triggers 120ms 'end' audio snippet
+            win._audio_scrub_player._last_trigger_ts = 0.0
+            win.inspector._emit_segment_nudge("seg_1", "end", -0.10)
+            app.processEvents()
+            assert abs(win._pts_for_frame(win._current_frame_idx) - 6.90) < 0.08
+            info_e = win._audio_scrub_player.last_snippet_info
+            assert info_e is not None and info_e[2] == "end" and abs(info_e[1] - 120.0) < 1e-3
+
+            # One-click Head (2.5s) & Tail (2.5s to end with Outro fade) audition
+            win.inspector.segment_preview_edge_requested.emit("seg_1", "head")
+            app.processEvents()
+            assert win._preview_stop_pts is not None and abs(win._preview_stop_pts - (3.10 + 2.5)) < 0.05
+            win._stop_playback()
+            assert win._preview_stop_pts is None
+
+            win.inspector.segment_preview_edge_requested.emit("seg_1", "tail")
+            app.processEvents()
+            assert win._preview_stop_pts is not None and abs(win._preview_stop_pts - 6.90) < 0.05
+            assert abs(win._pts_for_frame(win._current_frame_idx) - (6.90 - 2.5)) < 0.08
+            win._stop_playback()
+            assert win._preview_stop_pts is None
+
+            # Toolbar Audio Scrub toggle sync
+            win.preview.set_audio_scrub_enabled(False, emit=True)
+            app.processEvents()
+            assert win._audio_scrub_enabled is False and win._audio_scrub_player.is_enabled is False
+            win.preview.set_audio_scrub_enabled(True, emit=True)
+            app.processEvents()
+            assert win._audio_scrub_enabled is True and win._audio_scrub_player.is_enabled is True
+        finally:
+            win.close()
+            app.processEvents()
+        assert not win._scrubber_async.is_alive
+        assert len(win._orphan_playback_workers) == 0
+
+    print(
+        f"    OK [v3.3.0]: {pq_summary} | {hlg_summary} | "
+        f"master_fade(single/merge/batch+RMS)=OK | warmup=OK | async_play={start_call_ms:.1f}ms(<50ms) | "
+        f"auto_proxy_gates=OK | hdr_badge+undo=OK | seg_delete+keep_range_12kf=OK | "
+        f"hdr_vram_scale+drop+range_proxy+edge_audition+audio_scrub=OK.",
+        flush=True,
+    )
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="AutoFancam Studio Phase 1 Pipeline CLI")
     p.add_argument("--self-test", action="store_true", help="Run full automated self-test suite")
@@ -9837,6 +10836,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--test-v320",
         action="store_true",
         help="Run v3.2.0 tests (NVENC short-GOP proxy, async coalescing scrub + RAM LRU, Smart Converge Re-Lock, yellow/red warnings & Not Target Exclude)",
+    )
+    p.add_argument(
+        "--test-v330",
+        action="store_true",
+        help="Run v3.3.0 tests (HDR->SDR 4-path PQ/HLG parity, Intro/Outro master fade, background warmup, async playback <50ms & Auto Proxy)",
     )
     p.add_argument("--video", type=str, help="Input video path")
     p.add_argument("--output", type=str, help="Output video path")
@@ -9973,6 +10977,10 @@ def main() -> int:
     if args.test_v320:
         run_v320_tests()
         print("\nV3.2.0 SMOOTH EDITING, SMART-CONVERGE & EXCLUDE TESTS PASSED.")
+        return 0
+    if args.test_v330:
+        run_v330_tests()
+        print("\nV3.3.0 HDR->SDR, MASTER FADE, ZERO-FREEZE & AUTO PROXY TESTS PASSED.")
         return 0
     if args.self_test:
         return run_self_test()

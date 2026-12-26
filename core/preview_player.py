@@ -13,21 +13,24 @@ import subprocess
 import sys
 import threading
 import time
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable, Sequence
 
 import numpy as np
 
-from .env_check import find_ffmpeg
-from .paths import get_preview_proxy_dir, subprocess_no_window_kwargs
+from .env_check import find_ffmpeg, probe_opencl_tonemap_device
+from .hdr_tonemap import build_ffmpeg_hdr_tonemap_vf, tonemap_bgr_numpy
+from .paths import get_preview_proxy_dir, safe_cuda_available, subprocess_no_window_kwargs
 from .video_io import VideoFrameData, VideoMetadata, VideoReader, compute_proxy_size
+from .waveform import AudioWaveformData, slice_scrub_audio_chunk
 
 logger = logging.getLogger("autofancam.preview")
 
-# Bounded LRU cache of the fastest working decode backend per (path, proxy_w, proxy_h)
+# Bounded LRU cache of the fastest working decode backend per (path, proxy_w, proxy_h, hdr_tm)
 # so resume/replay skips re-probing (e.g. 10-bit HEVC unsupported by scale_cuda).
 _MAX_DECODE_MODE_CACHE = 32
-_WORKING_DECODE_MODE: collections.OrderedDict[tuple[str, int, int], str] = collections.OrderedDict()
+_WORKING_DECODE_MODE: collections.OrderedDict[tuple[str, int, int, bool], str] = collections.OrderedDict()
 _MODE_CACHE_LOCK = threading.Lock()
 
 
@@ -37,8 +40,10 @@ def clear_decode_mode_cache() -> None:
         _WORKING_DECODE_MODE.clear()
 
 
-def get_cached_decode_mode(path: str, pw: int, ph: int) -> str | None:
-    key = (str(path), int(pw), int(ph))
+def get_cached_decode_mode(
+    path: str, pw: int, ph: int, hdr_tonemap: bool = False
+) -> str | None:
+    key = (str(path), int(pw), int(ph), bool(hdr_tonemap))
     with _MODE_CACHE_LOCK:
         val = _WORKING_DECODE_MODE.get(key)
         if val is not None:
@@ -46,8 +51,10 @@ def get_cached_decode_mode(path: str, pw: int, ph: int) -> str | None:
         return val
 
 
-def _set_cached_decode_mode(path: str, pw: int, ph: int, mode: str) -> None:
-    key = (str(path), int(pw), int(ph))
+def _set_cached_decode_mode(
+    path: str, pw: int, ph: int, mode: str, hdr_tonemap: bool = False
+) -> None:
+    key = (str(path), int(pw), int(ph), bool(hdr_tonemap))
     with _MODE_CACHE_LOCK:
         _WORKING_DECODE_MODE[key] = mode
         _WORKING_DECODE_MODE.move_to_end(key)
@@ -200,6 +207,58 @@ def _terminate_proc(proc: subprocess.Popen[bytes] | None, wait_timeout: float = 
                 pass
 
 
+def _async_reap_proc(
+    proc: subprocess.Popen[bytes] | None,
+    threads: Sequence[threading.Thread | None] = (),
+    wait_timeout: float = 0.5,
+    on_done: Callable[[], None] | None = None,
+) -> None:
+    """Signal FFmpeg to stop immediately without blocking UI, reaping process & threads on a daemon thread."""
+    if proc is not None:
+        if proc.stdout is not None:
+            try:
+                proc.stdout.close()
+            except Exception:
+                pass
+        if proc.poll() is None:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+
+    alive_threads = [t for t in threads if t is not None and t.is_alive()]
+    if proc is None and not alive_threads:
+        if on_done is not None:
+            try:
+                on_done()
+            except Exception:
+                pass
+        return
+
+    def _reaper() -> None:
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.wait(timeout=wait_timeout)
+            except Exception:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=0.5)
+                except Exception:
+                    pass
+        for t in alive_threads:
+            try:
+                t.join(timeout=1.5)
+            except Exception:
+                pass
+        if on_done is not None:
+            try:
+                on_done()
+            except Exception:
+                pass
+
+    threading.Thread(target=_reaper, daemon=True).start()
+
+
 def cleanup_preview_proxy(path: str | Path | None) -> None:
     """Safely delete a generated preview proxy file if it exists."""
     if not path:
@@ -217,6 +276,247 @@ def _sanitize_proxy_stem(name: str) -> str:
     return (cleaned[:40] or "video")
 
 
+DEFAULT_PROXY_PAD_SEC: float = 2.5
+DEFAULT_PROXY_FULL_COVERAGE_RATIO: float = 0.80
+_BELOW_NORMAL_PRIORITY_CLASS: int = 0x00004000
+
+
+def _background_proc_kwargs() -> dict[str, Any]:
+    """Subprocess kwargs hiding console window and lowering CPU priority on Windows."""
+    kw = dict(subprocess_no_window_kwargs())
+    if sys.platform == "win32":
+        kw["creationflags"] = int(kw.get("creationflags", 0)) | _BELOW_NORMAL_PRIORITY_CLASS
+    return kw
+
+
+def _proxy_cpu_threads() -> int:
+    """Cap FFmpeg CPU filter/decode threads for background proxy generation so live playback stays smooth."""
+    return max(2, min(8, (os.cpu_count() or 4) // 2))
+
+
+@dataclass
+class ProxySpan:
+    """One generated 720p proxy file mapped cleanly back to source timeline PTS."""
+
+    src_start: float
+    src_end: float
+    proxy_path: str
+    is_full: bool = False
+    baked_sdr: bool = True
+
+    @property
+    def duration_sec(self) -> float:
+        return max(0.0, float(self.src_end) - float(self.src_start))
+
+
+class ProxyCoverageMap:
+    """Maps source timeline timestamps to full-video or segment-buffered 720p proxy files."""
+
+    def __init__(self, spans: Sequence[ProxySpan] = (), is_full: bool = False) -> None:
+        self.spans: list[ProxySpan] = sorted(
+            [s for s in spans if s.proxy_path], key=lambda s: (s.src_start, s.src_end)
+        )
+        self.is_full: bool = bool(is_full) or (
+            len(self.spans) == 1 and bool(self.spans[0].is_full)
+        )
+
+    @classmethod
+    def from_single_file(
+        cls,
+        proxy_path: str | Path,
+        duration_sec: float,
+        source_start_offset: float = 0.0,
+        baked_sdr: bool = True,
+    ) -> ProxyCoverageMap:
+        off = float(source_start_offset or 0.0)
+        end = max(off, off + max(0.0, float(duration_sec or 0.0)))
+        return cls(
+            spans=[
+                ProxySpan(
+                    src_start=off,
+                    src_end=end,
+                    proxy_path=str(proxy_path),
+                    is_full=True,
+                    baked_sdr=bool(baked_sdr),
+                )
+            ],
+            is_full=True,
+        )
+
+    def __bool__(self) -> bool:
+        return bool(self.spans)
+
+    @property
+    def primary_path(self) -> str | None:
+        return self.spans[0].proxy_path if self.spans else None
+
+    @property
+    def baked_sdr(self) -> bool:
+        return bool(self.spans[0].baked_sdr) if self.spans else True
+
+    def all_paths(self) -> list[str]:
+        seen: list[str] = []
+        for s in self.spans:
+            if s.proxy_path and s.proxy_path not in seen:
+                seen.append(s.proxy_path)
+        return seen
+
+    def resolve(self, pts: float, margin: float = 0.05) -> ProxySpan | None:
+        """Return the proxy span covering source timestamp pts, or None to fall back to source."""
+        if not self.spans:
+            return None
+        if self.is_full and len(self.spans) == 1:
+            sp = self.spans[0]
+            return sp if Path(sp.proxy_path).is_file() else None
+        t = float(pts)
+        m = max(0.0, float(margin))
+        for sp in self.spans:
+            if sp.src_start - m <= t <= sp.src_end + m:
+                if Path(sp.proxy_path).is_file():
+                    return sp
+        return None
+
+    def covers_ranges(
+        self,
+        ranges: Sequence[tuple[float, float]],
+        tol: float = 0.15,
+    ) -> bool:
+        """Return True if every requested (start, end) range is covered by existing proxy spans."""
+        if not self.spans:
+            return False
+        if self.is_full:
+            return any(Path(s.proxy_path).is_file() for s in self.spans)
+        for rs, re_t in ranges:
+            covered = False
+            for sp in self.spans:
+                if (
+                    sp.src_start <= float(rs) + tol
+                    and sp.src_end >= float(re_t) - tol
+                    and Path(sp.proxy_path).is_file()
+                ):
+                    covered = True
+                    break
+            if not covered:
+                return False
+        return True
+
+    def find_reusable_span(
+        self,
+        src_start: float,
+        src_end: float,
+        baked_sdr: bool,
+        tol: float = 0.10,
+    ) -> ProxySpan | None:
+        """Find an existing valid span matching/covering [src_start, src_end] with matching HDR bake."""
+        for sp in self.spans:
+            if (
+                bool(sp.baked_sdr) == bool(baked_sdr)
+                and not sp.is_full
+                and sp.src_start <= float(src_start) + tol
+                and sp.src_end >= float(src_end) - tol
+                and Path(sp.proxy_path).is_file()
+            ):
+                return sp
+        return None
+
+    def cleanup(self) -> None:
+        for p in self.all_paths():
+            cleanup_preview_proxy(p)
+        self.spans.clear()
+        self.is_full = False
+
+
+def compute_proxy_target_ranges(
+    segment_plan: Any,
+    total_duration: float,
+    pad_sec: float = DEFAULT_PROXY_PAD_SEC,
+    full_coverage_ratio: float = DEFAULT_PROXY_FULL_COVERAGE_RATIO,
+) -> list[tuple[float, float]] | None:
+    """Compute buffered kept-segment ranges for fast proxy generation, or None for full-video proxy.
+
+    Returns None when no trim is active or when buffered kept ranges cover >= full_coverage_ratio
+    of the source video (where a single full-video proxy is cleaner and nearly as fast).
+    """
+    dur = max(0.0, float(total_duration or 0.0))
+    if segment_plan is None or dur <= 0.1:
+        return None
+    if hasattr(segment_plan, "is_full_single_segment") and segment_plan.is_full_single_segment():
+        return None
+    raw_ranges = (
+        segment_plan.enabled_ranges()
+        if hasattr(segment_plan, "enabled_ranges")
+        else []
+    )
+    if not raw_ranges:
+        return None
+
+    pad = max(0.0, float(pad_sec))
+    expanded: list[tuple[float, float]] = []
+    for s, e in raw_ranges:
+        lo = max(0.0, float(s) - pad)
+        hi = min(dur, float(e) + pad)
+        if hi - lo >= 0.10:
+            expanded.append((lo, hi))
+    if not expanded:
+        return None
+
+    expanded.sort(key=lambda r: (r[0], r[1]))
+    merged: list[tuple[float, float]] = [expanded[0]]
+    for lo, hi in expanded[1:]:
+        prev_lo, prev_hi = merged[-1]
+        if lo <= prev_hi + 0.5:
+            merged[-1] = (prev_lo, max(prev_hi, hi))
+        else:
+            merged.append((lo, hi))
+
+    covered_sec = sum(hi - lo for lo, hi in merged)
+    if covered_sec >= dur * max(0.1, min(1.0, float(full_coverage_ratio))):
+        return None
+    return [(round(lo, 3), round(hi, 3)) for lo, hi in merged]
+
+
+def auto_proxy_reason(meta: VideoMetadata | None) -> str | None:
+    """Return trigger reason code if source footage warrants background Auto Proxy, else None.
+
+    Trigger thresholds:
+      - '4k60': 4K+ (>=3600px) at >=48fps
+      - 'high_bitrate': video/container bitrate > 80 Mbps
+      - '4k_10bit_422': 4K+ 10-bit 4:2:2 / non-NVDEC stream
+      - '4k_10bit_hdr': 4K+ 10-bit HDR (PQ / HLG)
+    """
+    if meta is None:
+        return None
+    max_dim = max(int(getattr(meta, "width", 0) or 0), int(getattr(meta, "height", 0) or 0))
+    is_4k = max_dim >= 3600
+    fps = float(getattr(meta, "fps", 0.0) or 0.0)
+    if is_4k and fps >= 48.0:
+        return "4k60"
+
+    br_bps = getattr(meta, "video_bitrate_bps", None) or getattr(meta, "container_bitrate_bps", None)
+    if (not br_bps or br_bps <= 0):
+        fsize = getattr(meta, "file_size_bytes", None)
+        dur = float(getattr(meta, "duration", 0.0) or 0.0)
+        if fsize and dur > 0.1:
+            br_bps = int(round((float(fsize) * 8.0) / dur))
+    br_mbps = (float(br_bps) / 1_000_000.0) if br_bps and br_bps > 0 else 0.0
+    if br_mbps > 80.0:
+        return "high_bitrate"
+
+    if is_4k and meta.is_10bit_source():
+        pf = (getattr(meta, "pix_fmt", None) or "").strip().lower()
+        if "422" in pf or "p210" in pf or not meta.supports_cuda_hwdecode():
+            return "4k_10bit_422"
+        if meta.is_hdr_source():
+            return "4k_10bit_hdr"
+
+    return None
+
+
+def should_auto_generate_proxy(meta: VideoMetadata | None) -> bool:
+    """Return True when source footage meets heavy-footage Auto Background Proxy thresholds."""
+    return auto_proxy_reason(meta) is not None
+
+
 def generate_preview_proxy(
     source_path: str | Path,
     meta: VideoMetadata,
@@ -227,15 +527,17 @@ def generate_preview_proxy(
     cancel_event: threading.Event | None = None,
     ffmpeg_path: str | None = None,
     gop_size: int = 15,
+    hdr_tonemap: bool = True,
+    start_sec: float | None = None,
+    end_sec: float | None = None,
+    low_priority: bool = True,
 ) -> Path:
     """Generate a lightweight 720p 8-bit short-GOP H.264 video-only proxy for fast playback & scrubbing.
 
-    Uses a 4-tier hardware-first ladder when prefer_nvenc=True:
-      1. cuda_gpu_scale_nvenc: end-to-end VRAM NVDEC -> scale_cuda -> h264_nvenc (rotation==0)
-      2. cuda_dec_nvenc: NVDEC -> CPU scale -> h264_nvenc (handles rotated phone clips)
-      3. cpu_dec_nvenc: CPU decode -> CPU scale -> h264_nvenc (handles 10-bit 4:2:2 / ProRes)
-      4. libx264: ultrafast CPU fallback with matching short GOP (-g 15 -bf 0)
-    All subprocesses run with CREATE_NO_WINDOW on Windows.
+    Optionally trims to [start_sec, end_sec] using hybrid accurate seek + setpts=PTS-STARTPTS
+    so segment-buffered proxy files map linearly to source PTS (proxy_pts = src_pts - start_sec).
+    For HDR (PQ/HLG) sources when hdr_tonemap=True, bakes BT.709 SDR tone-mapping into the proxy.
+    All subprocesses run with CREATE_NO_WINDOW (and BELOW_NORMAL priority when low_priority=True).
     """
     ff = find_ffmpeg(ffmpeg_path)
     if not ff:
@@ -247,11 +549,18 @@ def generate_preview_proxy(
 
     pw, ph = compute_proxy_size(meta.width, meta.height, max(256, int(proxy_max_dim)))
     gop = max(1, int(gop_size))
+    is_ranged = start_sec is not None and end_sec is not None and float(end_sec) > float(start_sec) + 0.05
+    clip_start = max(0.0, float(start_sec)) if is_ranged else 0.0
+    clip_end = float(end_sec) if is_ranged else max(0.1, float(meta.duration or 0.0))
+    clip_dur = max(0.1, clip_end - clip_start) if is_ranged else max(0.1, float(meta.duration or 0.0))
+
     if output_path is None:
+        range_tag = f"|{clip_start:.3f}-{clip_end:.3f}" if is_ranged else "|full"
         digest = hashlib.sha1(
-            f"{src.resolve()}|{time.time_ns()}|{pw}x{ph}|g{gop}".encode("utf-8", errors="ignore")
+            f"{src.resolve()}|{time.time_ns()}|{pw}x{ph}|g{gop}{range_tag}".encode("utf-8", errors="ignore")
         ).hexdigest()[:8]
-        out_path = get_preview_proxy_dir() / f"proxy_{_sanitize_proxy_stem(src.stem)}_{digest}.mp4"
+        suffix_tag = f"_{int(round(clip_start))}s_{int(round(clip_end))}s" if is_ranged else ""
+        out_path = get_preview_proxy_dir() / f"proxy_{_sanitize_proxy_stem(src.stem)}{suffix_tag}_{digest}.mp4"
     else:
         out_path = Path(output_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -259,7 +568,14 @@ def generate_preview_proxy(
 
     # (tier_name, input_args, vf_expr, enc_args)
     candidates: list[tuple[str, list[str], str, list[str]]] = []
-    if prefer_nvenc:
+    use_hdr_bake = bool(hdr_tonemap and meta.is_hdr_source())
+    if use_hdr_bake:
+        sdr_tags = [
+            "-color_primaries", "bt709",
+            "-color_trc", "bt709",
+            "-colorspace", "bt709",
+            "-color_range", "tv",
+        ]
         nvenc_base = [
             "-c:v", "h264_nvenc",
             "-preset", "p1",
@@ -270,51 +586,119 @@ def generate_preview_proxy(
             "-bf", "0",
         ]
         hw_dec_ok = bool(meta.supports_cuda_hwdecode())
-        rot = int(getattr(meta, "rotation", 0) or 0)
-        if hw_dec_ok and rot == 0:
+        vf_zscale = (
+            build_ffmpeg_hdr_tonemap_vf(meta.color, pw, ph, mode="zscale")
+            + ",setpts=PTS-STARTPTS"
+        )
+        # Prefer static-peak zscale+tonemap (0.5/255 PQ parity, zero spotlight peak-pumping)
+        # with NVDEC decode + NVENC encode; OpenCL tonemap kept as fallback if zscale unavailable.
+        if prefer_nvenc and hw_dec_ok:
             candidates.append(
                 (
-                    "cuda_gpu_scale_nvenc",
-                    ["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"],
-                    f"scale_cuda={pw}:{ph}:format=nv12,setpts=PTS-STARTPTS",
-                    nvenc_base,
+                    "hdr_cuda_zscale_nvenc",
+                    ["-hwaccel", "cuda"],
+                    vf_zscale,
+                    [*nvenc_base, "-pix_fmt", "yuv420p", *sdr_tags],
                 )
             )
-        if hw_dec_ok:
+        if prefer_nvenc:
             candidates.append(
                 (
-                    "cuda_dec_nvenc",
-                    ["-hwaccel", "cuda"],
+                    "hdr_zscale_nvenc",
+                    [],
+                    vf_zscale,
+                    [*nvenc_base, "-pix_fmt", "yuv420p", *sdr_tags],
+                )
+            )
+            ocl_dev = probe_opencl_tonemap_device(ff)
+            if ocl_dev:
+                vf_ocl = (
+                    build_ffmpeg_hdr_tonemap_vf(meta.color, pw, ph, mode="opencl")
+                    + ",setpts=PTS-STARTPTS"
+                )
+                candidates.append(
+                    (
+                        "hdr_opencl_nvenc",
+                        ["-init_hw_device", f"opencl=ocl:{ocl_dev}", "-filter_hw_device", "ocl"],
+                        vf_ocl,
+                        [*nvenc_base, *sdr_tags],
+                    )
+                )
+        candidates.append(
+            (
+                "hdr_zscale_libx264",
+                [],
+                vf_zscale,
+                [
+                    "-c:v", "libx264",
+                    "-preset", "ultrafast",
+                    "-crf", "23",
+                    "-g", str(gop),
+                    "-bf", "0",
+                    "-pix_fmt", "yuv420p",
+                    *sdr_tags,
+                ],
+            )
+        )
+    else:
+        if prefer_nvenc:
+            nvenc_base = [
+                "-c:v", "h264_nvenc",
+                "-preset", "p1",
+                "-tune", "ll",
+                "-rc", "constqp",
+                "-qp", "24",
+                "-g", str(gop),
+                "-bf", "0",
+            ]
+            hw_dec_ok = bool(meta.supports_cuda_hwdecode())
+            rot = int(getattr(meta, "rotation", 0) or 0)
+            if hw_dec_ok and rot == 0:
+                candidates.append(
+                    (
+                        "cuda_gpu_scale_nvenc",
+                        ["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"],
+                        f"scale_cuda={pw}:{ph}:format=nv12,setpts=PTS-STARTPTS",
+                        nvenc_base,
+                    )
+                )
+            if hw_dec_ok:
+                candidates.append(
+                    (
+                        "cuda_dec_nvenc",
+                        ["-hwaccel", "cuda"],
+                        f"scale={pw}:{ph}:flags=fast_bilinear,setpts=PTS-STARTPTS",
+                        [*nvenc_base, "-pix_fmt", "yuv420p"],
+                    )
+                )
+            candidates.append(
+                (
+                    "cpu_dec_nvenc",
+                    [],
                     f"scale={pw}:{ph}:flags=fast_bilinear,setpts=PTS-STARTPTS",
                     [*nvenc_base, "-pix_fmt", "yuv420p"],
                 )
             )
         candidates.append(
             (
-                "cpu_dec_nvenc",
+                "libx264",
                 [],
                 f"scale={pw}:{ph}:flags=fast_bilinear,setpts=PTS-STARTPTS",
-                [*nvenc_base, "-pix_fmt", "yuv420p"],
+                [
+                    "-c:v", "libx264",
+                    "-preset", "ultrafast",
+                    "-crf", "23",
+                    "-g", str(gop),
+                    "-bf", "0",
+                    "-pix_fmt", "yuv420p",
+                ],
             )
         )
-    candidates.append(
-        (
-            "libx264",
-            [],
-            f"scale={pw}:{ph}:flags=fast_bilinear,setpts=PTS-STARTPTS",
-            [
-                "-c:v", "libx264",
-                "-preset", "ultrafast",
-                "-crf", "23",
-                "-g", str(gop),
-                "-bf", "0",
-                "-pix_fmt", "yuv420p",
-            ],
-        )
-    )
 
-    duration = max(0.1, float(meta.duration or 0.0))
+    duration = max(0.1, float(clip_dur))
     last_err = ""
+    proc_kwargs = _background_proc_kwargs() if low_priority else subprocess_no_window_kwargs()
+    thread_args = ["-threads", str(_proxy_cpu_threads())] if low_priority else []
 
     for tier_name, input_args, vf_expr, enc_args in candidates:
         if cancel_event is not None and cancel_event.is_set():
@@ -323,30 +707,44 @@ def generate_preview_proxy(
 
         cleanup_preview_proxy(tmp_out)
         t_tier0 = time.perf_counter()
-        cmd = [
+        cmd: list[str] = [
             ff,
             "-y",
             "-hide_banner",
             "-loglevel",
             "error",
+            *thread_args,
             *input_args,
-            "-i",
-            str(src),
-            "-vf",
-            vf_expr,
-            "-fps_mode",
-            "passthrough",
-            "-an",
-            "-sn",
-            "-dn",
-            *enc_args,
-            "-movflags",
-            "+faststart",
-            "-progress",
-            "pipe:1",
-            "-nostats",
-            str(tmp_out),
         ]
+        if is_ranged:
+            if clip_start > 2.0:
+                cmd.extend(["-ss", f"{clip_start - 1.5:.6f}", "-i", str(src), "-ss", "1.500000"])
+            elif clip_start > 1e-4:
+                cmd.extend(["-i", str(src), "-ss", f"{clip_start:.6f}"])
+            else:
+                cmd.extend(["-i", str(src)])
+            cmd.extend(["-t", f"{clip_dur:.6f}"])
+        else:
+            cmd.extend(["-i", str(src)])
+
+        cmd.extend(
+            [
+                "-vf",
+                vf_expr,
+                "-fps_mode",
+                "passthrough",
+                "-an",
+                "-sn",
+                "-dn",
+                *enc_args,
+                "-movflags",
+                "+faststart",
+                "-progress",
+                "pipe:1",
+                "-nostats",
+                str(tmp_out),
+            ]
+        )
 
         try:
             proc = subprocess.Popen(
@@ -357,7 +755,7 @@ def generate_preview_proxy(
                 text=True,
                 encoding="utf-8",
                 errors="replace",
-                **subprocess_no_window_kwargs(),
+                **proc_kwargs,
             )
         except Exception as exc:
             last_err = f"{tier_name}: {exc}"
@@ -459,6 +857,134 @@ def generate_preview_proxy(
         cleanup_preview_proxy(tmp_out)
 
     raise RuntimeError(f"Failed to generate preview proxy: {last_err}")
+
+
+def generate_segmented_preview_proxy(
+    source_path: str | Path,
+    meta: VideoMetadata,
+    target_ranges: Sequence[tuple[float, float]] | None = None,
+    existing_map: ProxyCoverageMap | None = None,
+    proxy_max_dim: int = 1280,
+    prefer_nvenc: bool = True,
+    progress_callback: Callable[[int], None] | None = None,
+    cancel_event: threading.Event | None = None,
+    ffmpeg_path: str | None = None,
+    gop_size: int = 15,
+    hdr_tonemap: bool = True,
+    low_priority: bool = True,
+    partial_spans_out: list[ProxySpan] | None = None,
+) -> ProxyCoverageMap:
+    """Generate either a full-video proxy or fast segment-buffered range proxies with exact PTS mapping.
+
+    Reuses already-completed spans from existing_map when resuming after playback yield.
+    """
+    src_offset = float(getattr(meta, "video_start_time", 0.0) or 0.0)
+    if not target_ranges:
+        out_path = generate_preview_proxy(
+            source_path=source_path,
+            meta=meta,
+            proxy_max_dim=proxy_max_dim,
+            prefer_nvenc=prefer_nvenc,
+            progress_callback=progress_callback,
+            cancel_event=cancel_event,
+            ffmpeg_path=ffmpeg_path,
+            gop_size=gop_size,
+            hdr_tonemap=hdr_tonemap,
+            low_priority=low_priority,
+        )
+        return ProxyCoverageMap.from_single_file(
+            proxy_path=out_path,
+            duration_sec=float(meta.duration or 0.0),
+            source_start_offset=src_offset,
+            baked_sdr=bool(hdr_tonemap),
+        )
+
+    clean_ranges = [
+        (max(0.0, float(s)), max(0.0, float(e)))
+        for s, e in target_ranges
+        if float(e) - float(s) >= 0.10
+    ]
+    if not clean_ranges:
+        return generate_segmented_preview_proxy(
+            source_path=source_path,
+            meta=meta,
+            target_ranges=None,
+            proxy_max_dim=proxy_max_dim,
+            prefer_nvenc=prefer_nvenc,
+            progress_callback=progress_callback,
+            cancel_event=cancel_event,
+            ffmpeg_path=ffmpeg_path,
+            gop_size=gop_size,
+            hdr_tonemap=hdr_tonemap,
+            low_priority=low_priority,
+        )
+
+    total_span_dur = max(0.1, sum(e - s for s, e in clean_ranges))
+    spans: list[ProxySpan] = []
+    done_dur = 0.0
+    last_overall = -1
+
+    for rs, re_t in clean_ranges:
+        if cancel_event is not None and cancel_event.is_set():
+            raise InterruptedError("Preview proxy generation cancelled.")
+        seg_dur = max(0.1, re_t - rs)
+
+        reusable = (
+            existing_map.find_reusable_span(rs, re_t, baked_sdr=bool(hdr_tonemap))
+            if existing_map is not None
+            else None
+        )
+        if reusable is not None:
+            spans.append(reusable)
+            if partial_spans_out is not None and reusable not in partial_spans_out:
+                partial_spans_out.append(reusable)
+            done_dur += seg_dur
+            if progress_callback is not None:
+                pct = int(min(99, max(0, round(100.0 * done_dur / total_span_dur))))
+                if pct != last_overall:
+                    last_overall = pct
+                    progress_callback(pct)
+            continue
+
+        def _seg_progress(seg_pct: int, _done: float = done_dur, _sdur: float = seg_dur) -> None:
+            nonlocal last_overall
+            if progress_callback is None:
+                return
+            overall = (_done + _sdur * (max(0, min(100, int(seg_pct))) / 100.0)) / total_span_dur
+            pct = int(min(99, max(0, round(100.0 * overall))))
+            if pct != last_overall:
+                last_overall = pct
+                progress_callback(pct)
+
+        out_path = generate_preview_proxy(
+            source_path=source_path,
+            meta=meta,
+            proxy_max_dim=proxy_max_dim,
+            prefer_nvenc=prefer_nvenc,
+            progress_callback=_seg_progress,
+            cancel_event=cancel_event,
+            ffmpeg_path=ffmpeg_path,
+            gop_size=gop_size,
+            hdr_tonemap=hdr_tonemap,
+            start_sec=rs,
+            end_sec=re_t,
+            low_priority=low_priority,
+        )
+        span = ProxySpan(
+            src_start=rs,
+            src_end=re_t,
+            proxy_path=str(out_path),
+            is_full=False,
+            baked_sdr=bool(hdr_tonemap),
+        )
+        spans.append(span)
+        if partial_spans_out is not None:
+            partial_spans_out.append(span)
+        done_dur += seg_dur
+
+    if progress_callback is not None:
+        progress_callback(100)
+    return ProxyCoverageMap(spans=spans, is_full=False)
 
 
 # =============================================================================
@@ -612,13 +1138,20 @@ class AsyncFrameScrubber:
         self._config_ver = 0
         self._force_reopen = False
         self._source_path: str | None = None
+        self._source_meta: VideoMetadata | None = None
         self._proxy_path: str | None = None
+        self._proxy_map: ProxyCoverageMap | None = None
         self._proxy_enabled: bool = False
         self._source_start_offset: float = 0.0
+        self._hdr_tonemap: bool = True
+        self._proxy_baked_sdr: bool = True
         # (generation, frame_idx, target_pts, high_res)
         self._pending: tuple[int, int, float, bool] | None = None
+        # Low-priority background warmup queue: (generation, frame_idx, target_pts)
+        self._warmup_queue: collections.deque[tuple[int, int, float]] = collections.deque()
 
         self.decode_count: int = 0
+        self.warmup_decode_count: int = 0
         self.coalesced_count: int = 0
         self.last_used_proxy: bool = False
 
@@ -640,13 +1173,32 @@ class AsyncFrameScrubber:
         proxy_path: str | None = None,
         proxy_enabled: bool = False,
         source_start_offset: float = 0.0,
+        source_meta: VideoMetadata | None = None,
+        hdr_tonemap: bool = True,
+        proxy_baked_sdr: bool = True,
+        precomputed_meta: VideoMetadata | None = None,
     ) -> int:
+        resolved_meta = source_meta if source_meta is not None else precomputed_meta
         with self._cond:
             self._source_path = str(source_path) if source_path else None
+            self._source_meta = resolved_meta
             self._proxy_path = str(proxy_path) if proxy_path else None
+            self._proxy_map = (
+                ProxyCoverageMap.from_single_file(
+                    self._proxy_path,
+                    duration_sec=float(resolved_meta.duration if resolved_meta is not None else 0.0),
+                    source_start_offset=float(source_start_offset or 0.0),
+                    baked_sdr=bool(proxy_baked_sdr),
+                )
+                if self._proxy_path
+                else None
+            )
             self._proxy_enabled = bool(proxy_enabled and self._proxy_path)
             self._source_start_offset = float(source_start_offset or 0.0)
+            self._hdr_tonemap = bool(hdr_tonemap)
+            self._proxy_baked_sdr = bool(proxy_baked_sdr)
             self._pending = None
+            self._warmup_queue.clear()
             self._force_reopen = True
             self._generation += 1
             self._config_ver += 1
@@ -658,12 +1210,59 @@ class AsyncFrameScrubber:
         proxy_path: str | None,
         enabled: bool,
         source_start_offset: float = 0.0,
+        proxy_baked_sdr: bool = True,
     ) -> int:
         with self._cond:
             self._proxy_path = str(proxy_path) if proxy_path else None
+            dur = float(self._source_meta.duration if self._source_meta is not None else 0.0)
+            self._proxy_map = (
+                ProxyCoverageMap.from_single_file(
+                    self._proxy_path,
+                    duration_sec=dur,
+                    source_start_offset=float(source_start_offset or 0.0),
+                    baked_sdr=bool(proxy_baked_sdr),
+                )
+                if self._proxy_path
+                else None
+            )
             self._proxy_enabled = bool(enabled and self._proxy_path)
             self._source_start_offset = float(source_start_offset or 0.0)
+            self._proxy_baked_sdr = bool(proxy_baked_sdr)
             self._pending = None
+            self._warmup_queue.clear()
+            self._force_reopen = True
+            self._generation += 1
+            self._config_ver += 1
+            self._cond.notify_all()
+            return self._generation
+
+    def set_proxy_map(
+        self,
+        proxy_map: ProxyCoverageMap | None,
+        enabled: bool,
+    ) -> int:
+        """Configure full-video or segment-buffered ProxyCoverageMap for timeline scrubbing."""
+        with self._cond:
+            self._proxy_map = proxy_map if (proxy_map is not None and bool(proxy_map)) else None
+            self._proxy_path = self._proxy_map.primary_path if self._proxy_map is not None else None
+            self._proxy_enabled = bool(enabled and self._proxy_map is not None)
+            self._proxy_baked_sdr = (
+                self._proxy_map.baked_sdr if self._proxy_map is not None else True
+            )
+            self._pending = None
+            self._warmup_queue.clear()
+            self._force_reopen = True
+            self._generation += 1
+            self._config_ver += 1
+            self._cond.notify_all()
+            return self._generation
+
+    def set_hdr_tonemap(self, enabled: bool) -> int:
+        """Toggle HDR -> SDR tone-mapping (automatically bypasses baked-SDR proxy when disabled)."""
+        with self._cond:
+            self._hdr_tonemap = bool(enabled)
+            self._pending = None
+            self._warmup_queue.clear()
             self._force_reopen = True
             self._generation += 1
             self._config_ver += 1
@@ -673,15 +1272,58 @@ class AsyncFrameScrubber:
     def cancel_pending(self) -> int:
         with self._cond:
             self._pending = None
+            self._warmup_queue.clear()
             self._generation += 1
             self._cond.notify_all()
             return self._generation
 
-    def request(self, frame_idx: int, target_pts: float, high_res: bool = False) -> int:
-        """Queue a non-blocking frame decode, coalescing any unstarted older request."""
+    def warmup(
+        self,
+        frames: Sequence[tuple[int, float]] | int = 6,
+        fps: float | None = None,
+    ) -> int:
+        """Schedule low-priority background pre-decoding of initial frames (preempted on any user scrub)."""
         with self._cond:
             if self._stop or not self._source_path:
                 return self._generation
+            gen = self._generation
+            self._warmup_queue.clear()
+            if isinstance(frames, int):
+                count = max(0, int(frames))
+                if count <= 0:
+                    return gen
+                eff_fps = float(
+                    fps
+                    if fps and fps > 1e-3
+                    else (
+                        self._source_meta.fps
+                        if self._source_meta is not None and self._source_meta.fps > 1e-3
+                        else 30.0
+                    )
+                )
+                max_frames = (
+                    int(self._source_meta.frame_count_estimate)
+                    if self._source_meta is not None and self._source_meta.frame_count_estimate > 0
+                    else count
+                )
+                n = min(count, max(1, max_frames))
+                items = [(i, i / eff_fps) for i in range(n)]
+            else:
+                items = [(int(fi), max(0.0, float(pt))) for fi, pt in frames]
+            for fi, pt in items:
+                self._warmup_queue.append((gen, fi, pt))
+            if self._warmup_queue:
+                self._cond.notify()
+            return gen
+
+    def request(self, frame_idx: int, target_pts: float, high_res: bool = False) -> int:
+        """Queue a non-blocking frame decode, coalescing any unstarted older request and preempting warmup."""
+        with self._cond:
+            if self._stop or not self._source_path:
+                return self._generation
+            # User scrub immediately preempts any remaining background warmup frames
+            if self._warmup_queue:
+                self._warmup_queue.clear()
             if self._pending is not None:
                 self.coalesced_count += 1
             gen = self._generation
@@ -693,6 +1335,7 @@ class AsyncFrameScrubber:
         with self._cond:
             self._stop = True
             self._pending = None
+            self._warmup_queue.clear()
             self._generation += 1
             self._cond.notify_all()
         if self._thread.is_alive():
@@ -725,7 +1368,12 @@ class AsyncFrameScrubber:
         try:
             while True:
                 with self._cond:
-                    while not self._stop and self._pending is None and self._config_ver == seen_cfg_ver:
+                    while (
+                        not self._stop
+                        and self._pending is None
+                        and not self._warmup_queue
+                        and self._config_ver == seen_cfg_ver
+                    ):
                         self._cond.wait(timeout=0.25)
                     if self._stop:
                         break
@@ -733,11 +1381,23 @@ class AsyncFrameScrubber:
                     force_reopen = self._force_reopen
                     self._force_reopen = False
                     src_path = self._source_path
+                    src_meta = self._source_meta
                     prx_path = self._proxy_path
+                    prx_map = self._proxy_map
                     prx_enabled = self._proxy_enabled
                     start_off = self._source_start_offset
-                    req = self._pending
-                    self._pending = None
+                    hdr_tm = self._hdr_tonemap
+                    prx_baked_sdr = self._proxy_baked_sdr
+                    is_warmup = False
+                    if self._pending is not None:
+                        req = self._pending
+                        self._pending = None
+                    elif self._warmup_queue:
+                        w_gen, w_idx, w_pts = self._warmup_queue.popleft()
+                        req = (w_gen, w_idx, w_pts, False)
+                        is_warmup = True
+                    else:
+                        req = None
 
                 if cfg_ver != seen_cfg_ver or force_reopen:
                     seen_cfg_ver = cfg_ver
@@ -762,17 +1422,41 @@ class AsyncFrameScrubber:
                     continue
 
                 gen, frame_idx, target_pts, high_res = req
-                use_proxy = bool(
-                    (not high_res) and prx_enabled and prx_path and Path(prx_path).is_file()
-                )
+                src_is_hdr = bool(src_meta.is_hdr_source()) if src_meta is not None else False
+                resolved_span: ProxySpan | None = None
+                if (not high_res) and prx_enabled:
+                    if prx_map is not None:
+                        resolved_span = prx_map.resolve(target_pts)
+                    elif prx_path and Path(prx_path).is_file():
+                        resolved_span = ProxySpan(
+                            src_start=start_off,
+                            src_end=float("inf"),
+                            proxy_path=prx_path,
+                            is_full=True,
+                            baked_sdr=prx_baked_sdr,
+                        )
+                span_baked_sdr = resolved_span.baked_sdr if resolved_span is not None else prx_baked_sdr
+                # Bypass baked-SDR proxy whenever user disables HDR -> SDR on an HDR source
+                proxy_hdr_ok = (not src_is_hdr) or (hdr_tm == span_baked_sdr)
+                use_proxy = bool(resolved_span is not None and proxy_hdr_ok)
                 fdata: VideoFrameData | None = None
                 decoded_pts = target_pts
 
-                if use_proxy and prx_path is not None:
+                if use_proxy and resolved_span is not None:
+                    span_path = resolved_span.proxy_path
+                    span_off = float(resolved_span.src_start)
                     try:
+                        if active_proxy_path != span_path:
+                            if proxy_reader is not None:
+                                try:
+                                    proxy_reader.close()
+                                except Exception:
+                                    pass
+                                proxy_reader = None
+                            active_proxy_path = span_path
                         if proxy_reader is None:
-                            proxy_reader = VideoReader(prx_path)
-                        adj_pts = max(0.0, target_pts - start_off)
+                            proxy_reader = VideoReader(span_path, hdr_tonemap=False)
+                        adj_pts = max(0.0, target_pts - span_off)
                         fdata = proxy_reader.read_frame_at_time(
                             adj_pts,
                             proxy_max_dim=self._normal_max_dim,
@@ -780,7 +1464,7 @@ class AsyncFrameScrubber:
                             allow_sequential=True,
                         )
                         if fdata is not None and fdata.bgr is not None:
-                            decoded_pts = float(fdata.pts) + start_off
+                            decoded_pts = float(fdata.pts) + span_off
                         else:
                             fdata = None
                     except Exception:
@@ -791,12 +1475,17 @@ class AsyncFrameScrubber:
                         except Exception:
                             pass
                         proxy_reader = None
+                        active_proxy_path = None
 
                 if fdata is None or fdata.bgr is None:
                     use_proxy = False
                     try:
                         if orig_reader is None:
-                            orig_reader = VideoReader(src_path)
+                            orig_reader = VideoReader(
+                                src_path,
+                                precomputed_meta=src_meta,
+                                hdr_tonemap=hdr_tm,
+                            )
                         fdata = orig_reader.read_frame_at_time(
                             target_pts,
                             proxy_max_dim=(
@@ -824,7 +1513,12 @@ class AsyncFrameScrubber:
                 with self._cond:
                     if self._stop or gen != self._generation:
                         continue
+                    # Drop in-flight warmup frame immediately if user scrub preempted it
+                    if is_warmup and self._pending is not None:
+                        continue
                     self.decode_count += 1
+                    if is_warmup:
+                        self.warmup_decode_count += 1
                     self.last_used_proxy = use_proxy
 
                 try:
@@ -851,9 +1545,12 @@ class PreviewVideoStream:
         ffmpeg_path: str | None = None,
         source_rotation_override: int | None = None,
         source_start_offset: float = 0.0,
+        hdr_tonemap: bool = True,
     ) -> None:
         self.path = str(path)
         self.meta = meta
+        self.hdr_tonemap = bool(hdr_tonemap)
+        self._active_hdr_tonemap = bool(self.hdr_tonemap and self.meta.is_hdr_source())
         self.start_time = max(0.0, float(start_time))
         self._video_start_time = float(getattr(meta, "video_start_time", 0.0) or 0.0)
         self._source_start_offset = float(source_start_offset or 0.0)
@@ -875,11 +1572,23 @@ class PreviewVideoStream:
         self._cond = threading.Condition()
         self._stop_event = threading.Event()
         self._eof = False
+        self._master_pts: float = self.start_time
+        self._has_master_pts: bool = False
+        self.producer_dropped_count: int = 0
+        self._last_mode_timed_out: bool = False
 
         self._proc: subprocess.Popen[bytes] | None = None
         self._producer_thread: threading.Thread | None = None
         self._stderr_thread: threading.Thread | None = None
         self._stderr_chunks: list[bytes] = []
+
+    def update_master_pts(self, pts: float) -> None:
+        """Inform the background decoder of the current master clock PTS so stale frames are skipped early."""
+        val = float(pts)
+        with self._cond:
+            if not self._has_master_pts or val > self._master_pts:
+                self._master_pts = val
+                self._has_master_pts = True
 
     def _find_base_pts_index(self) -> int:
         if not self._pts_table:
@@ -902,6 +1611,22 @@ class PreviewVideoStream:
 
     def _candidate_modes(self) -> list[str]:
         pw, ph = self.proxy_size
+        if self._active_hdr_tonemap:
+            if safe_cuda_available()[0]:
+                if self.use_hw_decode and self.meta.supports_cuda_hwdecode():
+                    base = (
+                        ["hdr_cuda_scale_bgr48", "hdr_cuda_bgr48", "hdr_cpu_bgr48", "hdr_zscale"]
+                        if self._source_rotation == 0
+                        else ["hdr_cuda_bgr48", "hdr_cpu_bgr48", "hdr_zscale"]
+                    )
+                else:
+                    base = ["hdr_cpu_bgr48", "hdr_zscale"]
+            else:
+                base = ["hdr_zscale"]
+            cached = get_cached_decode_mode(self.path, pw, ph, hdr_tonemap=True)
+            if cached in base:
+                return [cached] + [m for m in base if m != cached]
+            return base
         if not self.use_hw_decode or not self.meta.supports_cuda_hwdecode():
             return ["ffmpeg_cpu"]
         base = (
@@ -909,14 +1634,35 @@ class PreviewVideoStream:
             if self._source_rotation == 0
             else ["cuda_cpu_scale", "ffmpeg_cpu"]
         )
-        cached = get_cached_decode_mode(self.path, pw, ph)
+        cached = get_cached_decode_mode(self.path, pw, ph, hdr_tonemap=False)
         if cached in base:
             return [cached] + [m for m in base if m != cached]
         return base
 
+    def _mode_pix_fmt_and_bpp(self, mode: str) -> tuple[str, int]:
+        if mode in ("hdr_cuda_scale_bgr48", "hdr_cuda_bgr48", "hdr_cpu_bgr48"):
+            return ("bgr48le", 6)
+        return ("bgr24", 3)
+
     def _build_ffmpeg_cmd(self, ff: str, mode: str) -> list[str]:
         pw, ph = self.proxy_size
-        if mode == "cuda_gpu_scale":
+        out_pix_fmt, _ = self._mode_pix_fmt_and_bpp(mode)
+        if mode == "hdr_cuda_scale_bgr48":
+            # Downscale 4K 10-bit p010le in VRAM (~16x less PCIe bandwidth than downloading 4K)
+            input_args = ["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"]
+            vf = f"scale_cuda={pw}:{ph}:format=p010le,hwdownload,format=p010le"
+        elif mode == "hdr_cuda_bgr48":
+            input_args = ["-hwaccel", "cuda"]
+            vf = f"scale={pw}:{ph}:flags=fast_bilinear"
+        elif mode == "hdr_cpu_bgr48":
+            input_args = []
+            vf = f"scale={pw}:{ph}:flags=fast_bilinear"
+        elif mode == "hdr_zscale":
+            input_args = []
+            vf = build_ffmpeg_hdr_tonemap_vf(
+                self.meta.color, pw, ph, mode="zscale", for_bgr24_pipe=True
+            )
+        elif mode == "cuda_gpu_scale":
             input_args = ["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"]
             vf = f"scale_cuda={pw}:{ph}:format=nv12,hwdownload,format=nv12"
         elif mode == "cuda_cpu_scale":
@@ -928,11 +1674,11 @@ class PreviewVideoStream:
 
         cmd: list[str] = [ff, "-hide_banner", "-loglevel", "error", *input_args]
         seek_t = self._effective_seek_time()
-        # Hybrid fast-accurate seek: coarse pre-input seek + fine post-input trim
-        if seek_t > 2.0:
-            cmd.extend(["-ss", f"{seek_t - 1.5:.6f}"])
+        # Hybrid fast-accurate seek: tight 0.8s post-input trim cuts 4K60 startup latency ~2x
+        if seek_t > 1.5:
+            cmd.extend(["-ss", f"{seek_t - 0.8:.6f}"])
             cmd.extend(["-i", self.path])
-            cmd.extend(["-ss", "1.500000"])
+            cmd.extend(["-ss", "0.800000"])
         elif seek_t > 1e-4:
             cmd.extend(["-i", self.path])
             cmd.extend(["-ss", f"{seek_t:.6f}"])
@@ -951,7 +1697,7 @@ class PreviewVideoStream:
                 "-f",
                 "rawvideo",
                 "-pix_fmt",
-                "bgr24",
+                out_pix_fmt,
                 "pipe:1",
             ]
         )
@@ -961,7 +1707,8 @@ class PreviewVideoStream:
         self, ff: str, mode: str
     ) -> tuple[subprocess.Popen[bytes], bytes] | None:
         pw, ph = self.proxy_size
-        frame_bytes = pw * ph * 3
+        _, bpp = self._mode_pix_fmt_and_bpp(mode)
+        frame_bytes = pw * ph * bpp
         cmd = self._build_ffmpeg_cmd(ff, mode)
         self._stderr_chunks = []
 
@@ -1001,7 +1748,11 @@ class PreviewVideoStream:
 
         t_first = threading.Thread(target=_read_first, daemon=True)
         t_first.start()
-        finished = done_evt.wait(timeout=self.first_frame_timeout)
+        eff_timeout = self.first_frame_timeout
+        if self._active_hdr_tonemap or self._effective_seek_time() > 2.0:
+            eff_timeout = max(eff_timeout, 3.5)
+        finished = done_evt.wait(timeout=eff_timeout)
+        self._last_mode_timed_out = not finished
 
         first_bytes = first_box[0] if finished else None
         if not finished or first_bytes is None:
@@ -1038,26 +1789,60 @@ class PreviewVideoStream:
 
         pw, ph = self.proxy_size
         started: tuple[subprocess.Popen[bytes], bytes, str] | None = None
+        any_hw_timeout = False
+        _slow_cpu_modes = {"hdr_cpu_bgr48", "hdr_zscale", "ffmpeg_cpu"}
         if self.ffmpeg_path:
             for mode in self._candidate_modes():
                 if self._stop_event.is_set():
                     return False
+                self._last_mode_timed_out = False
                 res = self._try_start_ffmpeg_mode(self.ffmpeg_path, mode)
                 if res is not None:
                     proc, first_bytes = res
                     started = (proc, first_bytes, mode)
-                    _set_cached_decode_mode(self.path, pw, ph, mode)
+                    # Never poison the fast-path mode cache with a slow CPU fallback triggered by transient timeout
+                    if not (any_hw_timeout and mode in _slow_cpu_modes):
+                        _set_cached_decode_mode(
+                            self.path, pw, ph, mode, hdr_tonemap=self._active_hdr_tonemap
+                        )
                     self.backend = mode
                     break
+                if self._last_mode_timed_out and mode not in _slow_cpu_modes:
+                    any_hw_timeout = True
 
         if started is not None:
-            proc, first_bytes, _mode = started
-            frame_bytes = pw * ph * 3
+            proc, first_bytes, mode_used = started
+            _, bpp = self._mode_pix_fmt_and_bpp(mode_used)
+            frame_bytes = pw * ph * bpp
+            is_bgr48 = bpp == 6
+            frame_dur = 1.0 / max(1.0, self._fps)
+
+            def _decode_raw(raw_buf: bytes) -> np.ndarray:
+                if is_bgr48:
+                    arr16 = np.frombuffer(raw_buf, dtype=np.uint16).reshape((ph, pw, 3))
+                    return tonemap_bgr_numpy(arr16, self.meta.color, use_gpu=True)
+                return np.frombuffer(raw_buf, dtype=np.uint8).reshape((ph, pw, 3)).copy()
+
+            def _should_skip_stale(frame_pts: float, consec_drops: int) -> bool:
+                with self._cond:
+                    if not self._has_master_pts:
+                        return False
+                    lag = self._master_pts - frame_pts
+                    if lag <= 2.0 * frame_dur:
+                        return False
+                    buf_len = len(self._buf)
+                # When ring buffer already has frames queued, skip stale frames aggressively
+                if buf_len > 0:
+                    return consec_drops < 8
+                # When display buffer is empty, cap consecutive skips tightly so FPS never collapses
+                max_empty_skips = 4 if is_bgr48 else 3
+                return consec_drops < max_empty_skips and lag > 3.0 * frame_dur
 
             def _ffmpeg_producer() -> None:
                 k = 0
+                consec_drops = 0
                 try:
-                    first_arr = np.frombuffer(first_bytes, dtype=np.uint8).reshape((ph, pw, 3)).copy()
+                    first_arr = _decode_raw(first_bytes)
                     if not self._push_frame(
                         VideoFrameData(index=self._base_pts_idx + k, pts=self._pts_for_offset(k), dts=None, bgr=first_arr)
                     ):
@@ -1068,11 +1853,18 @@ class PreviewVideoStream:
                         raw = _read_exact(proc.stdout, frame_bytes)
                         if raw is None:
                             break
-                        arr = np.frombuffer(raw, dtype=np.uint8).reshape((ph, pw, 3)).copy()
+                        f_pts = self._pts_for_offset(k)
+                        if _should_skip_stale(f_pts, consec_drops):
+                            consec_drops += 1
+                            self.producer_dropped_count += 1
+                            k += 1
+                            continue
+                        consec_drops = 0
+                        arr = _decode_raw(raw)
                         if not self._push_frame(
                             VideoFrameData(
                                 index=self._base_pts_idx + k,
-                                pts=self._pts_for_offset(k),
+                                pts=f_pts,
                                 dts=None,
                                 bgr=arr,
                             )
@@ -1091,7 +1883,11 @@ class PreviewVideoStream:
 
         def _pyav_producer() -> None:
             try:
-                with VideoReader(self.path) as vr:
+                with VideoReader(
+                    self.path,
+                    precomputed_meta=self.meta,
+                    hdr_tonemap=self._active_hdr_tonemap,
+                ) as vr:
                     for fdata in vr.iter_frames(
                         start_time=self.start_time, proxy_max_dim=self.proxy_max_dim
                     ):
@@ -1112,9 +1908,13 @@ class PreviewVideoStream:
 
     def pop_for_time(self, target_pts: float) -> tuple[VideoFrameData | None, int]:
         """Pop the best frame for target_pts from the ring buffer, dropping stale frames."""
+        t = float(target_pts)
         with self._cond:
+            if not self._has_master_pts or t > self._master_pts:
+                self._master_pts = t
+                self._has_master_pts = True
             frame, dropped = PlaybackClock.select_frame_from_queue(
-                self._buf, self._fps, float(target_pts)
+                self._buf, self._fps, t
             )
             if frame is not None or dropped > 0:
                 self._cond.notify_all()
@@ -1128,22 +1928,163 @@ class PreviewVideoStream:
         with self._cond:
             return len(self._buf)
 
-    def close(self) -> None:
+    def close(self, async_cleanup: bool = False) -> None:
         """Stop producer thread and cleanly terminate FFmpeg subprocess."""
         self._stop_event.set()
         with self._cond:
+            self._buf.clear()
             self._cond.notify_all()
         proc = self._proc
         self._proc = None
-        _terminate_proc(proc, wait_timeout=0.6)
-        if self._producer_thread is not None and self._producer_thread.is_alive():
-            self._producer_thread.join(timeout=1.5)
+        prod = self._producer_thread
         self._producer_thread = None
-        if self._stderr_thread is not None and self._stderr_thread.is_alive():
-            self._stderr_thread.join(timeout=0.5)
+        stde = self._stderr_thread
         self._stderr_thread = None
+        if async_cleanup:
+            _async_reap_proc(proc, (prod, stde), wait_timeout=0.6)
+            return
+        _terminate_proc(proc, wait_timeout=0.6)
+        if prod is not None and prod.is_alive():
+            prod.join(timeout=1.5)
+        if stde is not None and stde.is_alive():
+            stde.join(timeout=0.5)
         with self._cond:
             self._buf.clear()
+
+
+class PreparedAudioPipe:
+    """Thread-safe, zero-Qt FFmpeg PCM decode pipe prepared in a worker thread for main-thread QAudioSink attachment."""
+
+    def __init__(
+        self,
+        proc: subprocess.Popen[bytes],
+        reader_thread: threading.Thread,
+        stderr_thread: threading.Thread,
+        stop_event: threading.Event,
+        buf: bytearray,
+        buf_lock: threading.Lock,
+        eof_box: list[bool],
+    ) -> None:
+        self.proc: subprocess.Popen[bytes] | None = proc
+        self.reader_thread: threading.Thread | None = reader_thread
+        self.stderr_thread: threading.Thread | None = stderr_thread
+        self.stop_event = stop_event
+        self.buf = buf
+        self.buf_lock = buf_lock
+        self.eof_box = eof_box
+        self._attached = False
+
+    @classmethod
+    def start(
+        cls,
+        path: str,
+        start_time: float,
+        ffmpeg_path: str | None = None,
+        cancel_event: threading.Event | None = None,
+        prebuffer_timeout: float = 0.06,
+    ) -> PreparedAudioPipe | None:
+        """Spawn FFmpeg PCM S16LE decoder and pre-fill buffer off the Qt main thread."""
+        ff = find_ffmpeg(ffmpeg_path)
+        if not ff:
+            return None
+        if cancel_event is not None and cancel_event.is_set():
+            return None
+
+        cmd = PreviewAudioPlayer.build_ffmpeg_audio_cmd(ff, str(path), start_time)
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                bufsize=65536,
+                **subprocess_no_window_kwargs(),
+            )
+        except Exception:
+            return None
+
+        stop_event = threading.Event()
+        buf = bytearray()
+        buf_lock = threading.Lock()
+        eof_box = [False]
+        assert proc.stdout is not None and proc.stderr is not None
+
+        def _drain_stderr() -> None:
+            while True:
+                try:
+                    chunk = proc.stderr.read(4096)  # type: ignore[union-attr]
+                except Exception:
+                    break
+                if not chunk:
+                    break
+
+        stderr_thread = threading.Thread(target=_drain_stderr, daemon=True)
+        stderr_thread.start()
+
+        max_buf = PreviewAudioPlayer.MAX_BUFFER_BYTES
+
+        def _audio_reader() -> None:
+            chunk_size = 8192
+            try:
+                while not stop_event.is_set():
+                    with buf_lock:
+                        space = max_buf - len(buf)
+                    if space < chunk_size:
+                        time.sleep(0.008)
+                        continue
+                    try:
+                        data = proc.stdout.read(min(chunk_size, space))  # type: ignore[union-attr]
+                    except Exception:
+                        break
+                    if not data:
+                        break
+                    with buf_lock:
+                        buf.extend(data)
+            finally:
+                eof_box[0] = True
+
+        reader_thread = threading.Thread(target=_audio_reader, daemon=True)
+        reader_thread.start()
+
+        pipe = cls(
+            proc=proc,
+            reader_thread=reader_thread,
+            stderr_thread=stderr_thread,
+            stop_event=stop_event,
+            buf=buf,
+            buf_lock=buf_lock,
+            eof_box=eof_box,
+        )
+
+        t0 = time.perf_counter()
+        while (time.perf_counter() - t0) < prebuffer_timeout and not eof_box[0]:
+            if cancel_event is not None and cancel_event.is_set():
+                pipe.close()
+                return None
+            with buf_lock:
+                if len(buf) >= PreviewAudioPlayer.PREBUFFER_BYTES:
+                    break
+            time.sleep(0.004)
+        if cancel_event is not None and cancel_event.is_set():
+            pipe.close()
+            return None
+        return pipe
+
+    def close(self) -> None:
+        """Cleanly terminate subprocess and threads if never attached to QAudioSink."""
+        if self._attached:
+            return
+        self.stop_event.set()
+        proc = self.proc
+        self.proc = None
+        _terminate_proc(proc, wait_timeout=0.5)
+        if self.reader_thread is not None and self.reader_thread.is_alive():
+            self.reader_thread.join(timeout=1.0)
+        self.reader_thread = None
+        if self.stderr_thread is not None and self.stderr_thread.is_alive():
+            self.stderr_thread.join(timeout=0.4)
+        self.stderr_thread = None
+        with self.buf_lock:
+            self.buf.clear()
 
 
 class PreviewAudioPlayer:
@@ -1155,6 +2096,7 @@ class PreviewAudioPlayer:
     BYTES_PER_SEC = SAMPLE_RATE * CHANNELS * BYTES_PER_SAMPLE  # 192000 bytes/sec
     SINK_BUFFER_MS = 80  # Low-latency 80ms WASAPI ring buffer (eliminates 250ms stop tail & reduces A/V lag)
     SINK_BUFFER_BYTES = ((BYTES_PER_SEC * SINK_BUFFER_MS) // 1000) & ~3  # 15360 bytes (4-byte aligned)
+    OUTPUT_LATENCY_SEC = 0.045  # Compensates processedUSecs() lead ahead of acoustic WASAPI speaker output
     MAX_BUFFER_BYTES = BYTES_PER_SEC // 2  # 0.5s reader cap (~96 KB)
     PREBUFFER_BYTES = ((BYTES_PER_SEC * 25) // 1000) & ~3  # ~25ms prebuffer
 
@@ -1162,6 +2104,7 @@ class PreviewAudioPlayer:
         self._parent = parent
         self._muted: bool = False
         self._volume: float = 1.0
+        self._fade_gain: float = 1.0
         self._active: bool = False
         self._backend_available: bool = False
         self._ffmpeg_path = find_ffmpeg()
@@ -1183,21 +2126,42 @@ class PreviewAudioPlayer:
         self._QAudioSink = None
         self._QMediaDevices = None
         self._QAudio = None
+        self._QtAudio = None
+        self._active_audio_states: tuple[Any, ...] = ()
         try:
             from PySide6.QtGui import QGuiApplication
             from PySide6.QtMultimedia import QAudio, QAudioFormat, QAudioSink, QMediaDevices
+
+            try:
+                from PySide6.QtMultimedia import QtAudio
+            except Exception:
+                QtAudio = QAudio  # PySide6 < 6.7 fallback
 
             app = QGuiApplication.instance()
             if app is not None and app.platformName().lower() == "offscreen":
                 self._backend_available = False
                 return
             self._QAudio = QAudio
+            self._QtAudio = QtAudio
+            states: list[Any] = []
+            for mod in (QtAudio, QAudio):
+                st_enum = getattr(mod, "State", None)
+                if st_enum is not None:
+                    for attr in ("ActiveState", "IdleState"):
+                        val = getattr(st_enum, attr, None)
+                        if val is not None and val not in states:
+                            states.append(val)
+            self._active_audio_states = tuple(states)
             self._QAudioFormat = QAudioFormat
             self._QAudioSink = QAudioSink
             self._QMediaDevices = QMediaDevices
             self._backend_available = True
         except Exception:
             self._backend_available = False
+
+    @property
+    def backend_available(self) -> bool:
+        return self._backend_available
 
     @property
     def is_active(self) -> bool:
@@ -1211,6 +2175,16 @@ class PreviewAudioPlayer:
     def volume(self) -> float:
         return self._volume
 
+    @property
+    def fade_gain(self) -> float:
+        return self._fade_gain
+
+    @property
+    def effective_volume(self) -> float:
+        if self._muted:
+            return 0.0
+        return max(0.0, min(1.0, self._volume * self._fade_gain))
+
     def set_muted(self, muted: bool) -> None:
         self._muted = bool(muted)
         self._apply_volume()
@@ -1219,10 +2193,18 @@ class PreviewAudioPlayer:
         self._volume = max(0.0, min(1.0, float(volume)))
         self._apply_volume()
 
+    def set_fade_gain(self, gain: float) -> None:
+        """Apply transient master fade gain (0.0..1.0) without altering user volume preference."""
+        g = max(0.0, min(1.0, float(gain)))
+        if abs(g - self._fade_gain) <= 1e-4 and (g not in (0.0, 1.0) or g == self._fade_gain):
+            return
+        self._fade_gain = g
+        self._apply_volume()
+
     def _apply_volume(self) -> None:
         if self._sink is not None:
             try:
-                self._sink.setVolume(0.0 if self._muted else self._volume)
+                self._sink.setVolume(self.effective_volume)
             except Exception:
                 pass
 
@@ -1257,6 +2239,56 @@ class PreviewAudioPlayer:
             ]
         )
         return cmd
+
+    def attach_prepared(self, pipe: PreparedAudioPipe | None, fade_gain: float = 1.0) -> bool:
+        """Attach a worker-prepared FFmpeg PCM pipe to a QAudioSink strictly on the Qt main thread."""
+        self.stop()
+        if pipe is None:
+            return False
+        if not self._backend_available:
+            pipe.close()
+            return False
+
+        try:
+            dev = self._QMediaDevices.defaultAudioOutput()
+            if dev is None or dev.isNull():
+                pipe.close()
+                return False
+            fmt = self._QAudioFormat()
+            fmt.setSampleRate(self.SAMPLE_RATE)
+            fmt.setChannelCount(self.CHANNELS)
+            fmt.setSampleFormat(self._QAudioFormat.SampleFormat.Int16)
+        except Exception:
+            pipe.close()
+            return False
+
+        self._fade_gain = max(0.0, min(1.0, float(fade_gain)))
+        pipe._attached = True
+        self._proc = pipe.proc
+        self._reader_thread = pipe.reader_thread
+        self._stderr_thread = pipe.stderr_thread
+        self._stop_event = pipe.stop_event
+        self._buf = pipe.buf
+        self._buf_lock = pipe.buf_lock
+        self._eof = bool(pipe.eof_box[0])
+
+        try:
+            sink = self._QAudioSink(dev, fmt, self._parent)
+            sink.setBufferSize(self.SINK_BUFFER_BYTES)  # ~80ms low-latency ring buffer
+            sink.setVolume(self.effective_volume)
+            io_dev = sink.start()
+            if io_dev is None:
+                self.stop()
+                return False
+            self._sink = sink
+            self._io_device = io_dev
+            self._active = True
+        except Exception:
+            self.stop()
+            return False
+
+        self.pump()
+        return True
 
     def start(self, path: str, start_time: float, has_audio: bool) -> bool:
         """Start decoding and playing audio from start_time. Safely returns False if unavailable."""
@@ -1307,12 +2339,16 @@ class PreviewAudioPlayer:
         self._stderr_thread = threading.Thread(target=_drain_stderr, daemon=True)
         self._stderr_thread.start()
 
+        stop_evt = self._stop_event
+        buf = self._buf
+        buf_lock = self._buf_lock
+
         def _audio_reader() -> None:
             chunk_size = 8192
             try:
-                while not self._stop_event.is_set():
-                    with self._buf_lock:
-                        space = self.MAX_BUFFER_BYTES - len(self._buf)
+                while not stop_evt.is_set():
+                    with buf_lock:
+                        space = self.MAX_BUFFER_BYTES - len(buf)
                     if space < chunk_size:
                         time.sleep(0.008)
                         continue
@@ -1322,10 +2358,11 @@ class PreviewAudioPlayer:
                         break
                     if not data:
                         break
-                    with self._buf_lock:
-                        self._buf.extend(data)
+                    with buf_lock:
+                        buf.extend(data)
             finally:
-                self._eof = True
+                if self._stop_event is stop_evt:
+                    self._eof = True
 
         self._reader_thread = threading.Thread(target=_audio_reader, daemon=True)
         self._reader_thread.start()
@@ -1333,7 +2370,7 @@ class PreviewAudioPlayer:
         try:
             sink = self._QAudioSink(dev, fmt, self._parent)
             sink.setBufferSize(self.SINK_BUFFER_BYTES)  # ~80ms low-latency ring buffer
-            sink.setVolume(0.0 if self._muted else self._volume)
+            sink.setVolume(self.effective_volume)
             io_dev = sink.start()
             if io_dev is None:
                 self.stop()
@@ -1383,24 +2420,34 @@ class PreviewAudioPlayer:
             pass
 
     def elapsed_sec(self) -> float | None:
-        """Return processed audio elapsed time in seconds, or None if inactive."""
-        if not self._active or self._sink is None or self._QAudio is None:
+        """Return latency-compensated audio elapsed time in seconds, or None if inactive."""
+        if not self._active or self._sink is None:
             return None
         try:
             state = self._sink.state()
-            if state not in (self._QAudio.State.ActiveState, self._QAudio.State.IdleState):
+            state_name = getattr(state, "name", None)
+            if state_name is not None:
+                # Handles PySide6 6.7+ where QAudioSink.state() returns QtAudio.State != QAudio.State
+                if state_name not in ("ActiveState", "IdleState"):
+                    return None
+            elif self._active_audio_states and state not in self._active_audio_states:
                 return None
             us = int(self._sink.processedUSecs())
             if us > 0:
-                return us / 1_000_000.0
+                sec = us / 1_000_000.0
+                return max(1e-6, sec - self.OUTPUT_LATENCY_SEC)
         except Exception:
             return None
         return None
 
-    def stop(self) -> None:
+    def stop(self, async_cleanup: bool = False) -> None:
         """Immediately silence & reset audio sink (zero drain tail) and terminate FFmpeg subprocess."""
         self._active = False
-        self._stop_event.set()
+        self._fade_gain = 1.0
+        old_stop_evt = self._stop_event
+        old_buf = self._buf
+        old_buf_lock = self._buf_lock
+        old_stop_evt.set()
         sink = self._sink
         self._sink = None
         self._io_device = None
@@ -1425,12 +2472,202 @@ class PreviewAudioPlayer:
 
         proc = self._proc
         self._proc = None
-        _terminate_proc(proc, wait_timeout=0.5)
-        if self._reader_thread is not None and self._reader_thread.is_alive():
-            self._reader_thread.join(timeout=1.0)
+        reader = self._reader_thread
         self._reader_thread = None
-        if self._stderr_thread is not None and self._stderr_thread.is_alive():
-            self._stderr_thread.join(timeout=0.4)
+        stderr_t = self._stderr_thread
         self._stderr_thread = None
-        with self._buf_lock:
-            self._buf.clear()
+
+        if async_cleanup:
+            # Swap in fresh synchronization primitives so subsequent start()/attach_prepared() never races
+            self._stop_event = threading.Event()
+            self._buf = bytearray()
+            self._buf_lock = threading.Lock()
+            self._eof = False
+
+            def _clear_old_buf() -> None:
+                with old_buf_lock:
+                    old_buf.clear()
+
+            _async_reap_proc(proc, (reader, stderr_t), wait_timeout=0.5, on_done=_clear_old_buf)
+            return
+
+        _terminate_proc(proc, wait_timeout=0.5)
+        if reader is not None and reader.is_alive():
+            reader.join(timeout=1.0)
+        if stderr_t is not None and stderr_t.is_alive():
+            stderr_t.join(timeout=0.4)
+        with old_buf_lock:
+            old_buf.clear()
+
+
+class AudioScrubPlayer:
+    """Zero-latency in-memory mono PCM snippet player for timeline & trim-edge audio scrubbing."""
+
+    def __init__(self, parent=None) -> None:
+        self._parent = parent
+        self._waveform: AudioWaveformData | None = None
+        self._enabled: bool = True
+        self._muted: bool = False
+        self._volume: float = 1.0
+        self._last_trigger_ts: float = 0.0
+        self._backend_available: bool = False
+        self._sink = None
+        self._io_device = None
+        self._sink_sr: int = 0
+        self.last_snippet_info: tuple[float, float, str, int] | None = None
+        self.play_count: int = 0
+        self._init_qt_audio_refs()
+
+    def _init_qt_audio_refs(self) -> None:
+        self._QAudioFormat = None
+        self._QAudioSink = None
+        self._QMediaDevices = None
+        try:
+            from PySide6.QtGui import QGuiApplication
+            from PySide6.QtMultimedia import QAudioFormat, QAudioSink, QMediaDevices
+
+            app = QGuiApplication.instance()
+            if app is not None and app.platformName().lower() == "offscreen":
+                self._backend_available = False
+                return
+            self._QAudioFormat = QAudioFormat
+            self._QAudioSink = QAudioSink
+            self._QMediaDevices = QMediaDevices
+            self._backend_available = True
+        except Exception:
+            self._backend_available = False
+
+    @property
+    def is_enabled(self) -> bool:
+        return self._enabled
+
+    @property
+    def has_audio_cache(self) -> bool:
+        return self._waveform is not None and self._waveform.has_scrub_audio
+
+    def set_waveform(self, waveform: AudioWaveformData | None) -> None:
+        self.stop()
+        self._waveform = waveform
+        self._last_trigger_ts = 0.0
+
+    def set_enabled(self, enabled: bool) -> None:
+        self._enabled = bool(enabled)
+        if not self._enabled:
+            self.stop()
+
+    def set_muted(self, muted: bool) -> None:
+        self._muted = bool(muted)
+        if self._muted:
+            self.stop()
+
+    def set_volume(self, volume: float) -> None:
+        self._volume = max(0.0, min(1.0, float(volume)))
+
+    def _ensure_sink(self, sample_rate: int) -> bool:
+        if not self._backend_available:
+            return False
+        sr = int(sample_rate)
+        if self._sink is not None and self._io_device is not None and self._sink_sr == sr:
+            return True
+        self._release_sink()
+        try:
+            dev = self._QMediaDevices.defaultAudioOutput()
+            if dev is None or dev.isNull():
+                return False
+            fmt = self._QAudioFormat()
+            fmt.setSampleRate(sr)
+            fmt.setChannelCount(1)
+            fmt.setSampleFormat(self._QAudioFormat.SampleFormat.Int16)
+            sink = self._QAudioSink(dev, fmt, self._parent)
+            buf_bytes = max(4096, ((sr * 2 * 160) // 1000) & ~1)
+            sink.setBufferSize(buf_bytes)
+            sink.setVolume(1.0)
+            io_dev = sink.start()
+            if io_dev is None:
+                sink.deleteLater()
+                return False
+            self._sink = sink
+            self._io_device = io_dev
+            self._sink_sr = sr
+            return True
+        except Exception:
+            self._release_sink()
+            return False
+
+    def _release_sink(self) -> None:
+        sink = self._sink
+        self._sink = None
+        self._io_device = None
+        self._sink_sr = 0
+        if sink is not None:
+            try:
+                sink.setVolume(0.0)
+            except Exception:
+                pass
+            try:
+                sink.reset()
+            except Exception:
+                pass
+            try:
+                sink.stop()
+            except Exception:
+                pass
+            try:
+                sink.deleteLater()
+            except Exception:
+                pass
+
+    def play_snippet(
+        self,
+        timestamp_sec: float,
+        duration_ms: float = 100.0,
+        throttle_ms: float = 65.0,
+        anchor: str = "start",
+        fade_ms: float = 5.0,
+    ) -> bool:
+        """Play a short anti-click PCM snippet from cached mono audio (non-blocking)."""
+        if not self._enabled or self._muted or self._volume <= 1e-4:
+            return False
+        wf = self._waveform
+        if wf is None or not wf.has_scrub_audio:
+            return False
+
+        now = time.perf_counter()
+        if throttle_ms > 0.0 and (now - self._last_trigger_ts) * 1000.0 < float(throttle_ms):
+            return False
+
+        pcm_bytes = slice_scrub_audio_chunk(
+            pcm_i16=wf.scrub_pcm_i16,
+            sample_rate=wf.scrub_sample_rate,
+            timestamp_sec=timestamp_sec,
+            duration_ms=duration_ms,
+            fade_ms=fade_ms,
+            volume=self._volume,
+            anchor=anchor,
+        )
+        if not pcm_bytes:
+            return False
+
+        self._last_trigger_ts = now
+        self.last_snippet_info = (
+            float(timestamp_sec),
+            float(duration_ms),
+            str(anchor),
+            len(pcm_bytes),
+        )
+        self.play_count += 1
+
+        if self._ensure_sink(wf.scrub_sample_rate) and self._sink is not None:
+            try:
+                self._sink.reset()
+                io_dev = self._sink.start()
+                if io_dev is not None:
+                    self._io_device = io_dev
+                    io_dev.write(pcm_bytes)
+            except Exception:
+                pass
+        return True
+
+    def stop(self) -> None:
+        """Immediately silence any active scrub snippet without blocking UI."""
+        self._release_sink()

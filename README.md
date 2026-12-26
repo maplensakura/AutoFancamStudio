@@ -1,6 +1,6 @@
-# AutoFancam Studio v3.2.0
+# AutoFancam Studio v3.3.0
 
-[![Version](https://img.shields.io/badge/version-v3.2.0-3B82F6?style=flat-square)](https://github.com/maplensakura/AutoFancamStudio/releases)
+[![Version](https://img.shields.io/badge/version-v3.3.0-3B82F6?style=flat-square)](https://github.com/maplensakura/AutoFancamStudio/releases)
 [![License: AGPL-3.0](https://img.shields.io/badge/license-GNU%20AGPL--3.0-10B981?style=flat-square)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-6366F1?style=flat-square)](#system-requirements)
 [![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-Support-FFDD00?style=flat-square&logo=buy-me-a-coffee&logoColor=000000)](https://buymeacoffee.com/maplensakura)
@@ -21,7 +21,27 @@
 
 ---
 
-## v3.2.0 Key Highlights
+## v3.3.0 Key Highlights
+
+- **🌈 Auto HDR → SDR (BT.709) Tone-Mapping Across All 4 Paths**
+  - Automatically detects **10-bit HDR10 (PQ)** and **HLG** smartphone/camera fancam footage and applies flicker-free, static-peak Hable tone-mapping (`1D-Shaper → BT.2020→BT.709 → Hable → BT.1886`) with CUDA/CPU parity across **Preview**, **720p Proxy**, **AI Tracking**, and **Final Export** (tagged cleanly as `bt709`), while keeping standard SDR sources at 0% overhead.
+  - One-click **`HDR → SDR`** toggle badge in the Preview toolbar (auto-hidden on SDR clips) synced with Export, proxy bypass, and 60-step Undo/Redo.
+
+- **🎬 Independent Intro / Outro Fade-In & Fade-Out (Post-Watermark A/V Master Fade)**
+  - Dedicated Intro Fade-In and Outro Fade-Out controls (`0.10–5.00 s` with `0.5s` / `1.0s` quick presets) fade **video, watermark, and audio together** cleanly to/from pure black — fully independent from inter-segment transitions, working seamlessly on single clips, Merge mode, and per-clip Batch Split (preserving lossless `-c:a copy` when off).
+
+- **⚡ Zero-Freeze Cold Start, Async Playback & ±10 ms A/V Sync**
+  - Background PTS pre-demuxing and 6-frame cold-start warmup (instantly preempted by user scrubbing) plus non-blocking async playback start (`<1 ms` UI thread return) and async stop cleanup (`<10 ms` stop latency, zero audio tail).
+  - Fixed PySide6 6.12 `QtAudio.State` audio-master tracking with WASAPI output latency compensation for **`±10 ms` A/V sync accuracy** across both direct and proxy playback, paired with CUDA-scaled HDR preview streaming to prevent 4K60 HDR slow-mo.
+
+- **🎞️ Segment-Aware Smart Auto Background Proxy (±2.5 s Buffer)**
+  - Automatic silent 720p short-GOP background proxy generation for heavy footage (**4K60**, **>80 Mbps**, **4K 10-bit 4:2:2**, and **4K 10-bit HDR**), toggleable via right-click menu with `QSettings` persistence.
+  - When trimmed (`<80%` duration), automatically builds **kept-segment range proxies** (`±2.5 s` padding per kept segment) at low background priority, yielding immediately during playback, AI Tracking, or Export and resuming smoothly when paused.
+
+- **✂️ Non-Destructive Segment Delete, Keep-Range 12-Frame Picking, `▶ Start`/`▶ End` & Audio Scrubbing**
+  - Each segment card in the Trim tab includes a non-destructive delete button (`✕`, disabled on the last/only enabled segment) with full `Ctrl+Z` Undo/Redo and one-click Reset to Full Video.
+  - 12-frame Pick Target extraction, per-tile `↻` Refresh, and AI Tracking strictly stay within active kept segment boundaries (proportional across multiple kept segments, skipping deleted/disabled spans).
+  - **Real-Time Audio Scrubbing** (`🎧` toolbar toggle, persistent) plays anti-pop micro-audio snippets during timeline/edge drags and directional `±0.1s` start/end nudges; **`▶ Start` / `▶ End` 2.5 s preview buttons** audition segment boundaries with live Intro/Outro A/V fades.
 
 - **🚀 32× Faster 4K60 Timeline Scrubbing & Full-GPU Short-GOP Preview Proxy**
   - **4-Tier Hardware Proxy Pipeline** (`NVDEC → scale_cuda → h264_nvenc` with short-GOP `-g 15 -bf 0` and safe CPU fallbacks) accelerates 4K60 720p proxy generation by **3.2×**.
@@ -57,7 +77,7 @@
 - **🎥 Kinematic Anti-Arm-Sway Stabilization, Vertical Stabilize Mode & Instant-Mute A/V Preview**
   - Upgraded **Smart Core** (continuous asymmetric arm-wave damping + face-dropout offset hold) and **Stationary Lock** with zero-phase velocity/acceleration kinematic clamping to eliminate sudden arm-wave and short-gap camera whips.
   - Dedicated **Vertical Stabilize Mode** (with full `rotate=90/270` Display Matrix support for smartphone vertical clips at Zoom `1.15×–1.25×`), **Vertical Lock**, and anti-breathing **Dynamic Auto Zoom** with zero-black-corner protection.
-  - Low-latency 80 ms audio buffer with instant pause silence, plus one-click **720p Smooth Preview Proxy** for heavy 4K 10-bit 4:2:2 footage (while paused zoom, WB picking, and final export always use the full-resolution source).
+  - `±10 ms` A/V-synced low-latency audio playback with instant zero-tail pause silence, plus one-click **720p Smooth Preview Proxy** for heavy 4K 10-bit 4:2:2 / HDR footage (while paused zoom, WB picking, and final export always use the full-resolution source).
   - **60-Step Global Undo/Redo** (`Ctrl+Z` / `Ctrl+Y`), PNG & custom font watermarks with ±1.5% center snap guides, **9:16 / 2:3 / 3:2 / 4:5 / 3:4 / 1:1 / 16:9 / Custom (Mod-2)** aspect ratios.
 
 - **🌍 6-Step Interactive Spotlight Tour & 4-Language UI**
@@ -80,7 +100,7 @@
 
 ### Option A: Windows Portable Release (Recommended for Users)
 
-1. Download the latest `AutoFancamStudio_v3.2.0_Public` archive (`.zip` or `.7z.001/002`) from [GitHub Releases](https://github.com/maplensakura/AutoFancamStudio/releases).
+1. Download the latest `AutoFancamStudio_v3.3.0_Public` archive (`.zip` or `.7z.001/002`) from [GitHub Releases](https://github.com/maplensakura/AutoFancamStudio/releases).
 2. **Extract the entire ZIP folder** before running (do not launch inside the Windows ZIP preview).
 3. Double-click `AutoFancamStudio.exe`.
    - If Windows Defender SmartScreen appears on first launch, click **More info** → **Run anyway**.
@@ -142,13 +162,18 @@ If you enjoy this tool and it helps you with your fancams, please show lots of l
 
 ## 繁體中文簡介
 
-**AutoFancam Studio v3.2.0** 是一款專為 Windows 打造的本機端 AI 自動直拍（Fancam）製作工作站，將 4K60／10-bit 橫向舞台錄影自動轉化為穩定流暢的直式或自訂比例影片，無需上傳雲端即可在本機完成剪輯、追蹤、調色、浮水印與高畫質匯出。
+**AutoFancam Studio v3.3.0** 是一款專為 Windows 打造的本機端 AI 自動直拍（Fancam）製作工作站，將 4K60／10-bit HDR 橫向舞台錄影自動轉化為穩定流暢的直式或自訂比例影片，無需上傳雲端即可在本機完成剪輯、追蹤、HDR→SDR 映射、調色、浮水印與高畫質匯出。
 
 ### 核心亮點
+- **自動 HDR → SDR（BT.709）四路徑一致色調映射**：自動偵測 10-bit HDR10（PQ）與 HLG 飯拍片源，以靜態峰值 Hable 色調映射（CUDA/CPU 一致、無動態亮度呼吸）貫通即時預覽、720p 代理、AI 追蹤與最終匯出（寫入標準 BT.709 標籤），普通 SDR 零開銷；預覽工具列附可點按 `HDR → SDR` 徽章並支援 Undo/Redo。
+- **獨立片頭淡入 / 片尾淡出（Post-Watermark 影音黑場淡入淡出）**：獨立於段落過渡效果，提供 `0.10–5.00s` 及 `0.5s` / `1.0s` 快捷設定，於浮水印合成後將畫面、浮水印與音訊同步淡入／淡出純黑（支援單段、Merge 合併與 Batch Split 逐段獨立套用；關閉時維持無損 `-c:a copy`）。
+- **0 Freeze 冷啟動、非同步播片與 ±10 ms 精準聲畫同步**：載入影片後背景預解 PTS 時間表與首 6 幀畫面、按播放非同步啟動零阻塞（`<1 ms` UI 返回）、按停非同步回收免卡頓且零尾音；修復 PySide6 6.12 `QtAudio.State` 音訊主時鐘並補償 WASAPI 輸出緩衝延遲，實現全片與代理實測 **`±10 ms` 精準聲畫同步**，並以顯存縮放與過期跳幀杜絕 4K60 HDR 直播慢動作。
+- **保留段落區間 Proxy（±2.5s 緩衝）與重型片源 Auto Proxy**：針對 4K60、>80 Mbps、4K 10-bit 4:2:2 與 4K 10-bit HDR 自動背景生成 720p 短 GOP 代理；剪段覆蓋率 `<80%` 時自動僅為保留段落（前後各加 `±2.5 s` 緩衝）建立區間代理，並以低優先權執行、播片／追蹤／匯出自動讓路、暫停後自動續轉（右鍵可隨時切換與重建）。
+- **非破壞性段落刪除、保留區間 12 格選角、`▶ 頭`/`▶ 尾` 2.5s 試播與 Audio Scrubbing 拖軸聽聲**：`[ 剪輯 ]` 分頁段落卡提供 `✕` 非破壞性刪除按鈕（支援 `Ctrl+Z` 復原與重設全片，自動保護至少保留 1 個啟用段）；Pick Target 12 格選角、單格 `↻` 重抽與 AI 追蹤均嚴格限於保留段落區間內；支援時間軸／邊界拖曳與起止微調即時 **Audio Scrubbing 拖軸聽聲**（工具列 `🎧` 開關）及 **`▶ 頭` / `▶ 尾` 2.5 秒邊界試播**（同步預覽 Intro/Outro 黑場與音量淡出）。
 - **32× 4K60 非同步極速拖軸 ＋ 全 GPU 4 級硬體短 GOP 預覽代理**：4 級硬體管線（`NVDEC → scale_cuda → h264_nvenc`、`−g 15 −bf 0`）令 4K60 預覽代理生成提速 **3.2×**；結合背景非同步合併解碼器與 RAM 自適應 LRU 快取（256/512/1024 MB），4K60 時間軸拖曳延遲暴降 **32×**，放大檢視（`>1.5×`）拖動保持流暢並於放手 `150 ms` 後自動回讀高清原片。
 - **Smart Converge 局部橋接重鎖 ＋ 右鍵非目標排斥 ＋ 兩級黃／紅警告分級**：Re-Lock 預設自動偵測與後方健康軌跡重疊（`IoU ≥ 0.70` 且身份一致）即早停無縫拼接（亦可勾選強制重追至段尾）；支援於重鎖畫布右鍵排斥錯鎖人物（可隨時清除還原，不污染原始樣本庫）；時間軸以低調淺黃／鮮紅區分無害短暫微縫隙與高風險紅位，並提供一鍵跳轉紅位。
 - **遠近鏡自適應 1280p 追蹤 ＋ 三態交錯狀態機 ＋ 防 LED 誤鎖**：整合 YOLO11n、ArcFace 人臉辨識與自適應服裝權重 Re-ID；偵測到全景遠鏡小臉時自動升級至 1280p 推論，搭配 `TRACKING / OCCLUDED_COAST / REACQUIRE` 三態交錯保護、交錯後快速複核＆Sibling Swap、黃燈即時複核排程與 **Anti-LED 大螢幕防誤鎖**。
-- **防揮手抽動物理限幅 ＋ 直片防手震模式 ＋ 預覽聲畫同步**：升級 Smart Core 單邊揮手抑制與 Stationary Lock 零相位速度／加速度物理限幅，根治大幅揮手及短縫隙鏡頭抽動；內建原生直片與手機 `rotate=90/270` 直片防手震模式、動態 Auto Zoom 及 80ms 低延遲即時靜音預覽。
+- **防揮手抽動物理限幅 ＋ 直片防手震模式 ＋ ±10 ms 聲畫同步預覽**：升級 Smart Core 單邊揮手抑制與 Stationary Lock 零相位速度／加速度物理限幅，根治大幅揮手及短縫隙鏡頭抽動；內建原生直片與手機 `rotate=90/270` 直片防手震模式、動態 Auto Zoom 及 `±10 ms` 精準聲畫同步零尾音預覽。
 - **126 fps 2K60 GPU 極速匯出與智慧推薦**：支援 H.264 / H.265（8-bit 及 10-bit `main10`）、ProRes 422、DNxHR 與 AV1；自動依原片位深推薦 2K H.264（8-bit 社群通用）或 H.265 10-bit（防止舞台燈光色帶），保留色彩中繼資料並支援無損音訊直通（`-c:a copy`）。
 - **Timeline Pro 音訊聲浪剪輯與智能分段**：提供 1×–20× DaVinci 風格時間軸縮放平移、背景聲浪圖、段落邊界拖拉微調、Smart Cut 長離場剪輯建議、4 種實時轉場及合併／批次獨立匯出。
 - **DaVinci 等級調色示波器與統一 33³ 3D LUT**：具備 RGB 直方圖、Rec.709 矢量示波器、臉部局部 Skin ROI、7 向量分色、`.cube` 3D LUT 與獨立調色預設集，確保預覽與匯出色彩一致。
@@ -156,7 +181,7 @@ If you enjoy this tool and it helps you with your fancams, please show lots of l
 - **6 步互動聚光燈教學與四語介面**：首次啟動自動偵測系統語系，支援繁體中文、English、日本語與 한국어即時切換；內建 720p 流暢預覽代理與 60 步全域復原／重做。
 
 ### 快速開始
-1. **免安裝公開版（推薦）**：前往 Releases 下載 `AutoFancamStudio_v3.2.0_Public` 壓縮檔，**完整解壓縮**後執行 `AutoFancamStudio.exe`。首次啟動時內建下載視窗將引導您從官方上游直接下載必要 AI 模型至 `models/` 資料夾。
+1. **免安裝公開版（推薦）**：前往 Releases 下載 `AutoFancamStudio_v3.3.0_Public` 壓縮檔，**完整解壓縮**後執行 `AutoFancamStudio.exe`。首次啟動時內建下載視窗將引導您從官方上游直接下載必要 AI 模型至 `models/` 資料夾。
 2. **源碼執行**：建立 Python 虛擬環境、安裝對應 CUDA 版本 PyTorch 與 `requirements.txt` 後，執行 `.\.venv\Scripts\python.exe main.py`。
 
 ### 授權與聲明

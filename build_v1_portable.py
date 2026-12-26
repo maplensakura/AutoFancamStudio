@@ -1,4 +1,4 @@
-"""Build portable offline Windows --onedir distribution for AutoFancam Studio v3.2.0."""
+"""Build portable offline Windows --onedir distribution for AutoFancam Studio v3.3.0."""
 
 from __future__ import annotations
 
@@ -35,28 +35,36 @@ README_TEXT = f"""==============================================================
 ------------------------------------------------------------------------
 1. 開啟影片與起手分流 (Open Video: Trim First or Pick Target):
    點擊「開啟影片」或直接將舞台直拍／橫拍影片拖曳入視窗；載入後可選擇：
-   - ✂️ 先剪輯片段：先於時間軸或 [剪輯] 分頁切段、停用無關片段（只針對啟用段抽樣與追蹤）。
+   - ✂️ 先剪輯片段：先於時間軸或 [剪輯] 分頁切段、停用或刪除無關片段（12 格 Pick Target 抽幀、單格 ↻ 重抽與 AI 追蹤均嚴格限於保留段落內）。
    - 🎯 直接全片選取目標：跳轉至 Pick Target 多影格鎖定目標人物。
 
-2. 多段專業時間軸剪輯 (Timeline Pro & Smart Cut):
+2. 多段專業時間軸剪輯、拖軸聽聲、2.5s 邊界試播與片頭／片尾淡入淡出 (Timeline Pro, Audio Scrubbing, Boundary Preview & Intro/Outro Fade):
    - 音訊聲浪圖覆蓋層（自動低採樣抽音，無音軌安全略過），方便對準靜音與講話起落點。
+   - 即時音訊拖軸預覽（Audio Scrubbing）：拖曳時間軸、調整段落白線邊界或點擊起止 ±0.1s 微調時即時播放防爆音短音訊片段（工具列 🎧 按鈕可隨時開關並自動記憶），輕鬆聽聲對準節拍與斷句。
    - DaVinci 風格時間軸縮放與平移（1x–20x）：Ctrl+滾輪 / Ctrl+= / Ctrl+- 縮放、中鍵拖曳或 Shift+滾輪平移、Shift+Z 一鍵還原全覽、播放自動跟隨捲動。
-   - 段落邊界 Fine-Tune：直接拖拉啟用段左右邊緣（即時預覽邊界幀，放手計 1 步 Undo），或於 [剪輯] 分頁用 ±0.10s 微調按鈕與 SpinBox 精準設定起止時間。
+   - 段落邊界 Fine-Tune、▶ 頭 / ▶ 尾 2.5s 試播與非破壞性刪除：直接拖拉啟用段左右邊緣、於 [剪輯] 分頁用 ±0.10s 即時微調起止時間、點擊「▶ 頭」或「▶ 尾」試播 2.5 秒邊界（同步預覽 Intro/Outro 黑場與聲音淡出並自動停定於邊界格），或點擊段落卡 ✕ 非破壞性刪除段落（支援 Ctrl+Z 復原與一鍵重設全片，至少保留 1 個啟用段）。
+   - 獨立片頭淡入 / 片尾淡出（Intro / Outro Master Fade）：獨立於段落過渡，於浮水印合成後將畫面、浮水印與音訊同步淡入／淡出純黑（0.10–5.00s，具 0.5s / 1.0s 快捷鍵；批次匯出時各段獨立套用）。
    - 快捷鍵：I / O / S / Delete（停用段），具文字輸入框防誤觸保護。
    - 追蹤完成後提供 Smart Cut Advisor 智能剪輯建議（非破壞式預覽與套用）。
 
-3. 目標追蹤、防誤鎖、局部橋接重鎖與兩級警告 (Adaptive 1280p Tracking, Smart Converge Re-Lock & Two-Tier Warnings):
+3. 自動 HDR → SDR（BT.709）色調映射 (Auto HDR → SDR Tone-Mapping):
+   - 自動偵測 10-bit HDR10 (PQ) 與 HLG 飯拍原片，透過 1D-Shaper + BT.2020→BT.709 + 靜態峰值 Hable 色調映射（CUDA / CPU 一致），在即時預覽、720p 代理、AI 追蹤與最終匯出四處保持色彩自然一致並輸出標準 BT.709 標籤，徹底杜絕灰白發霧與亮度呼吸閃爍；普通 SDR 片源 0% 額外開銷。
+   - 預覽工具列自動顯示可點按的「HDR → SDR」徽章，支援一鍵切換並納入 Undo/Redo。
+
+4. 目標追蹤、防誤鎖、局部橋接重鎖與兩級警告 (Adaptive 1280p Tracking, Smart Converge Re-Lock & Two-Tier Warnings):
    - 遠近鏡自適應 1280p 追蹤代理：偵測到全景遠鏡小臉時自動升級至 1280p 推論並結合服裝分離度加權，大幅減少制服群舞場掉軌。
    - 三態交錯滑行狀態機（TRACKING / OCCLUDED_COAST / REACQUIRE）＋ 交錯後快速複核＆Sibling Swap ＋ 黃燈即時複核排程，嚴防交錯誤殺與靜默換人。
    - 內建舞台 LED 大螢幕防誤鎖（Anti-LED Jumbotron Guard）：體型突變過濾、同幀雙重命中留守真人與懸空門檻保護。
    - 兩級黃／紅時間軸警告分級：自動區分已平滑接回的短暫黃色提示與需人工檢視的高風險紅色警告，支援一鍵跳轉紅位。
-   - 每格縮圖右上角「↻」可獨立重抽附近時間點；「Re-Lock」預設啟用 Smart Converge 局部橋接早停（自動與後方健康軌跡無縫拼接，亦可勾選強制重追蹤至段落結尾），並支援於畫布右鍵排斥非目標人物（可隨時清除還原，不污染原始 IdentityBank）。
+   - 每格縮圖右上角「↻」可於所屬保留段落內獨立重抽附近時間點；「Re-Lock」預設啟用 Smart Converge 局部橋接早停（自動與後方健康軌跡無縫拼接，亦可勾選強制重追蹤至段落結尾），並支援於畫布右鍵排斥非目標人物（可隨時清除還原，不污染原始 IdentityBank）。
 
-4. 絲滑 4K60 非同步拖軸、全 GPU 短 GOP 預覽代理與 60 步 Undo/Redo:
+5. 0 Freeze 非同步播片、±10ms 聲畫同步、保留段落區間 Proxy 與 60 步 Undo/Redo:
+   - 載入影片後背景自動預讀 PTS 時間表與首 6 幀畫面（用戶拖軸即搶佔），按下播放於背景非同步啟動視訊與音訊管線（主介面 <1ms 阻塞），按停非同步快速回收免卡頓且零尾音；修復 PySide6 6.12 音訊主時鐘並補償 WASAPI 輸出延遲，達成全片與代理實測 ±10ms 精準聲畫同步，並以顯存縮放與過期跳幀杜絕 4K60 HDR 直播慢動作。
+   - 保留段落區間 Proxy 與智能 Auto Proxy：針對 4K60、>80 Mbps 高碼率、4K 10-bit 4:2:2 及 4K 10-bit HDR 重型片源自動於背景低優先權生成 720p 短 GOP 代理；剪段覆蓋率低於 80% 時自動僅為保留段落（前後各加 ±2.5s 緩衝）建立區間代理，播片／AI 追蹤／匯出期間自動靜默讓路、暫停後自動續轉，右鍵可隨時切換或重建。
    - 4 級硬體優先 720p 短 GOP 預覽代理（NVDEC + scale_cuda + h264_nvenc 全顯存生成，一鍵建置／切換／關閉自動清理），結合背景非同步合併解碼器與 RAM 自適應 LRU 影格快取，4K60 時間軸拖曳延遲大幅降低；放大檢視（>1.5x）拖動時維持流暢代理並於放手停定後自動背景補讀高清原片。
-   - 80ms 低延遲音訊緩衝與 Pause 即時靜音，支援 GPU 33^3 LUT 快取、實時 4 種轉場預覽（Hard Cut / Cross Dissolve / Dip to Black / Dip to White）、右上角 LOCKED / FOLLOWING / LOST 狀態膠囊與全域 60 步 Undo/Redo（Ctrl+Z / Ctrl+Y / Ctrl+Shift+Z）。
+   - 支援預覽同步 Intro/Outro 音量淡入淡出、GPU 33^3 LUT 快取、實時 4 種轉場預覽（Hard Cut / Cross Dissolve / Dip to Black / Dip to White）、右上角 LOCKED / FOLLOWING / LOST 狀態膠囊與全域 60 步 Undo/Redo（Ctrl+Z / Ctrl+Y / Ctrl+Shift+Z）。
 
-5. 構圖、防揮手抽動物理限幅、專業調色與浮水印 (Framing / Color / Watermark):
+6. 構圖、防揮手抽動物理限幅、專業調色與浮水印 (Framing / Color / Watermark):
    - 升級版 Smart Core（單邊揮手不對稱抑制＋掉臉偏移保持）與 Stationary Lock 零相位速度／加速度物理限幅，有效消除大幅揮手與短縫隙鏡頭抽動。
    - 內建直片防手震模式（Vertical Stabilize Mode，支援原生直片與手機 rotate=90/270 Display Matrix）及動態 Auto Zoom（防舉手呼吸死區＋零黑角保護）。
    - 支援 9:16、2:3、3:2、4:5、3:4、1:1、16:9 及 Custom 自訂比例／解像度（mod-2 偶數防呆）。
@@ -64,9 +72,9 @@ README_TEXT = f"""==============================================================
    - 浮水印支援掃描 Windows 系統字型與匯入自訂字型至 fonts/，拖曳時具 ±1.5% 水平／垂直中線磁吸輔助線。
    - Top Bar 左側提供四語即時切換（繁體中文 / English / 日本語 / 한국어）。
 
-6. 智慧推薦與多段匯出 (Smart Auto Export / Merge & Batch Split):
+7. 智慧推薦與多段匯出 (Smart Auto Export / Merge & Batch Split):
    - [匯出設定] 分頁自動分析原片並推薦解像度、10-bit Codec 與碼率；支援 10 種 Codec（H.264 / H.265 8-bit & 10-bit main10 / ProRes 422 Proxy/LT/Std / DNxHR SQ/HQ/HQX / AV1）。
-   - 多段剪輯支援 Merge 合併（4 種轉場＋Hard Cut 20ms 防爆音微淡入出／Cross Dissolve 交疊混音）或 Batch Split 逐段獨立輸出（自動清理檔名與取消無殘檔）；單段未剪輯維持無損 -c:a copy 直通。
+   - 多段剪輯支援 Merge 合併（4 種轉場＋Hard Cut 20ms 防爆音微淡入出／Cross Dissolve 交疊混音）或 Batch Split 逐段獨立輸出（自動清理檔名與取消無殘檔）；單段未剪輯且未開啟 Intro/Outro 淡入淡出時維持無損 -c:a copy 直通。
 
 ------------------------------------------------------------------------
 【硬體加速與自動降級 / Hardware & CPU Fallback】

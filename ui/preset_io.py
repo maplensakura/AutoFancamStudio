@@ -74,7 +74,13 @@ class StudioPreset:
     cq_tier: str = CQTier.NEAR_LOSSLESS.value
     cq_value: int = 15
     preserve_color_metadata: bool = True
+    hdr_to_sdr: bool = True
     copy_audio: bool = True
+    # v3.3.0 independent post-watermark Intro / Outro master fades (OFF by default)
+    intro_fade_enabled: bool = False
+    intro_fade_sec: float = 0.50
+    outro_fade_enabled: bool = False
+    outro_fade_sec: float = 0.50
 
     def to_export_config(self) -> ExportConfig:
         """Convert preset export settings into an ExportConfig instance."""
@@ -101,6 +107,7 @@ class StudioPreset:
             hevc_cq=cq,
             h264_cq=cq,
             preserve_color_metadata=bool(self.preserve_color_metadata),
+            hdr_to_sdr=bool(self.hdr_to_sdr),
             copy_audio=bool(self.copy_audio),
         )
 
@@ -135,7 +142,12 @@ class StudioPreset:
             "cq_tier": str(self.cq_tier),
             "cq_value": int(self.cq_value),
             "preserve_color_metadata": bool(self.preserve_color_metadata),
+            "hdr_to_sdr": bool(self.hdr_to_sdr),
             "copy_audio": bool(self.copy_audio),
+            "intro_fade_enabled": bool(self.intro_fade_enabled),
+            "intro_fade_sec": float(self.intro_fade_sec),
+            "outro_fade_enabled": bool(self.outro_fade_enabled),
+            "outro_fade_sec": float(self.outro_fade_sec),
         }
 
     @classmethod
@@ -218,7 +230,12 @@ class StudioPreset:
             cq_tier=cq_tier,
             cq_value=cq_val,
             preserve_color_metadata=bool(data.get("preserve_color_metadata", True)),
+            hdr_to_sdr=bool(data.get("hdr_to_sdr", True)),
             copy_audio=bool(data.get("copy_audio", True)),
+            intro_fade_enabled=bool(data.get("intro_fade_enabled", False)),
+            intro_fade_sec=max(0.10, min(5.00, float(data.get("intro_fade_sec", 0.50)))),
+            outro_fade_enabled=bool(data.get("outro_fade_enabled", False)),
+            outro_fade_sec=max(0.10, min(5.00, float(data.get("outro_fade_sec", 0.50)))),
         )
 
     def save_json(self, path: str | Path) -> Path:

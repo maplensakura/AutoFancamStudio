@@ -31,6 +31,7 @@ from .color_grade import (
     write_cube_lut,
 )
 from .env_check import ffmpeg_supports_encoder, find_ffmpeg
+from .hdr_tonemap import tonemap_bgr01_tensor, tonemap_bgr_numpy
 from .paths import safe_cuda_available, safe_fp16_available, subprocess_no_window_kwargs
 from .segments import (
     ExportMode,
@@ -39,6 +40,7 @@ from .segments import (
     VideoSegment,
     build_segment_output_filename,
     clamp_transition_duration,
+    resolve_master_fade_durations,
 )
 from .tracker import TrackResult
 from .transform import (
@@ -667,6 +669,7 @@ class ExportConfig:
     x264_preset: str = "medium"
     svtav1_preset: int = 6
     preserve_color_metadata: bool = True
+    hdr_to_sdr: bool = False
     copy_audio: bool = True
     allow_audio_fallback: bool = True
     use_gpu_grade: bool = True
@@ -911,9 +914,20 @@ def build_segment_audio_filtergraph(
     if not (has_audio and copy_audio):
         return (None, [], "none")
 
-    q_segs, q_seams, _ = quantize_segment_plan(segment_plan, target_fps)
+    q_segs, q_seams, total_out_frames = quantize_segment_plan(segment_plan, target_fps)
     if not q_segs:
         return (None, [], "none")
+
+    fps = max(1.0, float(target_fps))
+    total_out_dur = total_out_frames / fps
+    eff_in, eff_out = resolve_master_fade_durations(
+        total_out_dur,
+        segment_plan.intro_fade_enabled,
+        segment_plan.intro_fade_sec,
+        segment_plan.outro_fade_enabled,
+        segment_plan.outro_fade_sec,
+    )
+    has_master_fade = (eff_in > 1e-4) or (eff_out > 1e-4)
 
     ext = container_ext.strip().lower()
     if ext == ".mov":
@@ -927,15 +941,15 @@ def build_segment_audio_filtergraph(
     filters: list[str] = []
     for i, seg in enumerate(q_segs):
         start = max(0.0, seg.start_sec)
-        dur = max(1.0 / max(1.0, float(target_fps)), seg.duration_sec)
+        dur = max(1.0 / fps, seg.duration_sec)
         chain: list[str] = [
             f"atrim=start={start:.6f}:duration={dur:.6f}",
             "asetpts=PTS-STARTPTS",
         ]
 
-        # Left boundary fade-in
+        # Left boundary fade-in (skip outer 20ms micro-fade when master intro fade is active)
         if i == 0:
-            if start > 0.005:
+            if start > 0.005 and eff_in <= 1e-4:
                 d_in = min(0.020, 0.25 * dur)
                 chain.append(f"afade=t=in:st=0:d={d_in:.6f}")
         else:
@@ -952,10 +966,11 @@ def build_segment_audio_filtergraph(
                 if d_in > 1e-4:
                     chain.append(f"afade=t=in:st=0:d={d_in:.6f}:curve=tri")
 
-        # Right boundary fade-out
+        # Right boundary fade-out (skip outer 20ms micro-fade when master outro fade is active)
         if i == k - 1:
             if (
-                segment_plan.duration_sec > 0.0
+                eff_out <= 1e-4
+                and segment_plan.duration_sec > 0.0
                 and (segment_plan.duration_sec - seg.end_sec) > 0.005
             ):
                 d_out = min(0.020, 0.25 * dur)
@@ -978,21 +993,23 @@ def build_segment_audio_filtergraph(
                     st_out = max(0.0, dur - d_out)
                     chain.append(f"afade=t=out:st={st_out:.6f}:d={d_out:.6f}:curve=tri")
 
-        out_pad = "[aout]" if k == 1 else f"[a{i}]"
+        bus_lbl = "[amaster]" if has_master_fade else "[aout]"
+        out_pad = bus_lbl if k == 1 else f"[a{i}]"
         filters.append(f"[{input_index}:a]{','.join(chain)}{out_pad}")
 
     if k > 1:
+        bus_lbl = "[amaster]" if has_master_fade else "[aout]"
         has_cross = any(
             sm.transition_type == TransitionType.CROSS_DISSOLVE for sm in q_seams
         )
         if not has_cross:
             pads = "".join(f"[a{i}]" for i in range(k))
-            filters.append(f"{pads}concat=n={k}:v=0:a=1[aout]")
+            filters.append(f"{pads}concat=n={k}:v=0:a=1{bus_lbl}")
         else:
             cur = "[a0]"
             for j in range(k - 1):
                 nxt = f"[a{j + 1}]"
-                out_lbl = "[aout]" if j == k - 2 else f"[amix{j + 1}]"
+                out_lbl = bus_lbl if j == k - 2 else f"[amix{j + 1}]"
                 seam = q_seams[j]
                 if seam.transition_type == TransitionType.CROSS_DISSOLVE:
                     filters.append(
@@ -1002,7 +1019,28 @@ def build_segment_audio_filtergraph(
                     filters.append(f"{cur}{nxt}concat=n=2:v=0:a=1{out_lbl}")
                 cur = out_lbl
 
+    if has_master_fade:
+        master_chain: list[str] = []
+        if eff_in > 1e-4:
+            master_chain.append(f"afade=t=in:st=0:d={eff_in:.6f}:curve=tri")
+        if eff_out > 1e-4:
+            st_m_out = max(0.0, total_out_dur - eff_out)
+            master_chain.append(f"afade=t=out:st={st_m_out:.6f}:d={eff_out:.6f}:curve=tri")
+        filters.append(f"[amaster]{','.join(master_chain)}[aout]")
+
     return (";".join(filters), audio_codec_args, audio_mode)
+
+
+def _effective_hdr_to_sdr(meta: VideoMetadata, config: ExportConfig) -> bool:
+    """Return True when source is HDR (PQ/HLG) and HDR -> SDR tone-mapping is enabled."""
+    return bool(config.hdr_to_sdr and meta.is_hdr_source())
+
+
+def _effective_output_color(meta: VideoMetadata, config: ExportConfig) -> ColorMetadata:
+    """Return canonical BT.709 SDR tags when HDR -> SDR is active, else source color metadata."""
+    if _effective_hdr_to_sdr(meta, config):
+        return ColorMetadata.sdr_bt709(color_range="tv")
+    return meta.color
 
 
 def _should_prefer_cpu_decode(meta: VideoMetadata, use_hw_decode: bool) -> bool:
@@ -1086,6 +1124,8 @@ class GPUFrameRenderer:
         apply_grade_on_gpu: bool = True,
         use_fp16_lut: bool = True,
         profile_gpu_events: bool = False,
+        out_color_meta: ColorMetadata | None = None,
+        hdr_to_sdr: bool = False,
     ) -> None:
         import torch
 
@@ -1097,6 +1137,16 @@ class GPUFrameRenderer:
         self.grade_params = grade_params
         self.watermark_cfg = watermark_cfg
         self.apply_grade_on_gpu = bool(apply_grade_on_gpu)
+        self._in_color_meta = color_meta
+        self.hdr_to_sdr = bool(hdr_to_sdr and color_meta is not None and color_meta.is_hdr())
+        self._out_color_meta = (
+            out_color_meta
+            if out_color_meta is not None
+            else (ColorMetadata.sdr_bt709("tv") if self.hdr_to_sdr else color_meta)
+        )
+        self._in_is_full_range = bool(
+            (self._in_color_meta.color_range if self._in_color_meta else None) == "pc"
+        )
         if use_fp16_lut:
             fp16_ok, fp16_reason = safe_fp16_available()
             self.use_fp16_lut = bool(fp16_ok)
@@ -1111,8 +1161,9 @@ class GPUFrameRenderer:
         self.out_w = max(2, int(transform_params.output_width))
         self.out_h = max(2, int(transform_params.output_height))
 
+        # Input YUV -> BGR matrix uses source color metadata (e.g. BT.2020 for HDR)
         self._kr, self._kb, self._y_off, self._y_scale, self._c_scale = _yuv_matrix_coeffs(
-            color_meta
+            self._in_color_meta
         )
         self._kg = 1.0 - self._kr - self._kb
         self._cr_to_r = 2.0 * (1.0 - self._kr)
@@ -1136,21 +1187,25 @@ class GPUFrameRenderer:
         self._m_yuv2bgr = torch.tensor(m_yuv2bgr, device=self.device, dtype=torch.float32)
         self._b_yuv2bgr = torch.tensor(b_yuv2bgr, device=self.device, dtype=torch.float32)
 
-        # Fused BGR [0..1] -> NV12 (Y and UV) matrices matching exact output color_meta range/matrix
-        y_range = 255.0 / self._y_scale
-        c_range = 255.0 / self._c_scale
-        self._y_clamp = (16.0, 235.0) if self._y_off > 0.0 else (0.0, 255.0)
-        self._c_clamp = (16.0, 240.0) if self._y_off > 0.0 else (0.0, 255.0)
-        cb_den = 2.0 * (1.0 - self._kb)
-        cr_den = 2.0 * (1.0 - self._kr)
-        m_bgr2y = [self._kb * y_range, self._kg * y_range, self._kr * y_range]
+        # Output BGR [0..1] -> NV12 matrices use target output color metadata (BT.709 when HDR->SDR)
+        out_kr, out_kb, out_y_off, out_y_scale, out_c_scale = _yuv_matrix_coeffs(
+            self._out_color_meta
+        )
+        out_kg = 1.0 - out_kr - out_kb
+        y_range = 255.0 / out_y_scale
+        c_range = 255.0 / out_c_scale
+        self._y_clamp = (16.0, 235.0) if out_y_off > 0.0 else (0.0, 255.0)
+        self._c_clamp = (16.0, 240.0) if out_y_off > 0.0 else (0.0, 255.0)
+        cb_den = 2.0 * (1.0 - out_kb)
+        cr_den = 2.0 * (1.0 - out_kr)
+        m_bgr2y = [out_kb * y_range, out_kg * y_range, out_kr * y_range]
         m_bgr2uv = [
-            [((1.0 - self._kb) / cb_den) * c_range, (-self._kb / cr_den) * c_range],
-            [(-self._kg / cb_den) * c_range, (-self._kg / cr_den) * c_range],
-            [(-self._kr / cb_den) * c_range, ((1.0 - self._kr) / cr_den) * c_range],
+            [((1.0 - out_kb) / cb_den) * c_range, (-out_kb / cr_den) * c_range],
+            [(-out_kg / cb_den) * c_range, (-out_kg / cr_den) * c_range],
+            [(-out_kr / cb_den) * c_range, ((1.0 - out_kr) / cr_den) * c_range],
         ]
         self._m_bgr2y_f32 = torch.tensor(m_bgr2y, device=self.device, dtype=torch.float32).view(3, 1)
-        self._b_bgr2y_f32 = torch.tensor([self._y_off], device=self.device, dtype=torch.float32)
+        self._b_bgr2y_f32 = torch.tensor([out_y_off], device=self.device, dtype=torch.float32)
         self._m_bgr2uv_f32 = torch.tensor(m_bgr2uv, device=self.device, dtype=torch.float32)
         self._b_bgr2uv_f32 = torch.tensor([128.0, 128.0], device=self.device, dtype=torch.float32)
         self._m_bgr2y_f16 = self._m_bgr2y_f32.half()
@@ -1243,11 +1298,16 @@ class GPUFrameRenderer:
         return self._pinned_upload_flat("_pin_in", arr)
 
     def _pinned_upload_flat(self, attr: str, arr: np.ndarray):
-        """Copy contiguous or strided 2D/3D uint8 slice into event-synced pinned ring & upload."""
+        """Copy contiguous or strided 2D/3D uint8/uint16 slice into event-synced pinned ring & upload."""
         import torch
 
-        if arr.dtype != np.uint8:
+        is_u16 = arr.dtype == np.uint16
+        if not is_u16 and arr.dtype != np.uint8:
             arr = np.asarray(arr, dtype=np.uint8)
+        if is_u16 and not hasattr(torch, "uint16"):
+            return torch.from_numpy(arr.astype(np.int32, copy=False)).to(
+                self.device, non_blocking=False
+            )
 
         ring = self._pin_rings.get(attr)
         if ring is None:
@@ -1264,13 +1324,16 @@ class GPUFrameRenderer:
         if h2d_ev is not None:
             h2d_ev.synchronize()
 
-        nbytes = int(arr.size)
+        nbytes = int(arr.nbytes)
         buf = slot[0]
         if buf is None or int(buf.numel()) < nbytes:
-            buf = torch.empty((max(nbytes, 1),), dtype=torch.uint8, pin_memory=True)
+            buf = torch.empty((max(nbytes, 2),), dtype=torch.uint8, pin_memory=True)
             slot[0] = buf
 
-        view = buf[:nbytes].view(arr.shape)
+        if is_u16:
+            view = buf[:nbytes].view(torch.uint16).view(arr.shape)
+        else:
+            view = buf[:nbytes].view(arr.shape)
         np.copyto(view.numpy(), arr, casting="no")
         t_gpu = view.to(self.device, non_blocking=True)
 
@@ -1485,6 +1548,13 @@ class GPUFrameRenderer:
             disp_w = int(y_p.shape[3])
             mat_use = matrix if matrix is not None else compute_clamped_affine(disp_w, disp_h, center_xy, eff_tp)[0]
 
+        if fmt == "yuv420p10le":
+            # Exact 10-bit [0..1023] -> 8-bit-equivalent [0..255] float scaling:
+            # limited tv: 64/4=16, 876/4=219, 512/4=128, 896/4=224 (exact); full pc: 255/1023.
+            scale_10 = (255.0 / 1023.0) if self._in_is_full_range else 0.25
+            y_p.mul_(scale_10)
+            uv_p.mul_(scale_10)
+
         theta_np = affine_to_torch_theta(mat_use, disp_w, disp_h, self.out_w, self.out_h)
         gy, gy_uv = self._get_affine_grids(theta_np, disp_w, disp_h, need_uv=True)
 
@@ -1530,7 +1600,8 @@ class GPUFrameRenderer:
         if self._ev0 is not None:
             self._ev0.record()
 
-        src_nchw = t_u8.permute(2, 0, 1).unsqueeze(0).float().mul_(1.0 / 255.0)
+        inv_scale = (1.0 / 65535.0) if frame_bgr.dtype == np.uint16 else (1.0 / 255.0)
+        src_nchw = t_u8.permute(2, 0, 1).unsqueeze(0).float().mul_(inv_scale)
         theta_np = affine_to_torch_theta(mat_use, disp_w, disp_h, self.out_w, self.out_h)
         grid, _ = self._get_affine_grids(theta_np, disp_w, disp_h, need_uv=False)
         warped = F.grid_sample(
@@ -1583,6 +1654,7 @@ class GPUFrameRenderer:
         out_pin,
         zoom_override: float | None,
         async_d2h: bool,
+        master_fade_gain: float = 1.0,
     ):
         """Zero-permute NCHW fast path for 8-bit NVENC export (ROI -> FP32 warp -> FP16 LUT -> WM -> NV12)."""
         import torch
@@ -1709,6 +1781,10 @@ class GPUFrameRenderer:
                     self._wm_fg16_chw * self._wm_alpha16_chw + roi * self._wm_1m_alpha16_chw
                 )
 
+            # Stage 5: Post-watermark master fade (fades video + watermark together to pure black)
+            if master_fade_gain < 0.9999:
+                bgr_nchw.mul_(max(0.0, float(master_fade_gain)))
+
             out_u8 = self._bgr_nchw_to_nv12_gpu(bgr_nchw)
 
             if async_d2h and out_pin is not None:
@@ -1743,7 +1819,7 @@ class GPUFrameRenderer:
         import torch
 
         with torch.inference_mode():
-            if fmt in ("nv12", "yuv420p"):
+            if fmt in ("nv12", "yuv420p", "yuv420p10le"):
                 t_bgr_01 = self._warp_yuv_to_bgr01(
                     frame_arr,
                     fmt,
@@ -1759,6 +1835,8 @@ class GPUFrameRenderer:
                     center_xy,
                     zoom_override=zoom_override,
                 )
+            if self.hdr_to_sdr:
+                t_bgr_01 = tonemap_bgr01_tensor(t_bgr_01, self._in_color_meta)
             if self._ev1 is not None:
                 self._ev1.record()
             if self._lut_tensor is not None:
@@ -1777,8 +1855,9 @@ class GPUFrameRenderer:
         in_place: bool = True,
         output_format: str = "bgr24",
         async_d2h: bool = False,
+        master_fade_gain: float = 1.0,
     ):
-        """Stage 4: Composite watermark ROI onto graded frame and download BGR24 or NV12."""
+        """Stage 4 + Stage 5: Composite watermark ROI, apply optional post-watermark master fade, and download."""
         import torch
 
         with torch.inference_mode():
@@ -1811,6 +1890,10 @@ class GPUFrameRenderer:
 
             if self._ev3 is not None:
                 self._ev3.record()
+
+            # Stage 5: Post-watermark master fade (fades video + watermark together to pure black)
+            if master_fade_gain < 0.9999:
+                t_bgr_01.mul_(max(0.0, float(master_fade_gain)))
 
             if output_format == "nv12":
                 out_u8 = self._bgr01_to_nv12_gpu(t_bgr_01)
@@ -1880,10 +1963,13 @@ class GPUFrameRenderer:
         zoom_override: float | None = None,
         output_format: str = "bgr24",
         async_d2h: bool = False,
+        master_fade_gain: float = 1.0,
     ):
         """Warp YUV420/NV12 on GPU before YUV->BGR conversion, then grade & watermark."""
         if (
             output_format == "nv12"
+            and fmt in ("nv12", "yuv420p")
+            and not self.hdr_to_sdr
             and self.use_fp16_lut
             and not self.profile_gpu_events
             and (self.apply_grade_on_gpu or self.grade_params.is_identity())
@@ -1898,6 +1984,7 @@ class GPUFrameRenderer:
                 out_pin=out_pin,
                 zoom_override=zoom_override,
                 async_d2h=async_d2h,
+                master_fade_gain=master_fade_gain,
             )
         t_bgr_01 = self.render_graded_only(
             yuv_arr,
@@ -1915,6 +2002,7 @@ class GPUFrameRenderer:
             in_place=True,
             output_format=output_format,
             async_d2h=async_d2h,
+            master_fade_gain=master_fade_gain,
         )
 
     def render_bgr(
@@ -1925,6 +2013,7 @@ class GPUFrameRenderer:
         zoom_override: float | None = None,
         output_format: str = "bgr24",
         async_d2h: bool = False,
+        master_fade_gain: float = 1.0,
     ):
         """Warp post-rotation BGR24 on GPU (bicubic), then grade & watermark."""
         t_bgr_01 = self.render_graded_only(
@@ -1943,6 +2032,7 @@ class GPUFrameRenderer:
             in_place=True,
             output_format=output_format,
             async_d2h=async_d2h,
+            master_fade_gain=master_fade_gain,
         )
 
 
@@ -1950,10 +2040,12 @@ def _iter_export_frames(
     source_video: str | Path,
     meta: VideoMetadata,
     use_hw_decode: bool = True,
+    preserve_10bit: bool = False,
 ) -> Iterator[tuple[int, float, str, np.ndarray, str, int, int, int]]:
-    """Fast PyAV export decoder: CUDA HWAccel nv12 -> CPU AUTO yuv420p -> CPU bgr24."""
+    """Fast PyAV export decoder: CUDA HWAccel nv12/yuv420p10le -> CPU yuv420p/10le -> bgr24/bgr48le."""
     fps = meta.fps if meta.fps > 1e-3 else 30.0
     rotation = meta.rotation
+    keep_10bit = bool(preserve_10bit)
 
     def _calc_pts(frame: av.VideoFrame, stream: av.video.stream.VideoStream, idx: int) -> float:
         if frame.pts is not None and stream.time_base is not None:
@@ -1967,8 +2059,8 @@ def _iter_export_frames(
     dec_gen = None
     first_frame = None
     first_arr = None
-    fmt = "bgr24"
-    backend = "pyav_cpu_bgr24"
+    fmt = "bgr48le" if keep_10bit else "bgr24"
+    backend = "pyav_cpu_bgr48le" if keep_10bit else "pyav_cpu_bgr24"
 
     if use_hw_decode and not _should_prefer_cpu_decode(meta, use_hw_decode):
         try:
@@ -1983,8 +2075,9 @@ def _iter_export_frames(
                 cand_gen = iter(cand_c.decode(cand_s))
                 fr = next(cand_gen, None)
                 if fr is not None:
-                    arr = fr.to_ndarray(format="nv12")
                     cw, ch = int(fr.width), int(fr.height)
+                    target_hw_fmt = "yuv420p10le" if keep_10bit else "nv12"
+                    arr = fr.to_ndarray(format=target_hw_fmt)
                     if (
                         cw % 2 == 0
                         and ch % 2 == 0
@@ -1996,8 +2089,10 @@ def _iter_export_frames(
                         dec_gen = cand_gen
                         first_frame = fr
                         first_arr = arr
-                        fmt = "nv12"
-                        backend = "pyav_cuda_nv12"
+                        fmt = target_hw_fmt
+                        backend = (
+                            "pyav_cuda_yuv420p10le" if keep_10bit else "pyav_cuda_nv12"
+                        )
             except Exception:
                 pass
             if container is None:
@@ -2015,17 +2110,33 @@ def _iter_export_frames(
             first_frame = fr
             cw, ch = int(fr.width), int(fr.height)
             pname = getattr(getattr(fr, "format", None), "name", "")
-            if pname in ("yuv420p", "yuvj420p") and cw % 2 == 0 and ch % 2 == 0:
-                arr = fr.to_ndarray(format="yuv420p")
-                if arr.ndim == 2 and arr.shape == (ch * 3 // 2, cw):
-                    first_arr = arr
-                    fmt = "yuv420p"
-                    backend = "pyav_cpu_yuv420p"
-            if first_arr is None:
-                bgr = fr.to_ndarray(format="bgr24")
-                first_arr = np.ascontiguousarray(_apply_rotation(bgr, rotation))
-                fmt = "bgr24"
-                backend = "pyav_cpu_bgr24"
+            if keep_10bit:
+                if pname in ("yuv420p10le", "p010le") and cw % 2 == 0 and ch % 2 == 0:
+                    try:
+                        arr = fr.to_ndarray(format="yuv420p10le")
+                        if arr.ndim == 2 and arr.shape == (ch * 3 // 2, cw):
+                            first_arr = arr
+                            fmt = "yuv420p10le"
+                            backend = "pyav_cpu_yuv420p10le"
+                    except Exception:
+                        first_arr = None
+                if first_arr is None:
+                    bgr16 = fr.to_ndarray(format="bgr48le")
+                    first_arr = np.ascontiguousarray(_apply_rotation(bgr16, rotation))
+                    fmt = "bgr48le"
+                    backend = "pyav_cpu_bgr48le"
+            else:
+                if pname in ("yuv420p", "yuvj420p") and cw % 2 == 0 and ch % 2 == 0:
+                    arr = fr.to_ndarray(format="yuv420p")
+                    if arr.ndim == 2 and arr.shape == (ch * 3 // 2, cw):
+                        first_arr = arr
+                        fmt = "yuv420p"
+                        backend = "pyav_cpu_yuv420p"
+                if first_arr is None:
+                    bgr = fr.to_ndarray(format="bgr24")
+                    first_arr = np.ascontiguousarray(_apply_rotation(bgr, rotation))
+                    fmt = "bgr24"
+                    backend = "pyav_cpu_bgr24"
 
     try:
         if first_frame is None or first_arr is None or stream is None or dec_gen is None:
@@ -2039,8 +2150,8 @@ def _iter_export_frames(
         idx = 1
         for fr in dec_gen:
             pts = _calc_pts(fr, stream, idx)
-            if fmt == "bgr24":
-                bgr = fr.to_ndarray(format="bgr24")
+            if fmt in ("bgr24", "bgr48le"):
+                bgr = fr.to_ndarray(format=fmt)
                 arr = np.ascontiguousarray(_apply_rotation(bgr, rotation))
             else:
                 arr = fr.to_ndarray(format=fmt)
@@ -2055,10 +2166,35 @@ def _iter_export_frames(
 
 
 def _to_bgr24_cpu(
-    arr: np.ndarray, fmt: str, coded_w: int, coded_h: int, rotation: int
+    arr: np.ndarray,
+    fmt: str,
+    coded_w: int,
+    coded_h: int,
+    rotation: int,
+    color_meta: ColorMetadata | None = None,
 ) -> np.ndarray:
-    if fmt == "bgr24":
+    if fmt in ("bgr24", "bgr48le"):
         return arr
+    if fmt == "yuv420p10le":
+        # Accurate 10-bit YUV420P10LE -> uint16 BGR48LE preserving HDR shadow precision
+        kr, kb, y_off, y_scale, c_scale = _yuv_matrix_coeffs(color_meta)
+        kg = 1.0 - kr - kb
+        is_pc = bool((color_meta.color_range if color_meta else None) == "pc")
+        scale_10 = (255.0 / 1023.0) if is_pc else 0.25
+        y_f = arr[:coded_h, :coded_w].astype(np.float32) * scale_10
+        u_rows = coded_h // 4
+        u_half = arr[coded_h : coded_h + u_rows, :coded_w].reshape(coded_h // 2, coded_w // 2).astype(np.float32) * scale_10
+        v_half = arr[coded_h + u_rows :, :coded_w].reshape(coded_h // 2, coded_w // 2).astype(np.float32) * scale_10
+        u_f = cv2.resize(u_half, (coded_w, coded_h), interpolation=cv2.INTER_LINEAR)
+        v_f = cv2.resize(v_half, (coded_w, coded_h), interpolation=cv2.INTER_LINEAR)
+        y_n = (y_f - y_off) * (y_scale / 255.0)
+        cb_n = (u_f - 128.0) * (c_scale / 255.0)
+        cr_n = (v_f - 128.0) * (c_scale / 255.0)
+        r = y_n + (2.0 * (1.0 - kr)) * cr_n
+        b = y_n + (2.0 * (1.0 - kb)) * cb_n
+        g = y_n - (2.0 * kr * (1.0 - kr) / kg) * cr_n - (2.0 * kb * (1.0 - kb) / kg) * cb_n
+        bgr16 = np.clip(np.round(np.stack((b, g, r), axis=-1) * 65535.0), 0.0, 65535.0).astype(np.uint16)
+        return np.ascontiguousarray(_apply_rotation(bgr16, rotation))
     if fmt == "nv12":
         bgr = cv2.cvtColor(arr, cv2.COLOR_YUV2BGR_NV12)
     else:
@@ -2075,6 +2211,7 @@ def _iter_segment_cfr_frames(
     use_hw_decode: bool = True,
     cancel_event: threading.Event | None = None,
     timing: ExportTiming | None = None,
+    preserve_10bit: bool = False,
 ) -> Iterator[tuple[int, int, float, str, np.ndarray | None, int, int, int]]:
     """Decode exact CFR slots [0..frame_count-1] starting at start_sec with seek fallback."""
     if frame_count <= 0:
@@ -2083,6 +2220,7 @@ def _iter_segment_cfr_frames(
     frame_step = 1.0 / fps
     rotation = meta.rotation
     src_fps = meta.fps if meta.fps > 1e-3 else fps
+    keep_10bit = bool(preserve_10bit)
 
     def _calc_pts(frame: av.VideoFrame, stream: av.video.stream.VideoStream, idx: int) -> float:
         if frame.pts is not None and stream.time_base is not None:
@@ -2092,16 +2230,16 @@ def _iter_segment_cfr_frames(
         return idx / src_fps
 
     def _convert_frame(fr: av.VideoFrame, fmt: str) -> np.ndarray:
-        if fmt == "bgr24":
-            bgr = fr.to_ndarray(format="bgr24")
+        if fmt in ("bgr24", "bgr48le"):
+            bgr = fr.to_ndarray(format=fmt)
             return np.ascontiguousarray(_apply_rotation(bgr, rotation))
         return fr.to_ndarray(format=fmt)
 
     container = None
     stream = None
     dec_gen = None
-    fmt = "bgr24"
-    backend = "pyav_cpu_bgr24"
+    fmt = "bgr48le" if keep_10bit else "bgr24"
+    backend = "pyav_cpu_bgr48le" if keep_10bit else "pyav_cpu_bgr24"
     first_frame = None
     first_arr = None
 
@@ -2135,13 +2273,14 @@ def _iter_segment_cfr_frames(
             cand_gen = iter(cand_c.decode(cand_s))
             fr0 = next(cand_gen, None)
             arr0 = None
-            f_fmt = "bgr24"
-            b_name = "pyav_cpu_bgr24"
+            f_fmt = "bgr48le" if keep_10bit else "bgr24"
+            b_name = "pyav_cpu_bgr48le" if keep_10bit else "pyav_cpu_bgr24"
             if fr0 is not None:
                 cw, ch = int(fr0.width), int(fr0.height)
                 if use_cuda:
+                    target_hw_fmt = "yuv420p10le" if keep_10bit else "nv12"
                     try:
-                        cand_arr = fr0.to_ndarray(format="nv12")
+                        cand_arr = fr0.to_ndarray(format=target_hw_fmt)
                         if (
                             cw % 2 == 0
                             and ch % 2 == 0
@@ -2149,25 +2288,42 @@ def _iter_segment_cfr_frames(
                             and cand_arr.shape == (ch * 3 // 2, cw)
                         ):
                             arr0 = cand_arr
-                            f_fmt = "nv12"
-                            b_name = "pyav_cuda_nv12"
+                            f_fmt = target_hw_fmt
+                            b_name = (
+                                "pyav_cuda_yuv420p10le" if keep_10bit else "pyav_cuda_nv12"
+                            )
                     except Exception:
                         arr0 = None
                     if arr0 is None:
                         cand_c.close()
-                        return None, None, None, "bgr24", "", None, None
+                        return None, None, None, f_fmt, "", None, None
                 else:
                     pname = getattr(getattr(fr0, "format", None), "name", "")
-                    if pname in ("yuv420p", "yuvj420p") and cw % 2 == 0 and ch % 2 == 0:
-                        cand_arr = fr0.to_ndarray(format="yuv420p")
-                        if cand_arr.ndim == 2 and cand_arr.shape == (ch * 3 // 2, cw):
-                            arr0 = cand_arr
-                            f_fmt = "yuv420p"
-                            b_name = "pyav_cpu_yuv420p"
-                    if arr0 is None:
-                        arr0 = _convert_frame(fr0, "bgr24")
-                        f_fmt = "bgr24"
-                        b_name = "pyav_cpu_bgr24"
+                    if keep_10bit:
+                        if pname in ("yuv420p10le", "p010le") and cw % 2 == 0 and ch % 2 == 0:
+                            try:
+                                cand_arr = fr0.to_ndarray(format="yuv420p10le")
+                                if cand_arr.ndim == 2 and cand_arr.shape == (ch * 3 // 2, cw):
+                                    arr0 = cand_arr
+                                    f_fmt = "yuv420p10le"
+                                    b_name = "pyav_cpu_yuv420p10le"
+                            except Exception:
+                                arr0 = None
+                        if arr0 is None:
+                            arr0 = _convert_frame(fr0, "bgr48le")
+                            f_fmt = "bgr48le"
+                            b_name = "pyav_cpu_bgr48le"
+                    else:
+                        if pname in ("yuv420p", "yuvj420p") and cw % 2 == 0 and ch % 2 == 0:
+                            cand_arr = fr0.to_ndarray(format="yuv420p")
+                            if cand_arr.ndim == 2 and cand_arr.shape == (ch * 3 // 2, cw):
+                                arr0 = cand_arr
+                                f_fmt = "yuv420p"
+                                b_name = "pyav_cpu_yuv420p"
+                        if arr0 is None:
+                            arr0 = _convert_frame(fr0, "bgr24")
+                            f_fmt = "bgr24"
+                            b_name = "pyav_cpu_bgr24"
             if fr0 is None or arr0 is None:
                 cand_c.close()
                 return None, None, None, "bgr24", "", None, None
@@ -2561,6 +2717,8 @@ class VideoExporter:
         capabilities: dict[str, bool] | None = None,
         lut3d_cube_path: str | Path | None = None,
         input_pix_fmt: str = "bgr24",
+        intro_fade_sec: float = 0.0,
+        outro_fade_sec: float = 0.0,
     ) -> tuple[list[str], str, str, Path]:
         """Build complete FFmpeg CLI command; returns (cmd, encoder_name, audio_mode, final_out_path)."""
         ff = config.ffmpeg_path or self.ffmpeg_path
@@ -2596,13 +2754,39 @@ class VideoExporter:
                     codec_args[idx_arg + 1] = "nv12"
                     break
 
-        audio_mode, audio_args = resolve_audio_args(
-            has_audio=meta.has_audio,
-            audio_codec=meta.audio_codec,
-            container_ext=out_path.suffix.lower(),
-            copy_audio=config.copy_audio,
-            allow_fallback=config.allow_audio_fallback,
+        total_dur = max(0.0, float(meta.duration or 0.0))
+        eff_in, eff_out = resolve_master_fade_durations(
+            total_dur,
+            intro_fade_sec > 1e-4,
+            intro_fade_sec,
+            outro_fade_sec > 1e-4,
+            outro_fade_sec,
         )
+        has_audio_fade = (eff_in > 1e-4) or (eff_out > 1e-4)
+        ext_low = out_path.suffix.lower()
+        if has_audio_fade and config.copy_audio and meta.has_audio:
+            af_parts: list[str] = []
+            if eff_in > 1e-4:
+                af_parts.append(f"afade=t=in:st=0:d={eff_in:.6f}:curve=tri")
+            if eff_out > 1e-4:
+                st_out = max(0.0, total_dur - eff_out)
+                af_parts.append(f"afade=t=out:st={st_out:.6f}:d={eff_out:.6f}:curve=tri")
+            if ext_low == ".mov":
+                audio_mode = "pcm_s24le"
+                audio_args = ["-map", "1:a?", "-af", ",".join(af_parts), "-c:a", "pcm_s24le", "-shortest"]
+            else:
+                audio_mode = "aac_320k"
+                audio_args = [
+                    "-map", "1:a?", "-af", ",".join(af_parts), "-c:a", "aac", "-b:a", "320k", "-shortest"
+                ]
+        else:
+            audio_mode, audio_args = resolve_audio_args(
+                has_audio=meta.has_audio,
+                audio_codec=meta.audio_codec,
+                container_ext=ext_low,
+                copy_audio=config.copy_audio,
+                allow_fallback=config.allow_audio_fallback,
+            )
         use_audio = audio_mode != "none"
 
         cmd: list[str] = [
@@ -2633,15 +2817,17 @@ class VideoExporter:
             cmd.extend(audio_args)
 
         vf_parts: list[str] = []
+        hdr_active = _effective_hdr_to_sdr(meta, config)
+        out_color = _effective_output_color(meta, config)
         # Apply FFmpeg lut3d BEFORE RGB->YUV scale so grading runs identically in RGB space
         if lut3d_cube_path is not None:
             vf_parts.append(format_ffmpeg_lut3d_filter(lut3d_cube_path))
-        if config.preserve_color_metadata:
+        if config.preserve_color_metadata or hdr_active:
             if direct_nv12:
-                vf_parts.append(meta.color.to_ffmpeg_setparams_filter(default_bt709=True))
+                vf_parts.append(out_color.to_ffmpeg_setparams_filter(default_bt709=True))
             else:
-                vf_parts.append(meta.color.to_ffmpeg_filter(target_pix_fmt, default_bt709=True))
-            cmd.extend(meta.color.to_ffmpeg_args(default_bt709=True))
+                vf_parts.append(out_color.to_ffmpeg_filter(target_pix_fmt, default_bt709=True))
+            cmd.extend(out_color.to_ffmpeg_args(default_bt709=True))
         if vf_parts:
             cmd.extend(["-vf", ",".join(vf_parts)])
 
@@ -2737,12 +2923,14 @@ class VideoExporter:
 
         # Never attach FFmpeg lut3d here so Stage 3 transitions & Stage 4 watermark stay un-tinted
         vf_parts: list[str] = []
-        if config.preserve_color_metadata:
+        hdr_active = _effective_hdr_to_sdr(meta, config)
+        out_color = _effective_output_color(meta, config)
+        if config.preserve_color_metadata or hdr_active:
             if direct_nv12:
-                vf_parts.append(meta.color.to_ffmpeg_setparams_filter(default_bt709=True))
+                vf_parts.append(out_color.to_ffmpeg_setparams_filter(default_bt709=True))
             else:
-                vf_parts.append(meta.color.to_ffmpeg_filter(target_pix_fmt, default_bt709=True))
-            cmd.extend(meta.color.to_ffmpeg_args(default_bt709=True))
+                vf_parts.append(out_color.to_ffmpeg_filter(target_pix_fmt, default_bt709=True))
+            cmd.extend(out_color.to_ffmpeg_args(default_bt709=True))
         if vf_parts:
             cmd.extend(["-vf", ",".join(vf_parts)])
 
@@ -2816,6 +3004,8 @@ class VideoExporter:
         export_config: ExportConfig | None = None,
         progress_callback: Callable[[int, int], None] | None = None,
         cancel_event: threading.Event | None = None,
+        intro_fade_sec: float = 0.0,
+        outro_fade_sec: float = 0.0,
     ) -> ExportResult:
         """Render reframed/graded/watermarked frames via 3-stage async GPU pipeline into FFmpeg."""
         t_start = time.perf_counter()
@@ -2833,13 +3023,44 @@ class VideoExporter:
         out_h = int(transform_params.output_height)
 
         q_size = max(2, int(cfg.queue_size))
-        est_total_cfr = max(1, int(round((meta.duration or 1.0) * target_fps)))
+        total_dur = max(0.0, float(meta.duration or 0.0))
+        est_total_cfr = max(1, int(round((total_dur or 1.0) * target_fps)))
+        eff_in, eff_out = resolve_master_fade_durations(
+            total_dur,
+            intro_fade_sec > 1e-4,
+            intro_fade_sec,
+            outro_fade_sec > 1e-4,
+            outro_fade_sec,
+        )
+        has_master_fade = (eff_in > 1e-4) or (eff_out > 1e-4)
+
+        def _slot_master_gain(slot_i: int) -> float:
+            if not has_master_fade:
+                return 1.0
+            last_i = max(1, est_total_cfr) - 1
+            if eff_in > 1e-4 and slot_i <= 0:
+                return 0.0
+            if eff_out > 1e-4 and slot_i >= last_i:
+                return 0.0
+            g = 1.0
+            if eff_in > 1e-4:
+                t_in = slot_i * frame_step
+                if t_in < eff_in:
+                    g = min(g, max(0.0, t_in / eff_in))
+            if eff_out > 1e-4:
+                rem = max(0.0, (last_i - slot_i) * frame_step)
+                if rem < eff_out:
+                    g = min(g, max(0.0, rem / eff_out))
+            return max(0.0, min(1.0, g))
+
         timing = ExportTiming()
 
         cuda_ok, _ = safe_cuda_available()
         effective_hw_decode = bool(cfg.use_hw_decode and cuda_ok)
         effective_gpu_pipeline = bool(cfg.use_gpu_pipeline and cuda_ok)
         effective_gpu_grade = bool(cfg.use_gpu_grade and cuda_ok)
+        hdr_to_sdr_active = _effective_hdr_to_sdr(meta, cfg)
+        out_color = _effective_output_color(meta, cfg)
 
         # Initialize GPU renderer & pinned output pool before building FFmpeg cmd
         # so CPU non-watermark exports can cleanly attach FFmpeg's lut3d filter,
@@ -2856,6 +3077,8 @@ class VideoExporter:
                     grade_params=grade,
                     watermark_cfg=watermark_cfg,
                     color_meta=meta.color,
+                    out_color_meta=out_color,
+                    hdr_to_sdr=hdr_to_sdr_active,
                     apply_grade_on_gpu=effective_gpu_grade,
                     use_fp16_lut=True,
                     profile_gpu_events=False,
@@ -2895,6 +3118,7 @@ class VideoExporter:
             (gpu_renderer is None)
             and (not grade.is_identity())
             and (not has_watermark)
+            and (not has_master_fade)
         )
         temp_cube_path: Path | None = None
         if use_ffmpeg_lut3d:
@@ -2926,6 +3150,8 @@ class VideoExporter:
             config=cfg,
             lut3d_cube_path=temp_cube_path,
             input_pix_fmt=pipe_pix_fmt,
+            intro_fade_sec=eff_in,
+            outro_fade_sec=eff_out,
         )
         out_path.parent.mkdir(parents=True, exist_ok=True)
         use_audio = audio_mode != "none"
@@ -2991,7 +3217,10 @@ class VideoExporter:
             nonlocal source_frames_read
             try:
                 dec_iter = _iter_export_frames(
-                    source_video, meta=meta, use_hw_decode=effective_hw_decode
+                    source_video,
+                    meta=meta,
+                    use_hw_decode=effective_hw_decode,
+                    preserve_10bit=hdr_to_sdr_active,
                 )
                 prev_item = None
                 curr_item = None
@@ -3040,11 +3269,15 @@ class VideoExporter:
                             chosen = curr_item
 
                         c_idx, c_pts, c_fmt, c_arr, _, c_w, c_h, c_rot = chosen
-                        if c_idx == last_emitted_src_idx:
-                            if not _q_put(q_dec, (c_idx, c_pts, "dup", None, c_w, c_h, c_rot)):
+                        in_fade_zone = has_master_fade and (
+                            _slot_master_gain(slot_idx) < 0.9999
+                            or (slot_idx > 0 and _slot_master_gain(slot_idx - 1) < 0.9999)
+                        )
+                        if c_idx == last_emitted_src_idx and not in_fade_zone:
+                            if not _q_put(q_dec, (slot_idx, c_idx, c_pts, "dup", None, c_w, c_h, c_rot)):
                                 break
                         else:
-                            if not _q_put(q_dec, (c_idx, c_pts, c_fmt, c_arr, c_w, c_h, c_rot)):
+                            if not _q_put(q_dec, (slot_idx, c_idx, c_pts, c_fmt, c_arr, c_w, c_h, c_rot)):
                                 break
                             last_emitted_src_idx = c_idx
 
@@ -3123,13 +3356,14 @@ class VideoExporter:
                 item, ok = _q_get(q_dec)
                 if not ok or item is None:
                     break
-                c_idx, c_pts, c_fmt, c_arr, c_w, c_h, c_rot = item
+                slot_i, c_idx, c_pts, c_fmt, c_arr, c_w, c_h, c_rot = item
                 if c_fmt == "dup":
                     frames_duplicated += 1
                     if not _q_put(q_out, ("dup", None, None, None)):
                         break
                     continue
 
+                frame_fade_gain = _slot_master_gain(slot_i)
                 center = self._center_for_pts(track_result, c_pts)
                 frame_zoom = self._zoom_for_pts(track_result, c_pts, transform_params.zoom)
                 out_np = None
@@ -3141,9 +3375,10 @@ class VideoExporter:
                     if not ok_pin:
                         break
                     use_async = bool(effective_gpu_grade or grade.is_identity())
+                    gpu_fade_gain = frame_fade_gain if use_async else 1.0
                     try:
                         t_gpu0 = time.perf_counter()
-                        if c_fmt in ("nv12", "yuv420p"):
+                        if c_fmt in ("nv12", "yuv420p", "yuv420p10le"):
                             res_gpu = gpu_renderer.render_yuv(
                                 c_arr,
                                 c_fmt,
@@ -3155,6 +3390,7 @@ class VideoExporter:
                                 zoom_override=frame_zoom,
                                 output_format=pipe_pix_fmt,
                                 async_d2h=use_async,
+                                master_fade_gain=gpu_fade_gain,
                             )
                         else:
                             res_gpu = gpu_renderer.render_bgr(
@@ -3164,6 +3400,7 @@ class VideoExporter:
                                 zoom_override=frame_zoom,
                                 output_format=pipe_pix_fmt,
                                 async_d2h=use_async,
+                                master_fade_gain=gpu_fade_gain,
                             )
                         if use_async:
                             out_np, done_ev, (t_x, t_g, t_w) = res_gpu
@@ -3174,7 +3411,7 @@ class VideoExporter:
                             timing.grade_sec += t_g
                             timing.watermark_sec += t_w
 
-                        # If user disabled GPU grading while keeping GPU pipeline, finish grade+wm on CPU
+                        # If user disabled GPU grading while keeping GPU pipeline, finish grade+wm+fade on CPU
                         if not effective_gpu_grade and not grade.is_identity():
                             t_g0 = time.perf_counter()
                             graded = apply_grade(out_np, grade, use_gpu=False)
@@ -3183,6 +3420,10 @@ class VideoExporter:
                                 t_w0 = time.perf_counter()
                                 graded = wm_renderer.apply(graded, watermark_cfg)
                                 timing.watermark_sec += time.perf_counter() - t_w0
+                            if frame_fade_gain < 0.9999:
+                                graded = cv2.convertScaleAbs(
+                                    graded, alpha=max(0.0, frame_fade_gain), beta=0.0
+                                )
                             out_np = (
                                 _bgr24_to_nv12_cpu(graded)
                                 if pipe_pix_fmt == "nv12"
@@ -3206,7 +3447,9 @@ class VideoExporter:
                             raise
 
                 if out_np is None:
-                    src_bgr = _to_bgr24_cpu(c_arr, c_fmt, c_w, c_h, c_rot)
+                    src_bgr = _to_bgr24_cpu(
+                        c_arr, c_fmt, c_w, c_h, c_rot, color_meta=meta.color
+                    )
                     t0_x = time.perf_counter()
                     eff_tp = (
                         transform_params
@@ -3222,6 +3465,8 @@ class VideoExporter:
                         )
                     )
                     reframed = transform_frame(src_bgr, center, eff_tp)
+                    if hdr_to_sdr_active:
+                        reframed = tonemap_bgr_numpy(reframed, meta.color, use_gpu=False)
                     t1_g = time.perf_counter()
                     if use_ffmpeg_lut3d:
                         graded = reframed
@@ -3230,6 +3475,10 @@ class VideoExporter:
                     t2_w = time.perf_counter()
                     if has_watermark and watermark_cfg is not None:
                         graded = wm_renderer.apply(graded, watermark_cfg)
+                    if frame_fade_gain < 0.9999:
+                        graded = cv2.convertScaleAbs(
+                            graded, alpha=max(0.0, frame_fade_gain), beta=0.0
+                        )
                     t3_w = time.perf_counter()
                     timing.transform_sec += t1_g - t0_x
                     timing.grade_sec += t2_w - t1_g
@@ -3371,8 +3620,19 @@ class VideoExporter:
         cancel_event: threading.Event | None = None,
     ) -> ExportResult:
         """Export merged enabled segments with strict 4-stage order and 2-frame lockstep dissolve."""
-        # Fast path: 100% unchanged v3.2 pipeline + -c:a copy for unedited single-segment video
+        # Fast path: 3-thread async 126fps pipeline for unedited single-segment video
+        # (keeps -c:a copy when both fades are OFF; applies Stage 5 fade + afade when ON)
         if segment_plan is None or segment_plan.is_full_single_segment():
+            eff_in_s = 0.0
+            eff_out_s = 0.0
+            if segment_plan is not None and segment_plan.has_master_fade():
+                eff_in_s, eff_out_s = resolve_master_fade_durations(
+                    track_result.video_meta.duration,
+                    segment_plan.intro_fade_enabled,
+                    segment_plan.intro_fade_sec,
+                    segment_plan.outro_fade_enabled,
+                    segment_plan.outro_fade_sec,
+                )
             return self.export(
                 source_video=source_video,
                 output_path=output_path,
@@ -3383,6 +3643,8 @@ class VideoExporter:
                 export_config=export_config,
                 progress_callback=progress_callback,
                 cancel_event=cancel_event,
+                intro_fade_sec=eff_in_s,
+                outro_fade_sec=eff_out_s,
             )
 
         t_start = time.perf_counter()
@@ -3400,6 +3662,35 @@ class VideoExporter:
         if not q_segs:
             raise ValueError("No enabled segments to export.")
 
+        total_out_dur = total_out_frames / target_fps
+        eff_master_in, eff_master_out = resolve_master_fade_durations(
+            total_out_dur,
+            segment_plan.intro_fade_enabled,
+            segment_plan.intro_fade_sec,
+            segment_plan.outro_fade_enabled,
+            segment_plan.outro_fade_sec,
+        )
+        has_master_fade = (eff_master_in > 1e-4) or (eff_master_out > 1e-4)
+
+        def _merged_master_gain(out_idx: int) -> float:
+            if not has_master_fade:
+                return 1.0
+            last_i = max(1, total_out_frames) - 1
+            if eff_master_in > 1e-4 and out_idx <= 0:
+                return 0.0
+            if eff_master_out > 1e-4 and out_idx >= last_i:
+                return 0.0
+            g = 1.0
+            if eff_master_in > 1e-4:
+                t_in = out_idx / target_fps
+                if t_in < eff_master_in:
+                    g = min(g, max(0.0, t_in / eff_master_in))
+            if eff_master_out > 1e-4:
+                rem = max(0.0, (last_i - out_idx) / target_fps)
+                if rem < eff_master_out:
+                    g = min(g, max(0.0, rem / eff_master_out))
+            return max(0.0, min(1.0, g))
+
         out_w = int(transform_params.output_width)
         out_h = int(transform_params.output_height)
         timing = ExportTiming()
@@ -3408,6 +3699,8 @@ class VideoExporter:
         effective_hw_decode = bool(cfg.use_hw_decode and cuda_ok)
         effective_gpu_pipeline = bool(cfg.use_gpu_pipeline and cuda_ok)
         effective_gpu_grade = bool(cfg.use_gpu_grade and cuda_ok)
+        hdr_to_sdr_active = _effective_hdr_to_sdr(meta, cfg)
+        out_color = _effective_output_color(meta, cfg)
 
         gpu_renderer: GPUFrameRenderer | None = None
         out_pin = None
@@ -3421,6 +3714,8 @@ class VideoExporter:
                     grade_params=grade,
                     watermark_cfg=watermark_cfg,
                     color_meta=meta.color,
+                    out_color_meta=out_color,
+                    hdr_to_sdr=hdr_to_sdr_active,
                     apply_grade_on_gpu=effective_gpu_grade,
                     use_fp16_lut=True,
                     profile_gpu_events=False,
@@ -3528,7 +3823,9 @@ class VideoExporter:
                 return g_t
 
             t0_x = time.perf_counter()
-            src_bgr = _to_bgr24_cpu(c_arr, c_fmt, c_w, c_h, c_rot)
+            src_bgr = _to_bgr24_cpu(
+                c_arr, c_fmt, c_w, c_h, c_rot, color_meta=meta.color
+            )
             eff_tp = (
                 transform_params
                 if abs(frame_zoom - transform_params.zoom) <= 1e-6
@@ -3543,6 +3840,8 @@ class VideoExporter:
                 )
             )
             reframed = transform_frame(src_bgr, center, eff_tp)
+            if hdr_to_sdr_active:
+                reframed = tonemap_bgr_numpy(reframed, meta.color, use_gpu=False)
             t1_g = time.perf_counter()
             graded_cpu = apply_grade(reframed, grade, use_gpu=False)
             t2_g = time.perf_counter()
@@ -3586,6 +3885,7 @@ class VideoExporter:
 
         def _emit_frame(g_frame, can_mutate: bool) -> None:
             nonlocal cfr_frames_written
+            frame_fade_gain = _merged_master_gain(cfr_frames_written)
             if gpu_renderer is not None and gpu_renderer._apply_wm_on_gpu:
                 out_np, (_t_x, _t_g, t_w) = gpu_renderer.apply_watermark_only(
                     g_frame,
@@ -3593,6 +3893,7 @@ class VideoExporter:
                     in_place=can_mutate,
                     output_format=pipe_pix_fmt,
                     async_d2h=False,
+                    master_fade_gain=frame_fade_gain,
                 )
                 timing.watermark_sec += t_w
             else:
@@ -3603,6 +3904,10 @@ class VideoExporter:
                     base_np = np.round(g_frame.float().mul(255.0)).clamp(0, 255).byte().cpu().numpy()
                 if has_watermark and watermark_cfg is not None:
                     base_np = wm_renderer.apply(base_np, watermark_cfg)
+                if frame_fade_gain < 0.9999:
+                    base_np = cv2.convertScaleAbs(
+                        base_np, alpha=max(0.0, frame_fade_gain), beta=0.0
+                    )
                 out_np = (
                     _bgr24_to_nv12_cpu(base_np)
                     if pipe_pix_fmt == "nv12"
@@ -3631,6 +3936,7 @@ class VideoExporter:
                 use_hw_decode=effective_hw_decode,
                 cancel_event=cancel_event,
                 timing=timing,
+                preserve_10bit=hdr_to_sdr_active,
             )
             cur_last_graded = None
             cur_start_slot = 0
@@ -3701,6 +4007,7 @@ class VideoExporter:
                         use_hw_decode=effective_hw_decode,
                         cancel_event=cancel_event,
                         timing=timing,
+                        preserve_10bit=hdr_to_sdr_active,
                     )
                     nxt_last_graded = None
                     # 2-frame lockstep blend (strictly bounded memory for 4K60)
@@ -3758,6 +4065,7 @@ class VideoExporter:
                         use_hw_decode=effective_hw_decode,
                         cancel_event=cancel_event,
                         timing=timing,
+                        preserve_10bit=hdr_to_sdr_active,
                     )
                     cur_last_graded = None
                     cur_start_slot = 0
@@ -3910,6 +4218,10 @@ class VideoExporter:
                     ],
                     transition_type=TransitionType.HARD_CUT,
                     export_mode=ExportMode.MERGE,
+                    intro_fade_enabled=segment_plan.intro_fade_enabled,
+                    intro_fade_sec=segment_plan.intro_fade_sec,
+                    outro_fade_enabled=segment_plan.outro_fade_enabled,
+                    outro_fade_sec=segment_plan.outro_fade_sec,
                 )
 
             def _seg_prog(done: int, _seg_tot: int, _base=completed_before, _cap=this_total, _idx=idx_1, _fn=fname) -> None:

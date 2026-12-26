@@ -30,7 +30,7 @@ from PySide6.QtWidgets import (
 
 from core.paths import flush_app_logs
 from core.sampler import SampledKeyframe, YOLOPersonDetector
-from core.segments import clamp_timestamp_to_ranges
+from core.segments import clamp_timestamp_to_owning_range, owning_range_for_timestamp
 from core.tracker import IdentityBank, TrackResult, TrackerConfig
 from core.video_io import VideoMetadata
 from ui.i18n import tip, tr
@@ -463,21 +463,30 @@ class TargetPickerDialog(QDialog):
             self._start_extraction()
 
     def _compute_next_resample_target(self, tile: _KeyframeTile) -> tuple[float, int]:
-        """Pick the next valid cycle offset timestamp inside video bounds (or active keep ranges)."""
+        """Pick the next valid cycle offset timestamp strictly inside video bounds or owning keep segment."""
         duration = float(self.video_meta.duration) if (self.video_meta and self.video_meta.duration > 0.0) else 0.0
         max_ts = max(0.0, duration - 0.05) if duration > 0.05 else 0.0
         keep = self.active_keep_ranges()
+        owner = owning_range_for_timestamp(tile.orig_timestamp, keep) if keep else None
+        # Scale offsets proportionally for very short keep segments so refresh still probes distinct frames
+        offset_scale = 1.0
+        if owner is not None:
+            owner_span = max(0.0, owner[1] - owner[0])
+            if 0.0 < owner_span < 6.0:
+                offset_scale = max(0.10, owner_span / 8.0)
+
         n_off = len(_TILE_REFRESH_OFFSETS)
         start_step = tile.refresh_step
         cur_ts = float(tile.keyframe.timestamp)
 
         fallback_ts = cur_ts
         fallback_step = (start_step + 1) % n_off
+        min_delta = min(0.20, 0.25 * (owner[1] - owner[0])) if owner is not None else 0.20
         for k in range(n_off):
             step_idx = (start_step + k) % n_off
-            cand_raw = tile.orig_timestamp + _TILE_REFRESH_OFFSETS[step_idx]
+            cand_raw = tile.orig_timestamp + (_TILE_REFRESH_OFFSETS[step_idx] * offset_scale)
             if keep:
-                cand_ts = clamp_timestamp_to_ranges(cand_raw, keep)
+                cand_ts = clamp_timestamp_to_owning_range(tile.orig_timestamp, cand_raw, keep)
                 if max_ts > 0.0:
                     cand_ts = max(0.0, min(max_ts, cand_ts))
             else:
@@ -485,7 +494,7 @@ class TargetPickerDialog(QDialog):
             if k == 0:
                 fallback_ts = cand_ts
                 fallback_step = (step_idx + 1) % n_off
-            if abs(cand_ts - cur_ts) >= 0.20:
+            if abs(cand_ts - cur_ts) >= max(0.05, min_delta):
                 return cand_ts, (step_idx + 1) % n_off
         return fallback_ts, fallback_step
 
@@ -512,6 +521,8 @@ class TargetPickerDialog(QDialog):
             return
         s_idx, target_ts, next_step = self._resample_queue.popleft()
         dur_hint = self.video_meta.duration if self.video_meta is not None else None
+        tile = self._tiles.get(s_idx)
+        anchor_ts = float(tile.orig_timestamp) if tile is not None else None
         worker = SingleKeyframeResampleWorker(
             video_path=self.video_path,
             sample_index=s_idx,
@@ -521,6 +532,7 @@ class TargetPickerDialog(QDialog):
             proxy_max_dim=self.default_proxy_dim,
             duration_hint=dur_hint,
             keep_ranges=self.active_keep_ranges(),
+            anchor_timestamp=anchor_ts,
             parent=self,
         )
         worker.finished_ok.connect(self._on_single_resample_ok)

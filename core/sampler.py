@@ -18,8 +18,10 @@ from .paths import is_frozen, resolve_yolo_model_path, safe_cuda_available, safe
 logger = logging.getLogger("autofancam.sampler")
 from .reid import AppearanceReIDExtractor, BodyFeature, _l2_normalize
 from .segments import (
+    clamp_timestamp_to_owning_range,
     clamp_timestamp_to_ranges,
     normalize_keep_ranges,
+    owning_range_for_timestamp,
     sample_timestamps_in_ranges,
 )
 from .video_io import VideoMetadata, VideoReader
@@ -285,6 +287,7 @@ def extract_keyframes(
     conf: float = 0.35,
     proxy_max_dim: int | None = 1280,
     keep_ranges: Sequence[tuple[float, float]] | None = None,
+    hdr_tonemap: bool = True,
 ) -> tuple[VideoMetadata, list[SampledKeyframe]]:
     """Extract N evenly spaced keyframes (5-20) and detect people in full-res coords."""
     if not (5 <= num_samples <= 20):
@@ -293,7 +296,7 @@ def extract_keyframes(
     det = detector or YOLOPersonDetector(conf=conf)
     keyframes: list[SampledKeyframe] = []
 
-    with VideoReader(video_path) as reader:
+    with VideoReader(video_path, hdr_tonemap=hdr_tonemap) as reader:
         meta = reader.metadata
         duration = max(0.0, meta.duration)
         norm_ranges = (
@@ -312,9 +315,18 @@ def extract_keyframes(
             timestamps = np.linspace(start_t, end_t, num_samples).tolist()
 
         for idx, ts in enumerate(timestamps):
-            frame_data = reader.read_frame_at_time(float(ts))
+            req_t = float(ts)
+            owner = owning_range_for_timestamp(req_t, norm_ranges) if norm_ranges else None
+            if owner is not None:
+                req_t = clamp_timestamp_to_owning_range(req_t, req_t, norm_ranges)
+            frame_data = reader.read_frame_at_time(req_t)
             if frame_data is None:
                 continue
+            if owner is not None and not (owner[0] - 0.05 <= float(frame_data.pts) <= owner[1] + 0.05):
+                mid_t = 0.5 * (owner[0] + owner[1])
+                retry_fd = reader.read_frame_at_time(mid_t, seek_back_margin=0.0)
+                if retry_fd is not None and retry_fd.bgr is not None:
+                    frame_data = retry_fd
             full_bgr = frame_data.bgr
             h_full, w_full = full_bgr.shape[:2]
             proxy_bgr = _resize_for_proxy(full_bgr, proxy_max_dim)
@@ -322,7 +334,8 @@ def extract_keyframes(
 
             # Auto-recover dark/empty intro, outro, or blackout keyframes by probing nearby timestamps
             luma_now = float(np.mean(cv2.cvtColor(proxy_bgr, cv2.COLOR_BGR2GRAY))) if proxy_bgr.size > 0 else 0.0
-            if (not detections or luma_now < 12.0) and duration >= 4.0:
+            span_dur = (owner[1] - owner[0]) if owner is not None else duration
+            if (not detections or luma_now < 12.0) and span_dur >= 1.5 and duration >= 2.0:
                 n_ts = len(timestamps)
                 if idx == n_ts - 1:
                     probe_deltas = (-2.0, -4.0, -6.0, -8.0, -10.0, -12.0)
@@ -331,8 +344,10 @@ def extract_keyframes(
                 else:
                     probe_deltas = (1.5, -1.5, 3.0, -3.0)
                 for delta in probe_deltas:
-                    cand_t = float(ts) + delta
-                    if norm_ranges:
+                    cand_t = req_t + delta
+                    if owner is not None:
+                        cand_t = clamp_timestamp_to_owning_range(req_t, cand_t, norm_ranges)
+                    elif norm_ranges:
                         cand_t = clamp_timestamp_to_ranges(cand_t, norm_ranges)
                     else:
                         cand_t = max(0.05, min(max(0.05, duration - 0.05), cand_t))
@@ -340,6 +355,8 @@ def extract_keyframes(
                         continue
                     alt_fd = reader.read_frame_at_time(cand_t)
                     if alt_fd is None or alt_fd.bgr is None:
+                        continue
+                    if owner is not None and not (owner[0] - 0.05 <= float(alt_fd.pts) <= owner[1] + 0.05):
                         continue
                     alt_full = alt_fd.bgr
                     ah, aw = alt_full.shape[:2]
@@ -354,10 +371,13 @@ def extract_keyframes(
                         detections = alt_dets
                         break
 
+            kf_ts = float(frame_data.pts)
+            if owner is not None:
+                kf_ts = max(owner[0], min(owner[1], kf_ts))
             keyframes.append(
                 SampledKeyframe(
                     sample_index=idx,
-                    timestamp=frame_data.pts,
+                    timestamp=kf_ts,
                     frame_bgr=full_bgr,
                     detections=detections,
                 )
@@ -375,18 +395,28 @@ def resample_single_keyframe(
     proxy_max_dim: int | None = 1280,
     duration_hint: float | None = None,
     keep_ranges: Sequence[tuple[float, float]] | None = None,
+    anchor_timestamp: float | None = None,
+    hdr_tonemap: bool = True,
 ) -> SampledKeyframe | None:
-    """Decode and detect people on a single frame clamped safely inside video bounds."""
+    """Decode and detect people on a single frame clamped safely inside video or owning keep range."""
     det = detector or YOLOPersonDetector(conf=conf)
-    with VideoReader(video_path) as reader:
+    with VideoReader(video_path, hdr_tonemap=hdr_tonemap) as reader:
         duration = max(0.0, float(reader.metadata.duration or duration_hint or 0.0))
         norm_ranges = (
             normalize_keep_ranges(keep_ranges, duration)
             if keep_ranges is not None
             else []
         )
+        owner: tuple[float, float] | None = None
         if norm_ranges:
-            clamped_ts = clamp_timestamp_to_ranges(target_timestamp, norm_ranges)
+            if anchor_timestamp is not None:
+                owner = owning_range_for_timestamp(float(anchor_timestamp), norm_ranges)
+                clamped_ts = clamp_timestamp_to_owning_range(
+                    float(anchor_timestamp), float(target_timestamp), norm_ranges
+                )
+            else:
+                owner = owning_range_for_timestamp(float(target_timestamp), norm_ranges)
+                clamped_ts = clamp_timestamp_to_ranges(target_timestamp, norm_ranges)
             if duration > 0.05:
                 clamped_ts = max(0.0, min(duration - 0.05, clamped_ts))
         elif duration > 0.05:
@@ -402,9 +432,12 @@ def resample_single_keyframe(
         h_full, w_full = full_bgr.shape[:2]
         proxy_bgr = _resize_for_proxy(full_bgr, proxy_max_dim)
         detections = det.detect(proxy_bgr, conf=conf, scale_to=(w_full, h_full))
+        kf_ts = float(frame_data.pts)
+        if owner is not None:
+            kf_ts = max(owner[0], min(owner[1], kf_ts))
         return SampledKeyframe(
             sample_index=int(sample_index),
-            timestamp=float(frame_data.pts),
+            timestamp=kf_ts,
             frame_bgr=full_bgr,
             detections=detections,
         )
