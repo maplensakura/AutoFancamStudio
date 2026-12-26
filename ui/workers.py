@@ -14,13 +14,19 @@ from PySide6.QtCore import QThread, Signal
 from core.color_grade import ColorGradeParams
 from core.env_check import probe_export_capabilities
 from core.exporter import BatchExportResult, ExportConfig, ExportResult, VideoExporter
-from core.paths import flush_app_logs, release_cuda_cache
+from core.paths import APP_VERSION, flush_app_logs, release_cuda_cache
+from core.update_checker import (
+    DEFAULT_UPDATE_TIMEOUT_SEC,
+    GITHUB_LATEST_RELEASE_API,
+    check_github_latest_release,
+)
 
 logger = logging.getLogger("autofancam.workers")
 from core.preview_player import (
     PreparedAudioPipe,
     PreviewVideoStream,
     ProxyCoverageMap,
+    ProxyProcessController,
     ProxySpan,
     generate_preview_proxy,
     generate_segmented_preview_proxy,
@@ -762,6 +768,7 @@ class PreviewProxyWorker(QThread):
     """Generates a 720p 8-bit H.264 smooth preview proxy (full or segment-buffered) off the UI thread."""
 
     progress = Signal(int)
+    span_completed = Signal(object)  # ProxySpan (incremental 15s chunk availability)
     finished_ok = Signal(str)  # primary proxy file path (legacy signal)
     finished_map = Signal(object)  # ProxyCoverageMap
     cancelled = Signal()
@@ -778,6 +785,7 @@ class PreviewProxyWorker(QThread):
         target_ranges: Sequence[tuple[float, float]] | None = None,
         existing_map: ProxyCoverageMap | None = None,
         low_priority: bool = True,
+        include_audio: bool = True,
         parent=None,
     ) -> None:
         super().__init__(parent)
@@ -790,18 +798,37 @@ class PreviewProxyWorker(QThread):
         self.target_ranges = list(target_ranges) if target_ranges else None
         self.existing_map = existing_map
         self.low_priority = bool(low_priority)
+        self.include_audio = bool(include_audio)
         self.is_segmented: bool = bool(self.target_ranges)
         self.last_progress_pct: int = 0
         self.partial_spans: list[ProxySpan] = []
         self._cancel_event = threading.Event()
+        self._proc_controller = ProxyProcessController()
+
+    @property
+    def is_paused(self) -> bool:
+        return self._proc_controller.is_paused
+
+    def pause(self) -> bool:
+        """Non-blocking (<1ms) freeze of active FFmpeg proxy processes without losing progress."""
+        return self._proc_controller.pause()
+
+    def resume(self) -> bool:
+        """Non-blocking (<1ms) resume of suspended FFmpeg proxy processes."""
+        return self._proc_controller.resume()
 
     def request_cancel(self) -> None:
         self._cancel_event.set()
+        self._proc_controller.resume_all_for_cancel()
 
     def run(self) -> None:
         def _emit_prog(pct: int) -> None:
             self.last_progress_pct = int(pct)
             self.progress.emit(int(pct))
+
+        def _emit_span(span: ProxySpan) -> None:
+            if not self._cancel_event.is_set():
+                self.span_completed.emit(span)
 
         try:
             proxy_map = generate_segmented_preview_proxy(
@@ -817,6 +844,9 @@ class PreviewProxyWorker(QThread):
                 hdr_tonemap=self.hdr_tonemap,
                 low_priority=self.low_priority,
                 partial_spans_out=self.partial_spans,
+                include_audio=self.include_audio,
+                span_completed_callback=_emit_span,
+                process_controller=self._proc_controller,
             )
             if self._cancel_event.is_set():
                 self.cancelled.emit()
@@ -930,6 +960,8 @@ class PlaybackStartWorker(QThread):
         proxy_max_dim: int = 960,
         buffer_size: int = 24,
         ffmpeg_path: str | None = None,
+        is_proxy_stream: bool = False,
+        proxy_spans: Sequence[ProxySpan] | None = None,
         parent=None,
     ) -> None:
         super().__init__(parent)
@@ -948,6 +980,8 @@ class PlaybackStartWorker(QThread):
         self.proxy_max_dim = int(proxy_max_dim)
         self.buffer_size = int(buffer_size)
         self.ffmpeg_path = ffmpeg_path
+        self.is_proxy_stream = bool(is_proxy_stream or proxy_spans)
+        self.proxy_spans: list[ProxySpan] | None = list(proxy_spans) if proxy_spans else None
         self._cancel_event = threading.Event()
 
     def request_cancel(self) -> None:
@@ -961,7 +995,7 @@ class PlaybackStartWorker(QThread):
                 return
 
             resolved_pts = self.pts_table
-            if resolved_pts is None and self.need_demux_pts:
+            if resolved_pts is None and self.need_demux_pts and not self.is_proxy_stream:
                 try:
                     resolved_pts = _demux_frame_pts(self.audio_source_path) or None
                 except Exception:
@@ -980,19 +1014,36 @@ class PlaybackStartWorker(QThread):
                 source_start_offset=self.source_start_offset,
                 hdr_tonemap=self.hdr_tonemap,
                 ffmpeg_path=self.ffmpeg_path,
+                is_proxy_stream=self.is_proxy_stream,
+                proxy_spans=self.proxy_spans,
             )
 
             # Start audio PCM pipe in parallel with video stream to cut startup latency
             audio_box: list[PreparedAudioPipe | None] = [None]
             audio_thread: threading.Thread | None = None
             if self.has_audio and self.audio_backend_available:
+                use_proxy_audio = bool(
+                    self.is_proxy_stream
+                    and self.proxy_spans
+                    and self.proxy_spans[0].has_audio
+                )
+
                 def _prep_audio() -> None:
-                    audio_box[0] = PreparedAudioPipe.start(
-                        path=self.audio_source_path,
-                        start_time=self.start_pts,
-                        ffmpeg_path=self.ffmpeg_path,
-                        cancel_event=self._cancel_event,
-                    )
+                    pipe: PreparedAudioPipe | None = None
+                    if use_proxy_audio and self.proxy_spans:
+                        pipe = PreparedAudioPipe.start_pyav(
+                            spans=self.proxy_spans,
+                            start_time=self.start_pts,
+                            cancel_event=self._cancel_event,
+                        )
+                    if pipe is None and not self._cancel_event.is_set():
+                        pipe = PreparedAudioPipe.start(
+                            path=self.audio_source_path,
+                            start_time=self.start_pts,
+                            ffmpeg_path=self.ffmpeg_path,
+                            cancel_event=self._cancel_event,
+                        )
+                    audio_box[0] = pipe
 
                 audio_thread = threading.Thread(target=_prep_audio, daemon=True)
                 audio_thread.start()
@@ -1028,3 +1079,34 @@ class PlaybackStartWorker(QThread):
                 logger.exception("PlaybackStartWorker failed for %s", self.stream_path)
                 flush_app_logs()
                 self.failed.emit(self.generation, str(exc))
+
+
+class UpdateCheckWorker(QThread):
+    """Background non-blocking GitHub Releases latest-version query."""
+
+    finished_result = Signal(object, bool)  # UpdateCheckResult, is_manual
+
+    def __init__(
+        self,
+        current_version: str = APP_VERSION,
+        is_manual: bool = False,
+        api_url: str = GITHUB_LATEST_RELEASE_API,
+        timeout_sec: float = DEFAULT_UPDATE_TIMEOUT_SEC,
+        urlopen_fn=None,
+        parent=None,
+    ) -> None:
+        super().__init__(parent)
+        self.current_version = str(current_version or APP_VERSION)
+        self.is_manual = bool(is_manual)
+        self.api_url = str(api_url)
+        self.timeout_sec = float(timeout_sec)
+        self.urlopen_fn = urlopen_fn
+
+    def run(self) -> None:
+        res = check_github_latest_release(
+            current_version=self.current_version,
+            api_url=self.api_url,
+            timeout_sec=self.timeout_sec,
+            urlopen_fn=self.urlopen_fn,
+        )
+        self.finished_result.emit(res, self.is_manual)

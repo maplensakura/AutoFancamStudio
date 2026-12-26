@@ -53,6 +53,7 @@ def main() -> int:
         ("v3.1.1 Wide-Stage Crossing, Post-Crossing Verify & Kinematic Anti-Sway", ["--test-v311"]),
         ("v3.2.0 Short-GOP Proxy, Async Scrub, Smart-Converge Re-Lock & Exclude", ["--test-v320"]),
         ("v3.3.0 HDR->SDR, Intro/Outro Fade, Zero-Freeze Warmup & Auto Proxy", ["--test-v330"]),
+        ("v3.4.0 Phase 1 Menu Bar, View Toggles, Output Folder, Update Checker & Splash", ["--test-v340"]),
     ]
     if args.full:
         suites.append(("Full End-to-End Self-Test", ["--self-test"]))

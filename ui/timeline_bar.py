@@ -65,6 +65,7 @@ class TimelineScrubber(QWidget):
         self.duration_sec: float = 0.0
         self.current_pts: float = 0.0
         self.waveform: AudioWaveformData | None = None
+        self.show_waveform: bool = True
 
         self.zoom_factor: float = 1.0
         self.view_start_sec: float = 0.0
@@ -96,6 +97,10 @@ class TimelineScrubber(QWidget):
 
     def set_waveform(self, waveform: AudioWaveformData | None) -> None:
         self.waveform = waveform
+        self.update()
+
+    def set_waveform_visible(self, visible: bool) -> None:
+        self.show_waveform = bool(visible)
         self.update()
 
     def set_current_frame(self, idx: int, pts: float | None = None) -> None:
@@ -481,7 +486,7 @@ class TimelineScrubber(QWidget):
 
         # 3) Audio Waveform Overlay (translucent peak + RMS core)
         wf = self.waveform
-        if wf is not None and wf.num_bins > 0 and wf.duration_sec > 1e-4:
+        if self.show_waveform and wf is not None and wf.num_bins > 0 and wf.duration_sec > 1e-4:
             p.setPen(QPen(QColor(148, 163, 184, 38), 1.0))
             p.drawLine(QPointF(float(pad), float(cy)), QPointF(float(pad + w), float(cy)))
 
@@ -803,6 +808,12 @@ class TimelineBar(QFrame):
 
     def set_waveform(self, waveform: AudioWaveformData | None) -> None:
         self.scrubber.set_waveform(waveform)
+
+    def set_waveform_visible(self, visible: bool) -> None:
+        self.scrubber.set_waveform_visible(visible)
+
+    def is_waveform_visible(self) -> bool:
+        return bool(self.scrubber.show_waveform)
 
     def zoom_in(self) -> None:
         self.scrubber.zoom_by(1.5)

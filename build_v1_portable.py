@@ -1,4 +1,4 @@
-"""Build portable offline Windows --onedir distribution for AutoFancam Studio v3.3.0."""
+"""Build portable offline Windows --onedir distribution for AutoFancam Studio v3.4.0."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ from pathlib import Path
 
 from core.env_check import find_ffmpeg, find_ffprobe
 from core.paths import APP_NAME, APP_VERSION
+from scripts.generate_splash import generate_splash_image
 
 ROOT = Path(__file__).resolve().parent
 SPEC_PATH = ROOT / "AutoFancamStudio.spec"
@@ -33,12 +34,24 @@ README_TEXT = f"""==============================================================
 ------------------------------------------------------------------------
 【核心流程與 v{APP_VERSION} 重點功能 / Workflow & v{APP_VERSION} Highlights】
 ------------------------------------------------------------------------
-1. 開啟影片與起手分流 (Open Video: Trim First or Pick Target):
+1. .afproj 專案檔存取與 0 秒免重追 (Project Save/Load & Instant Reopen):
+   - 支援「檔案 → 開啟專案 (Ctrl+O) / 儲存專案 (Ctrl+S) / 另存新檔 (Ctrl+Shift+S)」及最近 10 筆專案清單，亦可直接拖放或雙擊 .afproj 檔案開啟。
+   - 單檔壓縮保存原片路徑指紋、完整追蹤軌跡、IdentityBank 人臉/外觀樣本與非目標排斥清單、多段剪輯、調色、HDR→SDR、浮水印、匯出與介面狀態；重開專案 0 秒免重追且可隨時直接 Re-Lock。
+   - 原片移動位置時提供 Relink 重新連結並核對解析度／時長防誤連；視窗標題顯示未儲存 * 標記，關閉或切換前自動提醒。
+
+2. 標準 5 欄選單列、6 項檢視開關、原片↔成片切換與 0.2 秒原生啟動畫面 (5-Menu Bar, View Toggles, Source/Output Preview & Native Splash):
+   - 頂部升級為標準 5 欄選單列（檔案 / 編輯 / 檢視 / 工具 / 說明）並精簡工具列去重，內建 F1 快捷鍵一覽表與 6 項可記憶檢視開關（右側屬性面板 F2、調色示波器、追蹤狀態與裁切框、九宮格 Ctrl+G、社群安全區、時間軸音訊聲浪圖）。
+   - 預覽工具列最左新增「原片 ↔ 成片」分段切換按鈕（快捷鍵 F3），載入影片預設原片全畫面、追蹤完成自動切至成片；原片模式完整保留 HDR→SDR、33^3 LUT 調色、B/A 對比與白平衡滴管，已追蹤時以向量疊加顯示裁切框與追蹤框。
+   - 0.2 秒原生 Splash 啟動畫面即時顯示載入狀態，內建 Windows 防雙開單實例鎖（重複點擊自動喚醒既有視窗）。
+   - 匯出完成後於 Top Bar 匯出鈕旁、完成彈窗、左下狀態列、檔案選單及 [匯出設定] 最近輸出卡片提供一鍵「開啟輸出資料夾」並反白成品。
+   - 支援「說明 → 檢查更新...」及右下角版本徽章自動查詢 GitHub 最新版本（離線靜默不報錯，提醒保留 models/ 資料夾）。
+
+3. 開啟影片與起手分流 (Open Video: Trim First or Pick Target):
    點擊「開啟影片」或直接將舞台直拍／橫拍影片拖曳入視窗；載入後可選擇：
    - ✂️ 先剪輯片段：先於時間軸或 [剪輯] 分頁切段、停用或刪除無關片段（12 格 Pick Target 抽幀、單格 ↻ 重抽與 AI 追蹤均嚴格限於保留段落內）。
    - 🎯 直接全片選取目標：跳轉至 Pick Target 多影格鎖定目標人物。
 
-2. 多段專業時間軸剪輯、拖軸聽聲、2.5s 邊界試播與片頭／片尾淡入淡出 (Timeline Pro, Audio Scrubbing, Boundary Preview & Intro/Outro Fade):
+4. 多段專業時間軸剪輯、拖軸聽聲、2.5s 邊界試播與片頭／片尾淡入淡出 (Timeline Pro, Audio Scrubbing, Boundary Preview & Intro/Outro Fade):
    - 音訊聲浪圖覆蓋層（自動低採樣抽音，無音軌安全略過），方便對準靜音與講話起落點。
    - 即時音訊拖軸預覽（Audio Scrubbing）：拖曳時間軸、調整段落白線邊界或點擊起止 ±0.1s 微調時即時播放防爆音短音訊片段（工具列 🎧 按鈕可隨時開關並自動記憶），輕鬆聽聲對準節拍與斷句。
    - DaVinci 風格時間軸縮放與平移（1x–20x）：Ctrl+滾輪 / Ctrl+= / Ctrl+- 縮放、中鍵拖曳或 Shift+滾輪平移、Shift+Z 一鍵還原全覽、播放自動跟隨捲動。
@@ -47,32 +60,34 @@ README_TEXT = f"""==============================================================
    - 快捷鍵：I / O / S / Delete（停用段），具文字輸入框防誤觸保護。
    - 追蹤完成後提供 Smart Cut Advisor 智能剪輯建議（非破壞式預覽與套用）。
 
-3. 自動 HDR → SDR（BT.709）色調映射 (Auto HDR → SDR Tone-Mapping):
+5. 自動 HDR → SDR（BT.709）色調映射與 Vulkan libplacebo 3x–4x 加速 (Auto HDR → SDR & Vulkan Proxy Acceleration):
    - 自動偵測 10-bit HDR10 (PQ) 與 HLG 飯拍原片，透過 1D-Shaper + BT.2020→BT.709 + 靜態峰值 Hable 色調映射（CUDA / CPU 一致），在即時預覽、720p 代理、AI 追蹤與最終匯出四處保持色彩自然一致並輸出標準 BT.709 標籤，徹底杜絕灰白發霧與亮度呼吸閃爍；普通 SDR 片源 0% 額外開銷。
+   - HDR 720p 預覽代理升級採用 Vulkan libplacebo GPU 縮放與靜態峰值 Hable GLSL Shader，速度提升 3x–4x 且 HLG 色準提升 7.8x，與最終 GPU 匯出高度一致。
    - 預覽工具列自動顯示可點按的「HDR → SDR」徽章，支援一鍵切換並納入 Undo/Redo。
 
-4. 目標追蹤、防誤鎖、局部橋接重鎖與兩級警告 (Adaptive 1280p Tracking, Smart Converge Re-Lock & Two-Tier Warnings):
+6. 目標追蹤、防誤鎖、局部橋接重鎖與兩級警告 (Adaptive 1280p Tracking, Smart Converge Re-Lock & Two-Tier Warnings):
    - 遠近鏡自適應 1280p 追蹤代理：偵測到全景遠鏡小臉時自動升級至 1280p 推論並結合服裝分離度加權，大幅減少制服群舞場掉軌。
    - 三態交錯滑行狀態機（TRACKING / OCCLUDED_COAST / REACQUIRE）＋ 交錯後快速複核＆Sibling Swap ＋ 黃燈即時複核排程，嚴防交錯誤殺與靜默換人。
    - 內建舞台 LED 大螢幕防誤鎖（Anti-LED Jumbotron Guard）：體型突變過濾、同幀雙重命中留守真人與懸空門檻保護。
    - 兩級黃／紅時間軸警告分級：自動區分已平滑接回的短暫黃色提示與需人工檢視的高風險紅色警告，支援一鍵跳轉紅位。
    - 每格縮圖右上角「↻」可於所屬保留段落內獨立重抽附近時間點；「Re-Lock」預設啟用 Smart Converge 局部橋接早停（自動與後方健康軌跡無縫拼接，亦可勾選強制重追蹤至段落結尾），並支援於畫布右鍵排斥非目標人物（可隨時清除還原，不污染原始 IdentityBank）。
 
-5. 0 Freeze 非同步播片、±10ms 聲畫同步、保留段落區間 Proxy 與 60 步 Undo/Redo:
-   - 載入影片後背景自動預讀 PTS 時間表與首 6 幀畫面（用戶拖軸即搶佔），按下播放於背景非同步啟動視訊與音訊管線（主介面 <1ms 阻塞），按停非同步快速回收免卡頓且零尾音；修復 PySide6 6.12 音訊主時鐘並補償 WASAPI 輸出延遲，達成全片與代理實測 ±10ms 精準聲畫同步，並以顯存縮放與過期跳幀杜絕 4K60 HDR 直播慢動作。
-   - 保留段落區間 Proxy 與智能 Auto Proxy：針對 4K60、>80 Mbps 高碼率、4K 10-bit 4:2:2 及 4K 10-bit HDR 重型片源自動於背景低優先權生成 720p 短 GOP 代理；剪段覆蓋率低於 80% 時自動僅為保留段落（前後各加 ±2.5s 緩衝）建立區間代理，播片／AI 追蹤／匯出期間自動靜默讓路、暫停後自動續轉，右鍵可隨時切換或重建。
-   - 4 級硬體優先 720p 短 GOP 預覽代理（NVDEC + scale_cuda + h264_nvenc 全顯存生成，一鍵建置／切換／關閉自動清理），結合背景非同步合併解碼器與 RAM 自適應 LRU 影格快取，4K60 時間軸拖曳延遲大幅降低；放大檢視（>1.5x）拖動時維持流暢代理並於放手停定後自動背景補讀高清原片。
+7. <70ms 常駐 PyAV 秒播、15s 分塊暫停不歸零、±10ms 聲畫同步與 60 步 Undo/Redo:
+   - 有 Proxy 時改用常駐 PyAV 影音解碼容器池（Proxy 同步封裝 AAC 音訊）與常駐預熱 QAudioSink，實測按播放熱態回應 <70ms（提速 20x–40x），跨 15s 分塊邊界流暢 60fps、±10ms 精準聲畫同步、按停 <12ms 且 0.0ms 零尾音。
+   - 15s 短塊切分 ＋ 2 路並行 ＋ 真正暫停不歸零：長於 20s 的單段自動切分為 ~15s 連續短塊，首塊完成即時入帳可用；播片期間以 Windows NtSuspendProcess（<1ms）凍結背景轉碼進度絕不歸零，停片 800ms 後無縫續跑，取消或重任務時安全回收零殭屍行程。
+   - 載入影片後背景自動預讀 PTS 時間表與首 6 幀畫面（用戶拖軸即搶佔），按下播放於背景非同步啟動視訊與音訊管線（主介面 <1ms 阻塞），並以顯存縮放與過期跳幀杜絕 4K60 HDR 直播慢動作。
+   - 保留段落區間 Proxy 與智能 Auto Proxy：針對 4K60、>80 Mbps 高碼率、4K 10-bit 4:2:2 及 4K 10-bit HDR 重型片源自動於背景低優先權生成 720p 短 GOP 代理；剪段覆蓋率低於 80% 時自動僅為保留段落（前後各加 ±2.5s 緩衝）建立區間代理，右鍵可隨時切換或重建。
    - 支援預覽同步 Intro/Outro 音量淡入淡出、GPU 33^3 LUT 快取、實時 4 種轉場預覽（Hard Cut / Cross Dissolve / Dip to Black / Dip to White）、右上角 LOCKED / FOLLOWING / LOST 狀態膠囊與全域 60 步 Undo/Redo（Ctrl+Z / Ctrl+Y / Ctrl+Shift+Z）。
 
-6. 構圖、防揮手抽動物理限幅、專業調色與浮水印 (Framing / Color / Watermark):
+8. 構圖、防揮手抽動物理限幅、專業調色與浮水印 (Framing / Color / Watermark):
    - 升級版 Smart Core（單邊揮手不對稱抑制＋掉臉偏移保持）與 Stationary Lock 零相位速度／加速度物理限幅，有效消除大幅揮手與短縫隙鏡頭抽動。
    - 內建直片防手震模式（Vertical Stabilize Mode，支援原生直片與手機 rotate=90/270 Display Matrix）及動態 Auto Zoom（防舉手呼吸死區＋零黑角保護）。
    - 支援 9:16、2:3、3:2、4:5、3:4、1:1、16:9 及 Custom 自訂比例／解像度（mod-2 偶數防呆）。
    - Color 分頁提供 Histogram / Rec.709 Vectorscope 同位切換、臉部局部 Skin ROI 取樣、獨立 Color Profile（presets/color/）、Basic（含 Whites/Blacks）、7-Vector Color Slice 及 .cube 3D LUT（統一 33^3 烘焙，NumPy/CUDA/FFmpeg 一致）。
    - 浮水印支援掃描 Windows 系統字型與匯入自訂字型至 fonts/，拖曳時具 ±1.5% 水平／垂直中線磁吸輔助線。
-   - Top Bar 左側提供四語即時切換（繁體中文 / English / 日本語 / 한국어）。
+   - 選單列提供四語即時切換（繁體中文 / English / 日本語 / 한국어）。
 
-7. 智慧推薦與多段匯出 (Smart Auto Export / Merge & Batch Split):
+9. 智慧推薦與多段匯出 (Smart Auto Export / Merge & Batch Split):
    - [匯出設定] 分頁自動分析原片並推薦解像度、10-bit Codec 與碼率；支援 10 種 Codec（H.264 / H.265 8-bit & 10-bit main10 / ProRes 422 Proxy/LT/Std / DNxHR SQ/HQ/HQX / AV1）。
    - 多段剪輯支援 Merge 合併（4 種轉場＋Hard Cut 20ms 防爆音微淡入出／Cross Dissolve 交疊混音）或 Batch Split 逐段獨立輸出（自動清理檔名與取消無殘檔）；單段未剪輯且未開啟 Intro/Outro 淡入淡出時維持無損 -c:a copy 直通。
 
@@ -206,6 +221,14 @@ def main(argv: list[str] | None = None) -> int:
 
     icon_path = ROOT / "assets" / "app_icon.ico"
     _ensure_icon(icon_path)
+    splash_path = ROOT / "assets" / "splash.png"
+    generate_splash_image(
+        output_path=splash_path,
+        app_name=APP_NAME,
+        version=APP_VERSION,
+        icon_path=icon_path,
+    )
+    print(f"[Build] Refreshed splash image: {splash_path} (v{APP_VERSION})", flush=True)
 
     ffmpeg_exe = find_ffmpeg()
     ffprobe_exe = find_ffprobe(ffmpeg_exe)

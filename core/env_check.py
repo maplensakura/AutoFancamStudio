@@ -203,6 +203,7 @@ _CAPABILITY_KEYS: tuple[str, ...] = (
 )
 _EXPORT_CAPS_MEM_CACHE: dict[str, dict[str, bool]] = {}
 _OPENCL_TONEMAP_MEM_CACHE: dict[str, str] = {}
+_VULKAN_PLACEBO_MEM_CACHE: dict[str, str] = {}
 
 
 @lru_cache(maxsize=8)
@@ -312,6 +313,90 @@ def probe_opencl_tonemap_device(ffmpeg_path: str | None = None) -> str | None:
     final_dev = resolved or fallback_dev
     _OPENCL_TONEMAP_MEM_CACHE[cache_key] = final_dev
     write_hw_probe_cache("opencl_tonemap_device", cache_key, final_dev)
+    return final_dev or None
+
+
+def probe_vulkan_placebo_device(ffmpeg_path: str | None = None) -> str | None:
+    """Probe and persistently cache the best Vulkan device index (e.g. '0') for libplacebo.
+
+    Prefers discrete NVIDIA GPUs and caches the resolved device ID into hw_probe_cache.json
+    so subsequent proxy builds incur zero probe latency.
+    """
+    if is_force_cpu():
+        return None
+    exe = ffmpeg_path or find_ffmpeg()
+    if not exe:
+        return None
+
+    cache_key = _export_caps_cache_key(exe, probe_hw=True)
+    if cache_key in _VULKAN_PLACEBO_MEM_CACHE:
+        val = _VULKAN_PLACEBO_MEM_CACHE[cache_key]
+        return val or None
+
+    disk_hit = read_hw_probe_cache("vulkan_placebo_device", cache_key)
+    if isinstance(disk_hit, str):
+        _VULKAN_PLACEBO_MEM_CACHE[cache_key] = disk_hit
+        return disk_hit or None
+
+    if not ffmpeg_supports_filter(exe, "libplacebo"):
+        _VULKAN_PLACEBO_MEM_CACHE[cache_key] = ""
+        write_hw_probe_cache("vulkan_placebo_device", cache_key, "")
+        return None
+
+    resolved = ""
+    fallback_dev = ""
+    for cand in ("0", "1", "2"):
+        try:
+            cmd = [
+                exe,
+                "-hide_banner",
+                "-v",
+                "verbose",
+                "-init_hw_device",
+                f"vulkan=vk:{cand}",
+                "-filter_hw_device",
+                "vk",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=gray:s=64x64:d=0.04",
+                "-frames:v",
+                "1",
+                "-vf",
+                (
+                    "format=p010le,"
+                    "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt2020nc:range=tv,"
+                    "libplacebo=w=64:h=64:format=nv12:colorspace=bt709:color_primaries=bt709:"
+                    "color_trc=bt709:range=tv:downscaler=bilinear:upscaler=bilinear:"
+                    "peak_detect=false:dithering=none:deband=false:apply_filmgrain=false"
+                ),
+                "-f",
+                "null",
+                "-",
+            ]
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=12,
+                check=False,
+                **subprocess_no_window_kwargs(),
+            )
+            if proc.returncode == 0:
+                low_err = (proc.stderr or "").lower()
+                if any(tok in low_err for tok in ("nvidia", "geforce", "rtx", "gtx", "quadro")):
+                    resolved = cand
+                    break
+                if not fallback_dev:
+                    fallback_dev = cand
+        except Exception:
+            continue
+
+    final_dev = resolved or fallback_dev
+    _VULKAN_PLACEBO_MEM_CACHE[cache_key] = final_dev
+    write_hw_probe_cache("vulkan_placebo_device", cache_key, final_dev)
     return final_dev or None
 
 

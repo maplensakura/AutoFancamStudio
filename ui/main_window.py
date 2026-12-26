@@ -4,27 +4,44 @@ from __future__ import annotations
 
 import gc
 import logging
+import os
+import sys
 import time
-from typing import Any
+from typing import Any, Callable, Sequence
 from pathlib import Path
 
 import numpy as np
-from PySide6.QtCore import QSettings, QTimer, Qt, Signal
-from PySide6.QtGui import QDragEnterEvent, QDropEvent, QIcon, QKeyEvent, QKeySequence, QShortcut
+from PySide6.QtCore import QSettings, QTimer, QUrl, Qt, Signal
+from PySide6.QtGui import (
+    QAction,
+    QActionGroup,
+    QDesktopServices,
+    QDragEnterEvent,
+    QDropEvent,
+    QIcon,
+    QKeyEvent,
+    QKeySequence,
+    QShortcut,
+)
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
+    QDialog,
+    QDialogButtonBox,
     QDoubleSpinBox,
     QFileDialog,
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QPlainTextEdit,
     QProgressBar,
     QPushButton,
+    QScrollArea,
     QSpinBox,
     QTextEdit,
     QVBoxLayout,
@@ -50,10 +67,27 @@ from core.paths import (
     cleanup_input_cache,
     flush_app_logs,
     get_log_file,
+    get_logs_dir,
     get_presets_dir,
+    open_directory_in_explorer,
     release_cuda_cache,
     resolve_asset,
+    reveal_in_explorer,
     safe_cuda_available,
+)
+from core.project_io import (
+    PROJECT_EXTENSION,
+    SourceMismatchReport,
+    SourceVideoRef,
+    StudioProject,
+    check_source_video_compatibility,
+    load_project,
+    resolve_source_video_path,
+    save_project as write_studio_project,
+)
+from core.update_checker import (
+    UpdateCheckResult,
+    should_suppress_auto_update_check,
 )
 
 logger = logging.getLogger("autofancam.ui.main_window")
@@ -96,6 +130,7 @@ from core.preview_player import (
     ProxyCoverageMap,
     ProxySpan,
     cleanup_preview_proxy,
+    clear_proxy_reader_pool,
     compute_proxy_target_ranges,
     should_auto_generate_proxy,
 )
@@ -125,7 +160,7 @@ from ui.tutorial_overlay import (
     is_tutorial_seen,
     should_suppress_auto_tutorial,
 )
-from ui.undo_manager import StudioUndoManager
+from ui.undo_manager import StudioUndoManager, _values_equal
 from ui.workers import (
     AudioWaveformWorker,
     EncoderProbeWorker,
@@ -134,6 +169,7 @@ from ui.workers import (
     PlaybackStartWorker,
     PreviewProxyWorker,
     RelockTrackWorker,
+    UpdateCheckWorker,
     VideoWarmupWorker,
 )
 
@@ -145,6 +181,17 @@ _AUTO_PROXY_SETTINGS_ORG = "AutoFancamStudio"
 _AUTO_PROXY_SETTINGS_APP = "AutoFancamStudio"
 _AUTO_PROXY_SETTINGS_KEY = "preview/auto_proxy"
 _AUDIO_SCRUB_SETTINGS_KEY = "preview/audio_scrub"
+_SKIPPED_UPDATE_SETTINGS_KEY = "updates/skipped_version"
+_RECENT_PROJECTS_SETTINGS_KEY = "projects/recent"
+MAX_RECENT_PROJECTS: int = 10
+_VIEW_SETTING_DEFAULTS: dict[str, bool] = {
+    "view/inspector": True,
+    "view/scope": True,
+    "view/tracking_overlay": True,
+    "view/thirds": False,
+    "view/safe_zone": False,
+    "view/waveform": True,
+}
 EDGE_PREVIEW_DURATION_SEC: float = 2.5
 
 
@@ -212,6 +259,362 @@ def save_audio_scrub_setting(enabled: bool, settings: QSettings | None = None) -
         pass
 
 
+def load_view_setting(
+    key: str, default: bool | None = None, settings: QSettings | None = None
+) -> bool:
+    """Restore a persisted View toggle preference from QSettings."""
+    fallback = _VIEW_SETTING_DEFAULTS.get(key, True) if default is None else bool(default)
+    try:
+        st = (
+            QSettings(_AUTO_PROXY_SETTINGS_ORG, _AUTO_PROXY_SETTINGS_APP)
+            if settings is None
+            else settings
+        )
+        if not st.contains(key):
+            return fallback
+        raw = st.value(key, fallback)
+        if isinstance(raw, bool):
+            return raw
+        return str(raw).strip().lower() not in ("0", "false", "no", "off")
+    except Exception:
+        return fallback
+
+
+def save_view_setting(key: str, enabled: bool, settings: QSettings | None = None) -> None:
+    """Persist a View toggle preference to QSettings."""
+    try:
+        st = (
+            QSettings(_AUTO_PROXY_SETTINGS_ORG, _AUTO_PROXY_SETTINGS_APP)
+            if settings is None
+            else settings
+        )
+        st.setValue(key, bool(enabled))
+        st.sync()
+    except Exception:
+        pass
+
+
+def load_skipped_update_version(settings: QSettings | None = None) -> str:
+    """Return the last release version the user chose to skip for auto-update prompts."""
+    try:
+        st = (
+            QSettings(_AUTO_PROXY_SETTINGS_ORG, _AUTO_PROXY_SETTINGS_APP)
+            if settings is None
+            else settings
+        )
+        return str(st.value(_SKIPPED_UPDATE_SETTINGS_KEY, "") or "").strip().lstrip("vV")
+    except Exception:
+        return ""
+
+
+def save_skipped_update_version(version: str, settings: QSettings | None = None) -> None:
+    """Persist a skipped update version string to QSettings."""
+    try:
+        st = (
+            QSettings(_AUTO_PROXY_SETTINGS_ORG, _AUTO_PROXY_SETTINGS_APP)
+            if settings is None
+            else settings
+        )
+        st.setValue(_SKIPPED_UPDATE_SETTINGS_KEY, str(version or "").strip().lstrip("vV"))
+        st.sync()
+    except Exception:
+        pass
+
+
+def load_recent_projects(settings: QSettings | None = None) -> list[str]:
+    """Load up to MAX_RECENT_PROJECTS recent .afproj paths from QSettings."""
+    try:
+        st = (
+            QSettings(_AUTO_PROXY_SETTINGS_ORG, _AUTO_PROXY_SETTINGS_APP)
+            if settings is None
+            else settings
+        )
+        raw = st.value(_RECENT_PROJECTS_SETTINGS_KEY, [])
+        if raw is None:
+            return []
+        if isinstance(raw, str):
+            items = [raw] if raw.strip() else []
+        elif isinstance(raw, (list, tuple)):
+            items = [str(x).strip() for x in raw if str(x).strip()]
+        else:
+            return []
+        deduped: list[str] = []
+        seen: set[str] = set()
+        for item in items:
+            key = os.path.normcase(os.path.normpath(item))
+            if key in seen:
+                continue
+            seen.add(key)
+            deduped.append(item)
+            if len(deduped) >= MAX_RECENT_PROJECTS:
+                break
+        return deduped
+    except Exception:
+        return []
+
+
+def save_recent_projects(
+    paths: Sequence[str], settings: QSettings | None = None
+) -> list[str]:
+    """Persist a deduplicated recent .afproj path list (capped at MAX_RECENT_PROJECTS)."""
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for p in paths:
+        s = str(p or "").strip()
+        if not s:
+            continue
+        key = os.path.normcase(os.path.normpath(s))
+        if key in seen:
+            continue
+        seen.add(key)
+        deduped.append(s)
+        if len(deduped) >= MAX_RECENT_PROJECTS:
+            break
+    try:
+        st = (
+            QSettings(_AUTO_PROXY_SETTINGS_ORG, _AUTO_PROXY_SETTINGS_APP)
+            if settings is None
+            else settings
+        )
+        st.setValue(_RECENT_PROJECTS_SETTINGS_KEY, deduped)
+        st.sync()
+    except Exception:
+        pass
+    return deduped
+
+
+def add_recent_project(path: str | Path, settings: QSettings | None = None) -> list[str]:
+    """Insert or move a .afproj path to the top of the recent projects list."""
+    norm = str(Path(path).resolve())
+    existing = load_recent_projects(settings=settings)
+    return save_recent_projects([norm, *existing], settings=settings)
+
+
+def clear_recent_projects(settings: QSettings | None = None) -> None:
+    """Clear the persisted recent projects list."""
+    save_recent_projects([], settings=settings)
+
+
+def should_suppress_unsaved_prompt(
+    argv: Sequence[str] | None = None,
+    environ: dict[str, str] | None = None,
+) -> bool:
+    """Return True in headless/offscreen/smoke/automated test runs to avoid modal hangs."""
+    env = os.environ if environ is None else environ
+    args = list(sys.argv[1:]) if argv is None else list(argv)
+    if str(env.get("QT_QPA_PLATFORM", "")).strip().lower() == "offscreen":
+        return True
+    if str(env.get("AUTOFANCAM_SUPPRESS_UNSAVED_PROMPT", "")).strip() == "1":
+        return True
+    for a in args:
+        if a in ("--smoke-test", "--self-test", "--probe-ort-cuda") or a.startswith("--test-"):
+            return True
+    return False
+
+
+class ShortcutsDialog(QDialog):
+    """Compact dark-mode keyboard shortcuts reference dialog (F1)."""
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle(tr("shortcuts.title"))
+        self.setMinimumSize(540, 480)
+        self._build_ui()
+
+    def _build_ui(self) -> None:
+        root = QVBoxLayout(self)
+        root.setContentsMargins(14, 14, 14, 12)
+        root.setSpacing(10)
+
+        lbl_intro = QLabel(tr("shortcuts.subtitle"))
+        lbl_intro.setObjectName("MutedLabel")
+        lbl_intro.setWordWrap(True)
+        root.addWidget(lbl_intro)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        body = QWidget()
+        bl = QVBoxLayout(body)
+        bl.setContentsMargins(6, 6, 6, 6)
+        bl.setSpacing(12)
+
+        sections = [
+            (
+                tr("shortcuts.cat_playback"),
+                [
+                    ("Space", tr("shortcuts.key_space")),
+                    ("← / →", tr("shortcuts.key_step")),
+                    ("Ctrl + =", tr("shortcuts.key_tl_zoom_in")),
+                    ("Ctrl + -", tr("shortcuts.key_tl_zoom_out")),
+                    ("Shift + Z", tr("shortcuts.key_tl_reset")),
+                    ("Ctrl + Wheel", tr("shortcuts.key_tl_wheel")),
+                    ("Shift + Wheel / Mid-Drag", tr("shortcuts.key_tl_pan")),
+                ],
+            ),
+            (
+                tr("shortcuts.cat_trim"),
+                [
+                    ("I", tr("shortcuts.key_set_in")),
+                    ("O", tr("shortcuts.key_set_out")),
+                    ("S", tr("shortcuts.key_split")),
+                    ("Delete / Backspace", tr("shortcuts.key_toggle_seg")),
+                ],
+            ),
+            (
+                tr("shortcuts.cat_view"),
+                [
+                    ("F3", tr("shortcuts.key_toggle_preview_mode")),
+                    ("F2", tr("shortcuts.key_toggle_inspector")),
+                    ("Ctrl + G", tr("shortcuts.key_toggle_thirds")),
+                    ("Ctrl + 0", tr("shortcuts.key_preview_zoom_reset")),
+                    ("F1", tr("shortcuts.key_shortcuts")),
+                ],
+            ),
+            (
+                tr("shortcuts.cat_workflow"),
+                [
+                    ("Ctrl + O", tr("shortcuts.key_open_project")),
+                    ("Ctrl + S", tr("shortcuts.key_save_project")),
+                    ("Ctrl + Shift + S", tr("shortcuts.key_save_project_as")),
+                    ("Ctrl + Shift + O", tr("shortcuts.key_open_video")),
+                    ("Ctrl + T", tr("shortcuts.key_pick_target")),
+                    ("Ctrl + R", tr("shortcuts.key_relock")),
+                    ("Ctrl + Z", tr("shortcuts.key_undo")),
+                    ("Ctrl + Y / Ctrl + Shift + Z", tr("shortcuts.key_redo")),
+                    ("Ctrl + E", tr("shortcuts.key_export")),
+                    ("Ctrl + Q", tr("shortcuts.key_exit")),
+                ],
+            ),
+        ]
+
+        for sec_title, rows in sections:
+            card = QFrame()
+            card.setObjectName("PanelCard")
+            cl = QVBoxLayout(card)
+            cl.setContentsMargins(10, 8, 10, 8)
+            cl.setSpacing(6)
+            hdr = QLabel(sec_title)
+            hdr.setStyleSheet("color: #93C5FD; font-weight: 700; font-size: 12px;")
+            cl.addWidget(hdr)
+            grid = QGridLayout()
+            grid.setHorizontalSpacing(14)
+            grid.setVerticalSpacing(5)
+            for r_idx, (key_txt, desc_txt) in enumerate(rows):
+                k_lbl = QLabel(key_txt)
+                k_lbl.setStyleSheet(
+                    'font-family: "Cascadia Mono", "Consolas", monospace; '
+                    "background-color: #11141B; border: 1px solid #2E3648; "
+                    "border-radius: 4px; padding: 2px 7px; color: #F8FAFC; font-weight: 600;"
+                )
+                d_lbl = QLabel(desc_txt)
+                d_lbl.setWordWrap(True)
+                d_lbl.setStyleSheet("color: #CBD5E1;")
+                grid.addWidget(k_lbl, r_idx, 0, Qt.AlignmentFlag.AlignLeft)
+                grid.addWidget(d_lbl, r_idx, 1)
+            grid.setColumnStretch(1, 1)
+            cl.addLayout(grid)
+            bl.addWidget(card)
+
+        bl.addStretch(1)
+        scroll.setWidget(body)
+        root.addWidget(scroll, 1)
+
+        btns = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        btns.rejected.connect(self.reject)
+        btns.accepted.connect(self.accept)
+        root.addWidget(btns)
+
+
+class UpdateAvailableDialog(QDialog):
+    """Non-destructive GitHub release update summary dialog (opens Releases page)."""
+
+    def __init__(self, result: UpdateCheckResult, parent=None) -> None:
+        super().__init__(parent)
+        self.result_info = result
+        self.skipped_chosen = False
+        self.opened_download = False
+        self.setWindowTitle(tr("update.dialog_title"))
+        self.setMinimumSize(520, 400)
+        self._build_ui()
+
+    def _build_ui(self) -> None:
+        res = self.result_info
+        root = QVBoxLayout(self)
+        root.setContentsMargins(16, 14, 16, 14)
+        root.setSpacing(10)
+
+        hdr = QLabel(
+            tr(
+                "update.available_header",
+                latest=res.latest_version,
+                current=res.current_version,
+            )
+        )
+        hdr.setStyleSheet("font-size: 14px; font-weight: 700; color: #93C5FD;")
+        hdr.setWordWrap(True)
+        root.addWidget(hdr)
+
+        if res.release_name:
+            sub = QLabel(res.release_name)
+            sub.setStyleSheet("font-size: 12px; font-weight: 600; color: #E2E8F0;")
+            sub.setWordWrap(True)
+            root.addWidget(sub)
+
+        lbl_notes = QLabel(tr("update.notes_label"))
+        lbl_notes.setObjectName("MutedLabel")
+        root.addWidget(lbl_notes)
+
+        self.txt_notes = QPlainTextEdit()
+        self.txt_notes.setReadOnly(True)
+        self.txt_notes.setPlainText(res.release_notes or tr("update.notes_empty"))
+        self.txt_notes.setStyleSheet(
+            "QPlainTextEdit { background-color: #11141B; border: 1px solid #293040; "
+            "border-radius: 6px; padding: 8px; color: #E2E8F0; }"
+        )
+        root.addWidget(self.txt_notes, 1)
+
+        note_box = QFrame()
+        note_box.setStyleSheet(
+            "QFrame { background-color: rgba(245, 158, 11, 0.12); "
+            "border: 1px solid rgba(245, 158, 11, 0.55); border-radius: 6px; }"
+        )
+        nl = QVBoxLayout(note_box)
+        nl.setContentsMargins(10, 8, 10, 8)
+        lbl_keep = QLabel(tr("update.keep_models_note"))
+        lbl_keep.setWordWrap(True)
+        lbl_keep.setStyleSheet("color: #FDE68A; font-size: 11.5px;")
+        nl.addWidget(lbl_keep)
+        root.addWidget(note_box)
+
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(8)
+        self.btn_skip = QPushButton(tr("update.btn_skip"))
+        self.btn_skip.setObjectName("GhostButton")
+        self.btn_skip.clicked.connect(self._on_skip)
+        btn_row.addWidget(self.btn_skip)
+
+        btn_row.addStretch(1)
+
+        self.btn_later = QPushButton(tr("update.btn_later"))
+        self.btn_later.clicked.connect(self.reject)
+        btn_row.addWidget(self.btn_later)
+
+        self.btn_download = QPushButton(tr("update.btn_open_releases"))
+        self.btn_download.setObjectName("PrimaryButton")
+        self.btn_download.clicked.connect(self._on_download)
+        btn_row.addWidget(self.btn_download)
+        root.addLayout(btn_row)
+
+    def _on_skip(self) -> None:
+        self.skipped_chosen = True
+        self.reject()
+
+    def _on_download(self) -> None:
+        self.opened_download = True
+        QDesktopServices.openUrl(QUrl(self.result_info.html_url))
+        self.accept()
+
+
 class MainWindow(QMainWindow):
     """AutoFancam Studio PySide6 Desktop Window."""
 
@@ -220,6 +623,7 @@ class MainWindow(QMainWindow):
     def __init__(
         self,
         initial_video: str | None = None,
+        initial_project: str | None = None,
         parent=None,
         suppress_tutorial: bool = False,
         suppress_model_setup: bool = False,
@@ -234,6 +638,13 @@ class MainWindow(QMainWindow):
 
         self.video_path: str | None = None
         self.video_meta: VideoMetadata | None = None
+        self.project_path: str | None = None
+        self._project_created_utc: str = ""
+        self._is_dirty: bool = False
+        self._non_undo_dirty: bool = False
+        self._saved_undo_state: dict[str, Any] | None = None
+        self._loading_project: bool = False
+        self._force_unsaved_prompt: bool = False
         self.track_result: TrackResult | None = None
         self.identity_bank: IdentityBank | None = None
         self._session_exclusions = SessionImpostorExclusions()
@@ -282,6 +693,7 @@ class MainWindow(QMainWindow):
         self._preview_proxy_map: ProxyCoverageMap | None = None
         self._proxy_partial_spans: list[ProxySpan] = []
         self._proxy_deferred_until_pause: bool = False
+        self._proxy_paused_for_playback: bool = False
         self._preview_proxy_enabled: bool = False
         self._preview_proxy_baked_sdr: bool = True
         self._proxy_build_hdr_tonemap: bool = True
@@ -291,6 +703,8 @@ class MainWindow(QMainWindow):
         self._encoder_caps: dict[str, bool] | None = None
         self._last_hist_update_t: float = 0.0
         self._applying_rec_res: bool = False
+        self._loading_video: bool = False
+        self._preview_mode: str = "source"  # "source" | "output"
         self._play_seg_id: str | None = None
         self._dissolve_from_bgr: np.ndarray | None = None
         self._dissolve_start_pts: float = 0.0
@@ -326,13 +740,31 @@ class MainWindow(QMainWindow):
         self._proxy_resume_timer = QTimer(self)
         self._proxy_resume_timer.setSingleShot(True)
         self._proxy_resume_timer.timeout.connect(self._on_proxy_resume_timeout)
+        if self._audio_player.backend_available:
+            QTimer.singleShot(250, self._audio_player.warmup_sink)
 
         self._suppress_tutorial: bool = bool(suppress_tutorial)
         self._tutorial_auto_checked: bool = False
         self._suppress_model_setup: bool = bool(suppress_model_setup)
         self._model_setup_checked: bool = False
+        self._update_auto_checked: bool = False
+        self._update_worker: UpdateCheckWorker | None = None
+        self._latest_update_result: UpdateCheckResult | None = None
+        self._last_export_path: str | None = None
+        self._last_export_is_dir: bool = False
 
+        # Persisted View toggles (View menu checkboxes)
+        self._view_inspector: bool = load_view_setting("view/inspector", True)
+        self._view_scope: bool = load_view_setting("view/scope", True)
+        self._view_overlay: bool = load_view_setting("view/tracking_overlay", True)
+        self._view_thirds: bool = load_view_setting("view/thirds", False)
+        self._view_safe: bool = load_view_setting("view/safe_zone", False)
+        self._view_waveform: bool = load_view_setting("view/waveform", True)
+
+        self._build_menu_bar()
         self._build_ui()
+        self._apply_view_toggles(persist=False)
+        self.preview.set_preview_mode(self._preview_mode, emit=False)
         self.preview.set_auto_proxy_enabled(self._auto_proxy_enabled)
         self.preview.set_audio_scrub_enabled(self._audio_scrub_enabled, emit=False)
         self._tutorial_overlay = self._build_tutorial_overlay()
@@ -341,10 +773,14 @@ class MainWindow(QMainWindow):
         self.retranslate_ui()
         self._sync_export_context()
         self._undo_mgr.reset(self._capture_undo_state())
+        self._saved_undo_state = self._undo_mgr.current_state()
         self._refresh_undo_buttons()
+        self._sync_menu_action_states()
         self._start_encoder_probe()
 
-        if initial_video:
+        if initial_project:
+            QTimer.singleShot(150, lambda: self.open_project(initial_project))
+        elif initial_video:
             QTimer.singleShot(150, lambda: self.load_video(initial_video))
 
     @staticmethod
@@ -353,6 +789,282 @@ class MainWindow(QMainWindow):
         div.setObjectName("TopBarDivider")
         div.setFixedSize(1, 18)
         return div
+
+    def _build_menu_bar(self) -> None:
+        mb = self.menuBar()
+
+        # 1) File Menu
+        self.menu_file = mb.addMenu("")
+        self.act_open_project = QAction(self)
+        self.act_open_project.setShortcut(QKeySequence("Ctrl+O"))
+        self.act_open_project.triggered.connect(self._on_open_project_clicked)
+        self.menu_file.addAction(self.act_open_project)
+
+        self.menu_recent_projects = self.menu_file.addMenu("")
+
+        self.act_save_project = QAction(self)
+        self.act_save_project.setShortcut(QKeySequence("Ctrl+S"))
+        self.act_save_project.setEnabled(False)
+        self.act_save_project.triggered.connect(self._on_save_project_clicked)
+        self.menu_file.addAction(self.act_save_project)
+
+        self.act_save_project_as = QAction(self)
+        self.act_save_project_as.setShortcut(QKeySequence("Ctrl+Shift+S"))
+        self.act_save_project_as.setEnabled(False)
+        self.act_save_project_as.triggered.connect(self._on_save_project_as_clicked)
+        self.menu_file.addAction(self.act_save_project_as)
+
+        self.menu_file.addSeparator()
+
+        self.act_open_video = QAction(self)
+        self.act_open_video.setShortcut(QKeySequence("Ctrl+Shift+O"))
+        self.act_open_video.triggered.connect(self._on_open_clicked)
+        self.menu_file.addAction(self.act_open_video)
+
+        self.menu_file.addSeparator()
+
+        self.act_save_preset = QAction(self)
+        self.act_save_preset.triggered.connect(self._on_save_preset)
+        self.menu_file.addAction(self.act_save_preset)
+
+        self.act_load_preset = QAction(self)
+        self.act_load_preset.triggered.connect(self._on_load_preset)
+        self.menu_file.addAction(self.act_load_preset)
+
+        self.menu_file.addSeparator()
+
+        self.act_export_video = QAction(self)
+        self.act_export_video.setShortcut(QKeySequence("Ctrl+E"))
+        self.act_export_video.setEnabled(False)
+        self.act_export_video.triggered.connect(self._on_export_clicked)
+        self.menu_file.addAction(self.act_export_video)
+
+        self.act_open_output_dir = QAction(self)
+        self.act_open_output_dir.setEnabled(False)
+        self.act_open_output_dir.triggered.connect(self._open_last_export_location)
+        self.menu_file.addAction(self.act_open_output_dir)
+
+        self.menu_file.addSeparator()
+
+        self.act_exit = QAction(self)
+        self.act_exit.setShortcut(QKeySequence("Ctrl+Q"))
+        self.act_exit.triggered.connect(self.close)
+        self.menu_file.addAction(self.act_exit)
+
+        # 2) Edit Menu
+        self.menu_edit = mb.addMenu("")
+        self.act_undo = QAction(self)
+        self.act_undo.setEnabled(False)
+        self.act_undo.triggered.connect(self.undo)
+        self.menu_edit.addAction(self.act_undo)
+
+        self.act_redo = QAction(self)
+        self.act_redo.setEnabled(False)
+        self.act_redo.triggered.connect(self.redo)
+        self.menu_edit.addAction(self.act_redo)
+
+        self.menu_edit.addSeparator()
+
+        self.act_trim_in = QAction(self)
+        self.act_trim_in.setEnabled(False)
+        self.act_trim_in.triggered.connect(self._on_trim_set_in)
+        self.menu_edit.addAction(self.act_trim_in)
+
+        self.act_trim_out = QAction(self)
+        self.act_trim_out.setEnabled(False)
+        self.act_trim_out.triggered.connect(self._on_trim_set_out)
+        self.menu_edit.addAction(self.act_trim_out)
+
+        self.act_trim_split = QAction(self)
+        self.act_trim_split.setEnabled(False)
+        self.act_trim_split.triggered.connect(self._on_trim_split)
+        self.menu_edit.addAction(self.act_trim_split)
+
+        self.act_trim_toggle = QAction(self)
+        self.act_trim_toggle.setEnabled(False)
+        self.act_trim_toggle.triggered.connect(self._on_trim_toggle_current_segment)
+        self.menu_edit.addAction(self.act_trim_toggle)
+
+        self.act_trim_reset = QAction(self)
+        self.act_trim_reset.setEnabled(False)
+        self.act_trim_reset.triggered.connect(self._on_segment_reset_requested)
+        self.menu_edit.addAction(self.act_trim_reset)
+
+        self.menu_edit.addSeparator()
+
+        self.act_reset_color = QAction(self)
+        self.act_reset_color.triggered.connect(lambda: self.inspector.reset_color())
+        self.menu_edit.addAction(self.act_reset_color)
+
+        # 3) View Menu (Preview Source/Output + 6 persisted checkable panel/overlay toggles + zoom + language)
+        self.menu_view = mb.addMenu("")
+
+        self.act_view_source_mode = QAction(self)
+        self.act_view_source_mode.setCheckable(True)
+        self.act_view_source_mode.setChecked(self._preview_mode == "source")
+        self.act_view_source_mode.setShortcut(QKeySequence("F3"))
+        self.act_view_source_mode.toggled.connect(self._on_view_source_mode_toggled)
+        self.menu_view.addAction(self.act_view_source_mode)
+
+        self.menu_view.addSeparator()
+
+        self.act_view_inspector = QAction(self)
+        self.act_view_inspector.setCheckable(True)
+        self.act_view_inspector.setChecked(self._view_inspector)
+        self.act_view_inspector.setShortcut(QKeySequence("F2"))
+        self.act_view_inspector.toggled.connect(self.set_inspector_visible)
+        self.menu_view.addAction(self.act_view_inspector)
+
+        self.act_view_scope = QAction(self)
+        self.act_view_scope.setCheckable(True)
+        self.act_view_scope.setChecked(self._view_scope)
+        self.act_view_scope.toggled.connect(self.set_scope_visible)
+        self.menu_view.addAction(self.act_view_scope)
+
+        self.act_view_overlay = QAction(self)
+        self.act_view_overlay.setCheckable(True)
+        self.act_view_overlay.setChecked(self._view_overlay)
+        self.act_view_overlay.toggled.connect(self.set_tracking_overlay_visible)
+        self.menu_view.addAction(self.act_view_overlay)
+
+        self.act_view_thirds = QAction(self)
+        self.act_view_thirds.setCheckable(True)
+        self.act_view_thirds.setChecked(self._view_thirds)
+        self.act_view_thirds.setShortcut(QKeySequence("Ctrl+G"))
+        self.act_view_thirds.toggled.connect(self.set_thirds_visible)
+        self.menu_view.addAction(self.act_view_thirds)
+
+        self.act_view_safe = QAction(self)
+        self.act_view_safe.setCheckable(True)
+        self.act_view_safe.setChecked(self._view_safe)
+        self.act_view_safe.toggled.connect(self.set_safe_zone_visible)
+        self.menu_view.addAction(self.act_view_safe)
+
+        self.act_view_waveform = QAction(self)
+        self.act_view_waveform.setCheckable(True)
+        self.act_view_waveform.setChecked(self._view_waveform)
+        self.act_view_waveform.toggled.connect(self.set_waveform_visible)
+        self.menu_view.addAction(self.act_view_waveform)
+
+        self.menu_view.addSeparator()
+
+        self.act_zoom_reset = QAction(self)
+        self.act_zoom_reset.setShortcut(QKeySequence("Ctrl+0"))
+        self.act_zoom_reset.triggered.connect(lambda: self.preview.reset_view())
+        self.menu_view.addAction(self.act_zoom_reset)
+
+        self.act_timeline_fit = QAction(self)
+        self.act_timeline_fit.setEnabled(False)
+        self.act_timeline_fit.triggered.connect(lambda: self.timeline.reset_zoom())
+        self.menu_view.addAction(self.act_timeline_fit)
+
+        self.menu_view.addSeparator()
+
+        self.menu_language = self.menu_view.addMenu("")
+        self._lang_action_group = QActionGroup(self)
+        self._lang_action_group.setExclusive(True)
+        self._lang_actions: dict[str, QAction] = {}
+        active_lang = get_language()
+        for code, native_name in SUPPORTED_LANGUAGES:
+            act_lang = QAction(native_name, self)
+            act_lang.setCheckable(True)
+            act_lang.setData(code)
+            act_lang.setChecked(code == active_lang)
+            act_lang.triggered.connect(
+                lambda _checked=False, c=code: self.set_language_code(c, persist=True)
+            )
+            self._lang_action_group.addAction(act_lang)
+            self.menu_language.addAction(act_lang)
+            self._lang_actions[code] = act_lang
+
+        # 4) Tools Menu
+        self.menu_tools = mb.addMenu("")
+        self.act_pick_target = QAction(self)
+        self.act_pick_target.setShortcut(QKeySequence("Ctrl+T"))
+        self.act_pick_target.setEnabled(False)
+        self.act_pick_target.triggered.connect(
+            lambda _c=False: self._open_target_picker(use_segments=True)
+        )
+        self.menu_tools.addAction(self.act_pick_target)
+
+        self.act_relock_here = QAction(self)
+        self.act_relock_here.setShortcut(QKeySequence("Ctrl+R"))
+        self.act_relock_here.setEnabled(False)
+        self.act_relock_here.triggered.connect(
+            lambda _c=False: self._on_relock_requested(self._current_frame_idx)
+        )
+        self.menu_tools.addAction(self.act_relock_here)
+
+        self.act_clear_exclusions = QAction(self)
+        self.act_clear_exclusions.setEnabled(False)
+        self.act_clear_exclusions.triggered.connect(self._on_clear_exclusions)
+        self.menu_tools.addAction(self.act_clear_exclusions)
+
+        self.menu_tools.addSeparator()
+
+        self.act_auto_proxy = QAction(self)
+        self.act_auto_proxy.setCheckable(True)
+        self.act_auto_proxy.setChecked(self._auto_proxy_enabled)
+        self.act_auto_proxy.triggered.connect(self._on_auto_proxy_menu_triggered)
+        self.menu_tools.addAction(self.act_auto_proxy)
+
+        self.act_rebuild_seg_proxy = QAction(self)
+        self.act_rebuild_seg_proxy.setEnabled(False)
+        self.act_rebuild_seg_proxy.triggered.connect(self._on_proxy_rebuild_segments_requested)
+        self.menu_tools.addAction(self.act_rebuild_seg_proxy)
+
+        self.act_audio_scrub = QAction(self)
+        self.act_audio_scrub.setCheckable(True)
+        self.act_audio_scrub.setChecked(self._audio_scrub_enabled)
+        self.act_audio_scrub.triggered.connect(self._on_audio_scrub_menu_triggered)
+        self.menu_tools.addAction(self.act_audio_scrub)
+
+        self.act_hdr_tonemap = QAction(self)
+        self.act_hdr_tonemap.setCheckable(True)
+        self.act_hdr_tonemap.setChecked(self._hdr_to_sdr_enabled)
+        self.act_hdr_tonemap.triggered.connect(self._on_hdr_menu_triggered)
+        self.menu_tools.addAction(self.act_hdr_tonemap)
+
+        self.menu_tools.addSeparator()
+
+        self.act_model_manager = QAction(self)
+        self.act_model_manager.triggered.connect(self._on_open_model_manager)
+        self.menu_tools.addAction(self.act_model_manager)
+
+        self.act_open_presets_dir = QAction(self)
+        self.act_open_presets_dir.triggered.connect(
+            lambda _c=False: open_directory_in_explorer(get_presets_dir())
+        )
+        self.menu_tools.addAction(self.act_open_presets_dir)
+
+        # 5) Help Menu
+        self.menu_help = mb.addMenu("")
+        self.act_tutorial = QAction(self)
+        self.act_tutorial.triggered.connect(lambda _c=False: self.start_tutorial(manual=True))
+        self.menu_help.addAction(self.act_tutorial)
+
+        self.act_shortcuts = QAction(self)
+        self.act_shortcuts.setShortcut(QKeySequence("F1"))
+        self.act_shortcuts.triggered.connect(self._on_show_shortcuts)
+        self.menu_help.addAction(self.act_shortcuts)
+
+        self.menu_help.addSeparator()
+
+        self.act_check_updates = QAction(self)
+        self.act_check_updates.triggered.connect(lambda _c=False: self.check_for_updates(manual=True))
+        self.menu_help.addAction(self.act_check_updates)
+
+        self.act_open_logs_dir = QAction(self)
+        self.act_open_logs_dir.triggered.connect(
+            lambda _c=False: open_directory_in_explorer(get_logs_dir())
+        )
+        self.menu_help.addAction(self.act_open_logs_dir)
+
+        self.menu_help.addSeparator()
+
+        self.act_about = QAction(self)
+        self.act_about.triggered.connect(self._on_about_clicked)
+        self.menu_help.addAction(self.act_about)
 
     def _build_ui(self) -> None:
         central = QWidget()
@@ -418,10 +1130,6 @@ class MainWindow(QMainWindow):
 
         tl.addWidget(self._make_topbar_divider())
 
-        self.btn_save_preset = QPushButton()
-        self.btn_save_preset.setObjectName("GhostButton")
-        self.btn_load_preset = QPushButton()
-        self.btn_load_preset.setObjectName("GhostButton")
         self.btn_undo = QPushButton("↶")
         self.btn_undo.setObjectName("GhostButton")
         self.btn_undo.setFixedWidth(30)
@@ -430,28 +1138,8 @@ class MainWindow(QMainWindow):
         self.btn_redo.setObjectName("GhostButton")
         self.btn_redo.setFixedWidth(30)
         self.btn_redo.setEnabled(False)
-        self.btn_about = QPushButton()
-        self.btn_about.setObjectName("GhostButton")
-        self.btn_tutorial = QPushButton()
-        self.btn_tutorial.setObjectName("GhostButton")
-        tl.addWidget(self.btn_save_preset)
-        tl.addWidget(self.btn_load_preset)
         tl.addWidget(self.btn_undo)
         tl.addWidget(self.btn_redo)
-        tl.addWidget(self._make_topbar_divider())
-        tl.addWidget(self.btn_about)
-        tl.addWidget(self.btn_tutorial)
-
-        self.lbl_language = QLabel()
-        tl.addWidget(self.lbl_language)
-        self.combo_language = QComboBox()
-        self.combo_language.setMinimumWidth(96)
-        for code, native_name in SUPPORTED_LANGUAGES:
-            self.combo_language.addItem(native_name, code)
-        lang_idx = self.combo_language.findData(get_language())
-        if lang_idx >= 0:
-            self.combo_language.setCurrentIndex(lang_idx)
-        tl.addWidget(self.combo_language)
 
         tl.addStretch(1)
 
@@ -475,6 +1163,11 @@ class MainWindow(QMainWindow):
         self.btn_cancel_export.setObjectName("DangerButton")
         self.btn_cancel_export.hide()
         tl.addWidget(self.btn_cancel_export)
+
+        self.btn_open_output = QPushButton()
+        self.btn_open_output.setObjectName("OutputFolderButton")
+        self.btn_open_output.hide()
+        tl.addWidget(self.btn_open_output)
 
         self.btn_export = QPushButton()
         self.btn_export.setObjectName("SuccessButton")
@@ -539,16 +1232,25 @@ class MainWindow(QMainWindow):
         self._hw_mode_label = mode_label
         status_bar = self.statusBar()
         status_bar.setSizeGripEnabled(False)
+
+        self.btn_status_open_output = QPushButton()
+        self.btn_status_open_output.setObjectName("StatusLinkButton")
+        self.btn_status_open_output.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_status_open_output.hide()
+        status_bar.addWidget(self.btn_status_open_output)
+
         self.lbl_hw_mode = QLabel()
         color_hex = "#22C55E" if cuda_ok else "#F59E0B"
         self.lbl_hw_mode.setStyleSheet(
             f"color: {color_hex}; font-weight: 600; padding: 0 8px;"
         )
-        self.lbl_version = QLabel(f"v{APP_VERSION}")
-        self.lbl_version.setObjectName("MutedLabel")
-        self.lbl_version.setStyleSheet("padding: 0 8px;")
+        self.btn_version_badge = QPushButton(f"v{APP_VERSION}")
+        self.btn_version_badge.setObjectName("VersionBadgeButton")
+        self.btn_version_badge.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_version_badge.setProperty("updateAvailable", False)
+        self.lbl_version = self.btn_version_badge
         status_bar.addPermanentWidget(self.lbl_hw_mode)
-        status_bar.addPermanentWidget(self.lbl_version)
+        status_bar.addPermanentWidget(self.btn_version_badge)
 
     def _connect_signals(self) -> None:
         self.btn_open.clicked.connect(self._on_open_clicked)
@@ -557,13 +1259,11 @@ class MainWindow(QMainWindow):
         self.combo_res.currentIndexChanged.connect(self._on_res_changed)
         self.spin_custom_w.valueChanged.connect(self._on_manual_res_changed)
         self.spin_custom_h.valueChanged.connect(self._on_manual_res_changed)
-        self.btn_save_preset.clicked.connect(self._on_save_preset)
-        self.btn_load_preset.clicked.connect(self._on_load_preset)
         self.btn_undo.clicked.connect(self.undo)
         self.btn_redo.clicked.connect(self.redo)
-        self.btn_about.clicked.connect(self._on_about_clicked)
-        self.btn_tutorial.clicked.connect(lambda: self.start_tutorial(manual=True))
-        self.combo_language.currentIndexChanged.connect(self._on_language_changed)
+        self.btn_open_output.clicked.connect(self._open_last_export_location)
+        self.btn_status_open_output.clicked.connect(self._open_last_export_location)
+        self.btn_version_badge.clicked.connect(self._on_version_badge_clicked)
         self.btn_export.clicked.connect(self._on_export_clicked)
         self.btn_cancel_export.clicked.connect(self._on_cancel_export)
 
@@ -579,10 +1279,11 @@ class MainWindow(QMainWindow):
         self._sc_redo_sz.activated.connect(self._on_shortcut_redo)
 
         # Preview <-> Inspector bindings
+        self.preview.preview_mode_changed.connect(self._on_preview_mode_changed_from_toolbar)
         self.preview.eyedropper_mode_changed.connect(self.inspector.set_eyedropper_checked)
         self.inspector.eyedropper_toggled.connect(self.preview.set_eyedropper_mode)
         self.inspector.scope_mode_changed.connect(self._on_scope_mode_changed)
-        self.inspector.skin_roi_toggled.connect(self.preview.set_skin_roi_mode)
+        self.inspector.skin_roi_toggled.connect(self._on_inspector_skin_roi_toggled)
         self.preview.skin_roi_mode_changed.connect(self.inspector.color_scope.set_skin_roi_checked)
         self.preview.skin_roi_changed.connect(self._on_preview_skin_roi_changed)
         self.inspector.skin_roi_cleared.connect(self._on_clear_skin_roi)
@@ -621,6 +1322,7 @@ class MainWindow(QMainWindow):
         self.inspector.export_changed.connect(self._on_inspector_export_changed)
         self.inspector.export_resolution_requested.connect(self._on_export_resolution_requested)
         self.inspector.reapply_recommendation_requested.connect(self._on_reapply_recommendation)
+        self.inspector.open_last_export_requested.connect(self._open_last_export_location)
         self.inspector.custom_resolution_changed.connect(self._on_inspector_custom_res_changed)
         self.inspector.custom_ratio_apply_requested.connect(self._on_custom_ratio_apply)
         self.inspector.custom_match_source_requested.connect(self._on_custom_match_source)
@@ -665,35 +1367,395 @@ class MainWindow(QMainWindow):
         self.timeline.segment_edge_previewed.connect(self._on_segment_edge_previewed)
         self.timeline.segment_edge_committed.connect(self._on_segment_edge_committed)
 
-    def _on_language_changed(self) -> None:
-        lang = str(self.combo_language.currentData() or "")
-        if lang:
-            set_language(lang, persist=True)
-            self.retranslate_ui()
-
     def set_language_code(self, lang: str, persist: bool = True) -> None:
         """Programmatically switch UI language and refresh all views."""
         active = set_language(lang, persist=persist)
-        idx = self.combo_language.findData(active)
-        if idx >= 0 and self.combo_language.currentIndex() != idx:
-            self.combo_language.blockSignals(True)
-            self.combo_language.setCurrentIndex(idx)
-            self.combo_language.blockSignals(False)
+        for code, act in self._lang_actions.items():
+            act.blockSignals(True)
+            act.setChecked(code == active)
+            act.blockSignals(False)
         self.retranslate_ui()
 
+    # ------------------------------------------------------------------
+    # Preview Source <-> Output Smart Mode Machine (v3.4.0 Phase 2)
+    # ------------------------------------------------------------------
+
+    @property
+    def preview_mode(self) -> str:
+        return self._preview_mode
+
+    def toggle_preview_mode(self) -> str:
+        """Toggle preview between 'source' (full-frame) and 'output' (cropped/stabilized)."""
+        next_mode = "output" if self._preview_mode == "source" else "source"
+        self.set_preview_mode(next_mode)
+        return self._preview_mode
+
+    def _on_view_source_mode_toggled(self, checked: bool) -> None:
+        self.set_preview_mode("source" if checked else "output")
+
+    def _on_preview_mode_changed_from_toolbar(self, mode: str) -> None:
+        self.set_preview_mode(mode)
+
+    def _on_inspector_skin_roi_toggled(self, active: bool) -> None:
+        if active and self._preview_mode == "source":
+            self.set_preview_mode("output", rerender=True)
+        self.preview.set_skin_roi_mode(active)
+
+    def set_preview_mode(self, mode: str, rerender: bool = True) -> None:
+        """Switch preview mode and keep toolbar toggle, View menu/F3, and Skin ROI in sync."""
+        norm = "source" if str(mode).lower() == "source" else "output"
+        changed = norm != self._preview_mode
+        self._preview_mode = norm
+        self.preview.set_preview_mode(norm, emit=False)
+        if hasattr(self, "act_view_source_mode"):
+            want_checked = norm == "source"
+            if self.act_view_source_mode.isChecked() != want_checked:
+                self.act_view_source_mode.blockSignals(True)
+                self.act_view_source_mode.setChecked(want_checked)
+                self.act_view_source_mode.blockSignals(False)
+        if not changed:
+            return
+        # Clear any cross-dissolve tail snapshot from the previous aspect space
+        self._dissolve_from_bgr = None
+        self._dissolve_dur = 0.0
+        # Isolate Skin Scope ROI strictly to Output coordinate space
+        if norm == "source":
+            self.preview.set_skin_roi_mode(False)
+            self.preview.set_skin_roi_visible(False)
+            self.inspector.color_scope.set_skin_roi(None)
+        else:
+            saved_roi = self.preview.skin_roi
+            is_vec = self.inspector.color_scope.mode() == "vectorscope"
+            self.inspector.color_scope.set_skin_roi(saved_roi)
+            self.preview.set_skin_roi_visible(is_vec and saved_roi is not None)
+        if rerender and self.video_meta is not None and not self._is_playing:
+            self._render_current_frame()
+
+    def _maybe_auto_switch_to_output_on_framing_edit(self) -> None:
+        """Auto-switch Source -> Output on manual framing/aspect/res/stabilization edit (guarded against init)."""
+        if (
+            self._preview_mode == "source"
+            and self.video_meta is not None
+            and not self._loading_video
+            and not self._applying_rec_res
+            and not self._restoring_undo
+        ):
+            self.set_preview_mode("output", rerender=False)
+
+    # ------------------------------------------------------------------
+    # View Toggles (Menu Bar + QSettings persistence)
+    # ------------------------------------------------------------------
+
+    def _apply_view_toggles(self, persist: bool = False) -> None:
+        self.set_inspector_visible(self._view_inspector, persist=persist)
+        self.set_scope_visible(self._view_scope, persist=persist)
+        self.set_tracking_overlay_visible(self._view_overlay, persist=persist)
+        self.set_thirds_visible(self._view_thirds, persist=persist)
+        self.set_safe_zone_visible(self._view_safe, persist=persist)
+        self.set_waveform_visible(self._view_waveform, persist=persist)
+
+    def set_inspector_visible(self, visible: bool, persist: bool = True) -> None:
+        val = bool(visible)
+        self._view_inspector = val
+        self.inspector.setVisible(val)
+        if self.act_view_inspector.isChecked() != val:
+            self.act_view_inspector.blockSignals(True)
+            self.act_view_inspector.setChecked(val)
+            self.act_view_inspector.blockSignals(False)
+        if persist:
+            save_view_setting("view/inspector", val)
+
+    def set_scope_visible(self, visible: bool, persist: bool = True) -> None:
+        val = bool(visible)
+        self._view_scope = val
+        self.inspector.set_scope_visible(val)
+        if self.act_view_scope.isChecked() != val:
+            self.act_view_scope.blockSignals(True)
+            self.act_view_scope.setChecked(val)
+            self.act_view_scope.blockSignals(False)
+        if val and self.preview.last_clean_graded_bgr is not None:
+            self.inspector.update_scope(self.preview.last_clean_graded_bgr)
+        if persist:
+            save_view_setting("view/scope", val)
+
+    def set_tracking_overlay_visible(self, visible: bool, persist: bool = True) -> None:
+        val = bool(visible)
+        self._view_overlay = val
+        self.preview.set_tracking_overlay_visible(val)
+        if self.act_view_overlay.isChecked() != val:
+            self.act_view_overlay.blockSignals(True)
+            self.act_view_overlay.setChecked(val)
+            self.act_view_overlay.blockSignals(False)
+        if persist:
+            save_view_setting("view/tracking_overlay", val)
+
+    def set_thirds_visible(self, visible: bool, persist: bool = True) -> None:
+        val = bool(visible)
+        self._view_thirds = val
+        self.preview.set_thirds_visible(val)
+        if self.act_view_thirds.isChecked() != val:
+            self.act_view_thirds.blockSignals(True)
+            self.act_view_thirds.setChecked(val)
+            self.act_view_thirds.blockSignals(False)
+        if persist:
+            save_view_setting("view/thirds", val)
+
+    def set_safe_zone_visible(self, visible: bool, persist: bool = True) -> None:
+        val = bool(visible)
+        self._view_safe = val
+        self.preview.set_safe_zone_visible(val)
+        if self.act_view_safe.isChecked() != val:
+            self.act_view_safe.blockSignals(True)
+            self.act_view_safe.setChecked(val)
+            self.act_view_safe.blockSignals(False)
+        if persist:
+            save_view_setting("view/safe_zone", val)
+
+    def set_waveform_visible(self, visible: bool, persist: bool = True) -> None:
+        val = bool(visible)
+        self._view_waveform = val
+        self.timeline.set_waveform_visible(val)
+        if self.act_view_waveform.isChecked() != val:
+            self.act_view_waveform.blockSignals(True)
+            self.act_view_waveform.setChecked(val)
+            self.act_view_waveform.blockSignals(False)
+        if persist:
+            save_view_setting("view/waveform", val)
+
+    # ------------------------------------------------------------------
+    # Tools / Help Menu Handlers & GitHub Update Checker
+    # ------------------------------------------------------------------
+
+    def _on_auto_proxy_menu_triggered(self, checked: bool) -> None:
+        val = bool(checked)
+        self.preview.set_auto_proxy_enabled(val)
+        self._on_auto_proxy_toggled(val)
+
+    def _on_audio_scrub_menu_triggered(self, checked: bool) -> None:
+        val = bool(checked)
+        self.preview.set_audio_scrub_enabled(val, emit=False)
+        self._on_audio_scrub_toggled(val)
+
+    def _on_hdr_menu_triggered(self, checked: bool) -> None:
+        val = bool(checked)
+        self.preview.set_hdr_tonemap_enabled(val, emit=False)
+        self._on_hdr_tonemap_toggled(val)
+
+    def _on_open_model_manager(self) -> None:
+        missing = check_missing_models()
+        if not missing:
+            QMessageBox.information(
+                self,
+                tr("menu.tools.model_manager_title"),
+                tr("menu.tools.models_all_ready"),
+            )
+            return
+        dlg = ModelSetupDialog(missing_specs=missing, parent=self)
+        dlg.exec()
+
+    def _on_show_shortcuts(self) -> None:
+        dlg = ShortcutsDialog(parent=self)
+        dlg.exec()
+
+    def _open_last_export_location(self) -> None:
+        if not self._last_export_path:
+            return
+        if self._last_export_is_dir:
+            ok = open_directory_in_explorer(self._last_export_path)
+        else:
+            ok = reveal_in_explorer(self._last_export_path)
+        if not ok:
+            self.preview.show_warning_toast(
+                tr("toast.output_folder_missing", path=self._last_export_path),
+                duration_ms=3200,
+            )
+
+    def _record_last_export(self, path: str, is_dir: bool, summary: str = "") -> None:
+        self._last_export_path = str(path)
+        self._last_export_is_dir = bool(is_dir)
+        self.btn_open_output.show()
+        self.btn_status_open_output.show()
+        self.act_open_output_dir.setEnabled(True)
+        self.inspector.set_last_export_info(self._last_export_path, summary=summary)
+        name = Path(self._last_export_path).name or self._last_export_path
+        self.statusBar().showMessage(tr("status.export_done_bar", name=name))
+
+    def _sync_menu_action_states(self) -> None:
+        has_vid = self.video_meta is not None
+        has_trk = self.track_result is not None
+        busy_exp = self._export_worker is not None
+        has_trim = bool(
+            self.segment_plan is not None and not self.segment_plan.is_full_single_segment()
+        )
+        n_excl = int(self._session_exclusions.count)
+
+        self.act_open_project.setEnabled(not busy_exp)
+        self.menu_recent_projects.setEnabled(not busy_exp)
+        self.act_save_project.setEnabled(has_vid and not busy_exp)
+        self.act_save_project_as.setEnabled(has_vid and not busy_exp)
+        self.act_open_video.setEnabled(not busy_exp)
+        self.act_export_video.setEnabled(has_trk and not busy_exp)
+        self.act_open_output_dir.setEnabled(bool(self._last_export_path))
+
+        self.act_undo.setEnabled(self._undo_mgr.can_undo())
+        self.act_redo.setEnabled(self._undo_mgr.can_redo())
+        for act in (
+            self.act_trim_in,
+            self.act_trim_out,
+            self.act_trim_split,
+            self.act_trim_toggle,
+            self.act_trim_reset,
+            self.act_timeline_fit,
+        ):
+            act.setEnabled(has_vid)
+
+        self.act_pick_target.setEnabled(has_vid and not busy_exp)
+        self.act_relock_here.setEnabled(has_trk and not busy_exp)
+        self.act_clear_exclusions.setText(tr("menu.tools.clear_exclusions", n=n_excl))
+        self.act_clear_exclusions.setEnabled(n_excl > 0)
+
+        self.act_auto_proxy.blockSignals(True)
+        self.act_auto_proxy.setChecked(self._auto_proxy_enabled)
+        self.act_auto_proxy.blockSignals(False)
+
+        proxy_building = self._proxy_worker is not None and self._proxy_worker.isRunning()
+        self.act_rebuild_seg_proxy.setEnabled(has_vid and has_trim and not proxy_building)
+
+        self.act_audio_scrub.blockSignals(True)
+        self.act_audio_scrub.setChecked(self._audio_scrub_enabled)
+        self.act_audio_scrub.blockSignals(False)
+
+        self.act_hdr_tonemap.blockSignals(True)
+        self.act_hdr_tonemap.setChecked(self._hdr_to_sdr_enabled)
+        self.act_hdr_tonemap.blockSignals(False)
+
+    def _start_auto_update_check(self) -> None:
+        if not self.isVisible():
+            return
+        if should_suppress_auto_update_check():
+            return
+        self.check_for_updates(manual=False)
+
+    def check_for_updates(self, manual: bool = True, urlopen_fn=None) -> None:
+        """Query GitHub latest release asynchronously without blocking the UI thread."""
+        if self._update_worker is not None and self._update_worker.isRunning():
+            return
+        if manual:
+            self.statusBar().showMessage(tr("update.status_checking"), 4000)
+        worker = UpdateCheckWorker(
+            current_version=APP_VERSION,
+            is_manual=bool(manual),
+            urlopen_fn=urlopen_fn,
+            parent=self,
+        )
+        worker.finished_result.connect(self._on_update_check_finished)
+        worker.finished.connect(worker.deleteLater)
+        self._update_worker = worker
+        worker.start()
+
+    def _refresh_version_badge_ui(self) -> None:
+        res = self._latest_update_result
+        if res is not None and res.has_update:
+            self.btn_version_badge.setText(tr("update.badge_new", ver=res.latest_version))
+            self.btn_version_badge.setToolTip(
+                tip("update.badge_available")
+            )
+            self.btn_version_badge.setProperty("updateAvailable", True)
+        else:
+            self.btn_version_badge.setText(f"v{APP_VERSION}")
+            self.btn_version_badge.setToolTip(tip("update.badge_current"))
+            self.btn_version_badge.setProperty("updateAvailable", False)
+        self.btn_version_badge.style().unpolish(self.btn_version_badge)
+        self.btn_version_badge.style().polish(self.btn_version_badge)
+
+    def _on_version_badge_clicked(self) -> None:
+        if self._latest_update_result is not None and self._latest_update_result.has_update:
+            self._show_update_available_dialog(self._latest_update_result)
+        else:
+            self.check_for_updates(manual=True)
+
+    def _show_update_available_dialog(self, result: UpdateCheckResult) -> None:
+        dlg = UpdateAvailableDialog(result, parent=self)
+        dlg.exec()
+        if dlg.skipped_chosen and result.latest_version:
+            save_skipped_update_version(result.latest_version)
+
+    def _on_update_check_finished(self, result: object, is_manual: bool) -> None:
+        if self.sender() is self._update_worker:
+            self._update_worker = None
+        if not isinstance(result, UpdateCheckResult):
+            return
+        if result.has_update:
+            self._latest_update_result = result
+            self._refresh_version_badge_ui()
+            skipped = load_skipped_update_version()
+            if is_manual or (result.latest_version and result.latest_version != skipped):
+                self._show_update_available_dialog(result)
+            return
+
+        if result.status == "up_to_date":
+            self._latest_update_result = result
+            self._refresh_version_badge_ui()
+            if is_manual:
+                QMessageBox.information(
+                    self,
+                    tr("update.dialog_title"),
+                    tr("update.up_to_date_body", version=result.current_version),
+                )
+            return
+
+        # Offline / network error: silent on automatic startup check, polite message on manual check
+        if is_manual:
+            QMessageBox.warning(
+                self,
+                tr("update.dialog_title"),
+                tr("update.check_failed_body", err=result.error_message or "Network unavailable"),
+            )
+
+    @property
+    def is_dirty(self) -> bool:
+        return self._is_dirty
+
+    def _mark_dirty(self, dirty: bool = True, non_undo: bool = False) -> None:
+        if dirty:
+            if self._loading_video or self._loading_project or self.video_meta is None:
+                return
+            self._is_dirty = True
+            if non_undo:
+                self._non_undo_dirty = True
+        else:
+            self._is_dirty = False
+            self._non_undo_dirty = False
+            self._saved_undo_state = self._undo_mgr.current_state()
+        self._update_window_title()
+
     def _update_window_title(self) -> None:
-        if self.video_path and self.video_meta is not None:
-            p = Path(self.video_path)
+        dirty_mark = "*" if self._is_dirty else ""
+        if self.project_path and self.video_meta is not None:
+            proj_name = Path(self.project_path).name
+            vid_name = Path(self.video_path).name if self.video_path else ""
             self.setWindowTitle(
                 tr(
-                    "app.title_with_video",
+                    "app.title_with_project",
                     app_name=APP_NAME,
-                    filename=p.name,
+                    project=f"{proj_name}{dirty_mark}",
+                    filename=vid_name,
                     w=self.video_meta.width,
                     h=self.video_meta.height,
                     fps=self.video_meta.fps,
                 )
             )
+        elif self.video_path and self.video_meta is not None:
+            p = Path(self.video_path)
+            base = tr(
+                "app.title_with_video",
+                app_name=APP_NAME,
+                filename=p.name,
+                w=self.video_meta.width,
+                h=self.video_meta.height,
+                fps=self.video_meta.fps,
+            )
+            self.setWindowTitle(f"*{base}" if self._is_dirty else base)
         else:
             self.setWindowTitle(f"{APP_NAME} v{APP_VERSION}")
 
@@ -725,18 +1787,69 @@ class MainWindow(QMainWindow):
                 self.combo_res.setItemText(i, tr("top.custom"))
         self.combo_res.blockSignals(False)
 
-        self.btn_save_preset.setText(tr("top.save_preset"))
-        self.btn_save_preset.setToolTip(tip("top.save_preset"))
-        self.btn_load_preset.setText(tr("top.load_preset"))
-        self.btn_load_preset.setToolTip(tip("top.load_preset"))
         self._refresh_undo_buttons()
-        self.btn_about.setText(tr("top.about"))
-        self.btn_tutorial.setText(tr("top.tutorial"))
-        self.btn_tutorial.setToolTip(tip("top.tutorial"))
 
-        self.lbl_language.setText(tr("top.language"))
-        self.lbl_language.setToolTip(tip("top.language"))
-        self.combo_language.setToolTip(tip("top.language"))
+        # Standard 5-column Menu Bar localization
+        self.menu_file.setTitle(tr("menu.file"))
+        self.act_open_project.setText(tr("menu.file.open_project"))
+        self.menu_recent_projects.setTitle(tr("menu.file.recent_projects"))
+        self.act_save_project.setText(tr("menu.file.save_project"))
+        self.act_save_project_as.setText(tr("menu.file.save_project_as"))
+        self._rebuild_recent_projects_menu()
+        self.act_open_video.setText(tr("menu.file.open_video"))
+        self.act_save_preset.setText(tr("menu.file.save_preset"))
+        self.act_load_preset.setText(tr("menu.file.load_preset"))
+        self.act_export_video.setText(tr("menu.file.export"))
+        self.act_open_output_dir.setText(tr("menu.file.open_output_dir"))
+        self.act_exit.setText(tr("menu.file.exit"))
+
+        self.menu_edit.setTitle(tr("menu.edit"))
+        self.act_undo.setText(f"{tr('menu.edit.undo')}\tCtrl+Z")
+        self.act_redo.setText(f"{tr('menu.edit.redo')}\tCtrl+Y")
+        self.act_trim_in.setText(f"{tr('menu.edit.trim_in')}\tI")
+        self.act_trim_out.setText(f"{tr('menu.edit.trim_out')}\tO")
+        self.act_trim_split.setText(f"{tr('menu.edit.trim_split')}\tS")
+        self.act_trim_toggle.setText(f"{tr('menu.edit.trim_toggle')}\tDel")
+        self.act_trim_reset.setText(tr("menu.edit.trim_reset"))
+        self.act_reset_color.setText(tr("menu.edit.reset_color"))
+
+        self.menu_view.setTitle(tr("menu.view"))
+        self.act_view_source_mode.setText(tr("menu.view.source_preview"))
+        self.act_view_inspector.setText(tr("menu.view.inspector"))
+        self.act_view_scope.setText(tr("menu.view.scope"))
+        self.act_view_overlay.setText(tr("menu.view.tracking_overlay"))
+        self.act_view_thirds.setText(tr("menu.view.thirds"))
+        self.act_view_safe.setText(tr("menu.view.safe_zone"))
+        self.act_view_waveform.setText(tr("menu.view.waveform"))
+        self.act_zoom_reset.setText(tr("menu.view.zoom_reset"))
+        self.act_timeline_fit.setText(f"{tr('menu.view.timeline_fit')}\tShift+Z")
+        self.menu_language.setTitle(tr("menu.view.language"))
+
+        self.menu_tools.setTitle(tr("menu.tools"))
+        self.act_pick_target.setText(tr("menu.tools.pick_target"))
+        self.act_relock_here.setText(tr("menu.tools.relock_here"))
+        self.act_clear_exclusions.setText(
+            tr("menu.tools.clear_exclusions", n=self._session_exclusions.count)
+        )
+        self.act_auto_proxy.setText(tr("menu.tools.auto_proxy"))
+        self.act_rebuild_seg_proxy.setText(tr("menu.tools.rebuild_seg_proxy"))
+        self.act_audio_scrub.setText(tr("menu.tools.audio_scrub"))
+        self.act_hdr_tonemap.setText(tr("menu.tools.hdr_tonemap"))
+        self.act_model_manager.setText(tr("menu.tools.model_manager"))
+        self.act_open_presets_dir.setText(tr("menu.tools.open_presets_dir"))
+
+        self.menu_help.setTitle(tr("menu.help"))
+        self.act_tutorial.setText(tr("menu.help.tutorial"))
+        self.act_shortcuts.setText(tr("menu.help.shortcuts"))
+        self.act_check_updates.setText(tr("menu.help.check_updates"))
+        self.act_open_logs_dir.setText(tr("menu.help.open_logs_dir"))
+        self.act_about.setText(tr("menu.help.about", app_name=APP_NAME))
+
+        self.btn_open_output.setText(tr("top.open_output_folder"))
+        self.btn_open_output.setToolTip(tip("export.open_output_folder"))
+        self.btn_status_open_output.setText(tr("status.open_output_link"))
+        self.btn_status_open_output.setToolTip(tip("export.open_output_folder"))
+        self._refresh_version_badge_ui()
 
         self.combo_export_preset.setToolTip(tip("top.quick_codec"))
         codec_tip_map = {
@@ -828,6 +1941,8 @@ class MainWindow(QMainWindow):
         """Start or replay the in-app spotlight guided tour."""
         if self._tutorial_overlay is None:
             return
+        if not self._view_inspector:
+            self.set_inspector_visible(True, persist=False)
         self._tutorial_overlay.start(persist_on_close=persist_on_close)
 
     def _should_auto_show_tutorial(self) -> bool:
@@ -864,6 +1979,10 @@ class MainWindow(QMainWindow):
             self._tutorial_auto_checked = True
             if self._should_auto_show_model_setup() or self._should_auto_show_tutorial():
                 QTimer.singleShot(250, self._run_first_launch_checks)
+        if not self._update_auto_checked:
+            self._update_auto_checked = True
+            if not should_suppress_auto_update_check():
+                QTimer.singleShot(1500, self._start_auto_update_check)
 
     # ------------------------------------------------------------------
     # Drag-and-drop & File Opening
@@ -872,20 +1991,30 @@ class MainWindow(QMainWindow):
     def dragEnterEvent(self, event: QDragEnterEvent) -> None:
         if event.mimeData().hasUrls():
             for url in event.mimeData().urls():
-                if url.isLocalFile() and Path(url.toLocalFile()).suffix.lower() in _VIDEO_EXTS:
-                    event.acceptProposedAction()
-                    return
+                if url.isLocalFile():
+                    suf = Path(url.toLocalFile()).suffix.lower()
+                    if suf in _VIDEO_EXTS or suf == PROJECT_EXTENSION:
+                        event.acceptProposedAction()
+                        return
         event.ignore()
 
     def dropEvent(self, event: QDropEvent) -> None:
         for url in event.mimeData().urls():
             if url.isLocalFile():
                 p = Path(url.toLocalFile())
-                if p.suffix.lower() in _VIDEO_EXTS and p.is_file():
+                if not p.is_file():
+                    continue
+                suf = p.suffix.lower()
+                if suf == PROJECT_EXTENSION:
+                    self.open_project(str(p))
+                    return
+                if suf in _VIDEO_EXTS:
                     self.load_video(str(p))
                     return
 
     def _on_open_clicked(self) -> None:
+        if not self._confirm_discard_unsaved_changes():
+            return
         path, _ = QFileDialog.getOpenFileName(
             self,
             tr("dialog.open_video_title"),
@@ -893,9 +2022,19 @@ class MainWindow(QMainWindow):
             tr("dialog.video_filter"),
         )
         if path:
-            self.load_video(path)
+            self.load_video(path, _skip_unsaved_check=True)
 
-    def load_video(self, path: str, auto_open_picker: bool = False) -> None:
+    def load_video(
+        self,
+        path: str,
+        auto_open_picker: bool = False,
+        apply_smart_rec: bool = True,
+        _skip_unsaved_check: bool = False,
+        _from_project: bool = False,
+    ) -> None:
+        if not _skip_unsaved_check and not _from_project:
+            if not self._confirm_discard_unsaved_changes():
+                return
         p = Path(path)
         if not p.is_file():
             QMessageBox.warning(
@@ -960,6 +2099,9 @@ class MainWindow(QMainWindow):
 
         self.video_path = str(p.resolve())
         self.video_meta = meta
+        if not _from_project:
+            self.project_path = None
+            self._project_created_utc = ""
         self.segment_plan = SegmentPlan.full_video(meta.duration)
         hdr_on = bool(self._hdr_to_sdr_enabled)
         self._proxy_reader = VideoReader(
@@ -984,16 +2126,26 @@ class MainWindow(QMainWindow):
             enabled=hdr_on,
         )
         self.preview.set_audio_available(bool(meta.has_audio))
-        self.timeline.set_track_result(None, meta.frame_count_estimate, meta.fps)
-        self.timeline.reset_zoom()
-        self.inspector.set_source_is_vertical(is_vertical_source(meta.width, meta.height))
-        self.inspector.set_smart_cut_suggestion(None, has_track=False)
-        self._sync_segment_ui()
-        self._start_waveform_worker(self.video_path, meta.duration, bool(meta.has_audio))
-        self._refresh_smart_recommendation(apply_now=self.inspector.chk_auto_apply_rec.isChecked())
-        self._sync_export_context()
-        self._undo_mgr.reset(self._capture_undo_state())
-        self._refresh_undo_buttons()
+        self._loading_video = True
+        try:
+            self.timeline.set_track_result(None, meta.frame_count_estimate, meta.fps)
+            self.timeline.reset_zoom()
+            self.inspector.set_source_is_vertical(is_vertical_source(meta.width, meta.height))
+            self.inspector.set_smart_cut_suggestion(None, has_track=False)
+            self._sync_segment_ui()
+            self._start_waveform_worker(self.video_path, meta.duration, bool(meta.has_audio))
+            self._refresh_smart_recommendation(
+                apply_now=bool(apply_smart_rec and self.inspector.chk_auto_apply_rec.isChecked())
+            )
+            self._sync_export_context()
+            self.set_preview_mode("source", rerender=False)
+            self._undo_mgr.reset(self._capture_undo_state())
+            self._refresh_undo_buttons()
+            self._sync_menu_action_states()
+            if not _from_project:
+                self._mark_dirty(False)
+        finally:
+            self._loading_video = False
         self._render_current_frame(sync_fallback=True)
 
         # Background zero-freeze warmup: pre-demux PTS table & pre-decode initial frames
@@ -1045,6 +2197,7 @@ class MainWindow(QMainWindow):
                 else None
             ),
         )
+        self._sync_menu_action_states()
 
     def _apply_trim_mutation(self, changed: bool, undo_label: str, fail_toast_key: str | None = None) -> None:
         if not changed:
@@ -1178,6 +2331,7 @@ class MainWindow(QMainWindow):
         self._audio_scrub_enabled = val
         self._audio_scrub_player.set_enabled(val)
         save_audio_scrub_setting(val)
+        self._sync_menu_action_states()
         self.preview.show_warning_toast(
             tr("toast.audio_scrub_enabled" if val else "toast.audio_scrub_disabled"),
             duration_ms=2200,
@@ -1358,13 +2512,15 @@ class MainWindow(QMainWindow):
         outro_sec: float,
     ) -> None:
         if self.segment_plan is not None:
-            self.segment_plan.set_master_fade(
+            changed = self.segment_plan.set_master_fade(
                 intro_enabled=intro_enabled,
                 intro_sec=intro_sec,
                 outro_enabled=outro_enabled,
                 outro_sec=outro_sec,
             )
             self._sync_export_context()
+            if changed and not self._restoring_undo and not self._loading_video and not self._loading_project:
+                self._mark_dirty(True)
             if not self._is_playing:
                 self._render_current_frame()
 
@@ -1379,6 +2535,7 @@ class MainWindow(QMainWindow):
         self._auto_proxy_timer.stop()
         self._proxy_resume_timer.stop()
         self._proxy_deferred_until_pause = False
+        self._proxy_paused_for_playback = False
         if self._proxy_worker is not None:
             w = self._proxy_worker
             self._proxy_worker = None
@@ -1388,6 +2545,7 @@ class MainWindow(QMainWindow):
                 w.wait(3000)
             except RuntimeError:
                 pass
+        clear_proxy_reader_pool()
         if self._preview_proxy_map is not None:
             self._preview_proxy_map.cleanup()
             self._preview_proxy_map = None
@@ -1407,6 +2565,7 @@ class MainWindow(QMainWindow):
         self._auto_proxy_timer.stop()
         self._proxy_resume_timer.stop()
         self._proxy_deferred_until_pause = False
+        self._proxy_paused_for_playback = False
         if self._proxy_worker is not None:
             w = self._proxy_worker
             self._proxy_worker = None
@@ -1422,24 +2581,14 @@ class MainWindow(QMainWindow):
             self._refresh_proxy_idle_or_active_button()
 
     def _yield_proxy_for_playback(self) -> None:
-        """Pause/yield background proxy build while live playback runs so NVDEC & CPU stay 100% free."""
+        """Freeze background proxy build in <1ms via NtSuspendProcess without losing progress."""
         self._auto_proxy_timer.stop()
         self._proxy_resume_timer.stop()
         if self._proxy_worker is None or not self._proxy_worker.isRunning():
             return
-        w = self._proxy_worker
-        self._proxy_worker = None
-        self._proxy_cancelled_silently = True
+        self._proxy_worker.pause()
+        self._proxy_paused_for_playback = True
         self._proxy_deferred_until_pause = True
-        try:
-            w.request_cancel()
-            w.wait(1200)
-        except RuntimeError:
-            pass
-        for sp in getattr(w, "partial_spans", []):
-            if sp not in self._proxy_partial_spans and Path(sp.proxy_path).is_file():
-                self._proxy_partial_spans.append(sp)
-        self._refresh_proxy_idle_or_active_button()
 
     def _refresh_proxy_idle_or_active_button(self) -> None:
         if self.video_meta is None:
@@ -1473,6 +2622,7 @@ class MainWindow(QMainWindow):
             return
         w = self._proxy_worker
         self._proxy_worker = None
+        self._proxy_paused_for_playback = False
         self._proxy_cancelled_silently = True
         try:
             w.request_cancel()
@@ -1487,16 +2637,27 @@ class MainWindow(QMainWindow):
 
     def _on_proxy_resume_timeout(self) -> None:
         if (
-            not self._proxy_deferred_until_pause
-            or self._is_playing
+            self._is_playing
             or self._is_starting_playback
             or not self.video_path
             or self.video_meta is None
-            or self._proxy_worker is not None
             or self._export_worker is not None
             or self._relock_worker is not None
             or self._exclude_worker is not None
         ):
+            return
+        # Fast path: resume suspended proxy worker in <1ms without restarting from 0%
+        if (
+            self._proxy_paused_for_playback
+            and self._proxy_worker is not None
+            and self._proxy_worker.isRunning()
+        ):
+            self._proxy_paused_for_playback = False
+            self._proxy_deferred_until_pause = False
+            self._proxy_worker.resume()
+            return
+        self._proxy_paused_for_playback = False
+        if not self._proxy_deferred_until_pause or self._proxy_worker is not None:
             return
         self._proxy_deferred_until_pause = False
         self._start_proxy_generation(auto=True)
@@ -1516,6 +2677,7 @@ class MainWindow(QMainWindow):
     def _on_auto_proxy_toggled(self, enabled: bool) -> None:
         self._auto_proxy_enabled = bool(enabled)
         save_auto_proxy_setting(self._auto_proxy_enabled)
+        self._sync_menu_action_states()
         if not self._auto_proxy_enabled:
             self._auto_proxy_timer.stop()
             self._proxy_resume_timer.stop()
@@ -1581,6 +2743,7 @@ class MainWindow(QMainWindow):
 
         prefer_nvenc = bool((self._encoder_caps or {}).get("h264_nvenc", True))
         self._proxy_cancelled_silently = False
+        self._proxy_paused_for_playback = False
         self._proxy_build_hdr_tonemap = bool(self._hdr_to_sdr_enabled)
         self.preview.set_proxy_state("building", progress=0, is_segmented=bool(target_ranges))
         worker = PreviewProxyWorker(
@@ -1592,6 +2755,7 @@ class MainWindow(QMainWindow):
             target_ranges=target_ranges,
             existing_map=existing_map,
             low_priority=True,
+            include_audio=True,
             parent=self,
         )
         worker.progress.connect(
@@ -1599,6 +2763,7 @@ class MainWindow(QMainWindow):
                 "building", progress=pct, is_segmented=_seg
             )
         )
+        worker.span_completed.connect(self._on_proxy_span_completed)
         worker.finished_map.connect(self._on_proxy_map_ready)
         worker.cancelled.connect(self._on_proxy_cancelled)
         worker.failed.connect(self._on_proxy_failed)
@@ -1606,11 +2771,33 @@ class MainWindow(QMainWindow):
         self._proxy_worker = worker
         worker.start()
 
+    def _on_proxy_span_completed(self, span_obj: object) -> None:
+        """Register each completed 15s proxy chunk immediately so scrubbing & playback benefit live."""
+        if (
+            self._proxy_worker is None
+            or (self.sender() is not None and self.sender() is not self._proxy_worker)
+            or self.video_meta is None
+        ):
+            return
+        if not isinstance(span_obj, ProxySpan) or not Path(span_obj.proxy_path).is_file():
+            return
+        if span_obj not in self._proxy_partial_spans:
+            self._proxy_partial_spans.append(span_obj)
+        if self._preview_proxy_map is None:
+            self._preview_proxy_map = ProxyCoverageMap(spans=[span_obj], is_full=False)
+        else:
+            self._preview_proxy_map.add_span(span_obj)
+        self._preview_proxy_path = self._preview_proxy_map.primary_path
+        self._preview_proxy_enabled = True
+        self._preview_proxy_baked_sdr = bool(span_obj.baked_sdr)
+        self._scrubber_async.set_proxy_map(self._preview_proxy_map, True)
+
     def _on_proxy_button_clicked(self) -> None:
         # Cancel if currently building
         if self._proxy_worker is not None and self._proxy_worker.isRunning():
             self._proxy_cancelled_silently = False
             self._proxy_deferred_until_pause = False
+            self._proxy_paused_for_playback = False
             self._proxy_worker.request_cancel()
             return
         # Toggle bypass/active if proxy already exists for current video
@@ -1655,6 +2842,8 @@ class MainWindow(QMainWindow):
             self._proxy_worker = None
         else:
             self._proxy_worker = None
+        self._proxy_paused_for_playback = False
+        self._proxy_deferred_until_pause = False
         if not isinstance(proxy_map_obj, ProxyCoverageMap) or not proxy_map_obj:
             return
         new_paths = set(proxy_map_obj.all_paths())
@@ -1698,6 +2887,7 @@ class MainWindow(QMainWindow):
     def _on_proxy_cancelled(self) -> None:
         if self.sender() is self._proxy_worker:
             self._proxy_worker = None
+        self._proxy_paused_for_playback = False
         silent = self._proxy_cancelled_silently
         self._proxy_cancelled_silently = False
         self._refresh_proxy_idle_or_active_button()
@@ -1707,6 +2897,7 @@ class MainWindow(QMainWindow):
     def _on_proxy_failed(self, err: str) -> None:
         if self.sender() is self._proxy_worker:
             self._proxy_worker = None
+        self._proxy_paused_for_playback = False
         self._proxy_cancelled_silently = False
         self._refresh_proxy_idle_or_active_button()
         self.preview.show_warning_toast(tr("toast.proxy_failed", err=err), duration_ms=4500)
@@ -1727,6 +2918,7 @@ class MainWindow(QMainWindow):
         self._frame_cache.clear()
         self._hires_cache = None
         self._last_played_frame = None
+        self._sync_menu_action_states()
         self.preview.show_warning_toast(
             tr("toast.hdr_sdr_toggled_on" if val else "toast.hdr_sdr_toggled_off"),
             duration_ms=2600,
@@ -1966,7 +3158,10 @@ class MainWindow(QMainWindow):
         self._refresh_smart_cut_suggestion(show_toast=True)
         self._current_frame_idx = 0
         self._clear_preview_transition_state()
+        self.set_preview_mode("output", rerender=False)
         self.timeline.ensure_time_visible(self._pts_for_frame(0), playing=False)
+        if not self._loading_project:
+            self._mark_dirty(True, non_undo=True)
         self._render_current_frame(sync_fallback=True)
 
     def _refresh_smart_cut_suggestion(self, show_toast: bool = False) -> None:
@@ -2053,6 +3248,7 @@ class MainWindow(QMainWindow):
             self._render_current_frame()
 
     def _on_framing_changed(self) -> None:
+        self._maybe_auto_switch_to_output_on_framing_edit()
         self.inspector.refresh_vertical_stabilize_hint()
         self._sync_export_context()
         self._render_current_frame()
@@ -2098,7 +3294,9 @@ class MainWindow(QMainWindow):
         is_vec = mode == "vectorscope"
         if not is_vec:
             self.preview.set_skin_roi_mode(False)
-        self.preview.set_skin_roi_visible(is_vec and self.preview.skin_roi is not None)
+        self.preview.set_skin_roi_visible(
+            self._preview_mode == "output" and is_vec and self.preview.skin_roi is not None
+        )
         if self.preview.last_graded_bgr is not None:
             self.inspector.update_scope(self.preview.last_graded_bgr)
 
@@ -2198,7 +3396,10 @@ class MainWindow(QMainWindow):
         self._sync_export_context()
 
     def _on_smoothing_changed(self) -> None:
+        self._maybe_auto_switch_to_output_on_framing_edit()
         if self.track_result is None:
+            if self.video_meta is not None:
+                self._render_current_frame()
             return
         self._recompute_trajectory()
         self._render_current_frame()
@@ -2228,6 +3429,15 @@ class MainWindow(QMainWindow):
         if self.video_meta is not None:
             return (self.video_meta.width * 0.5, self.video_meta.height * 0.5), "untracked"
         return (0.0, 0.0), ""
+
+    def _target_bbox_for_frame(self, idx: int) -> tuple[float, float, float, float] | None:
+        if self.track_result is None or not self.track_result.frames:
+            return None
+        clamped = max(0, min(len(self.track_result.frames) - 1, idx))
+        tf = self.track_result.frames[clamped]
+        if tf.state == "untracked_disabled":
+            return None
+        return tf.bbox
 
     def _tracking_status_for_frame(self, idx: int) -> str:
         """Map frame tracking & stabilization state to minimal pill status."""
@@ -2448,6 +3658,7 @@ class MainWindow(QMainWindow):
         fade_gain = evaluate_master_fade_gain(
             self.segment_plan, pts, total_duration_sec=self.video_meta.duration
         )
+        is_src = self._preview_mode == "source"
         self.preview.render_frame(
             source_bgr=bgr,
             src_full_w=self.video_meta.width,
@@ -2457,12 +3668,15 @@ class MainWindow(QMainWindow):
             grade_params=self.inspector.get_color_params(),
             watermark_cfg=self.inspector.get_watermark_config(),
             frame_state=state,
-            proxy_max_dim_override=1080 if is_hires else 720,
+            proxy_max_dim_override=(1920 if is_hires else 1280) if is_src else (1080 if is_hires else 720),
             is_playing=False,
             transition_effect=trans_eff,
             dissolve_from_bgr=diss_bgr,
             tracking_status=self._tracking_status_for_frame(idx),
             master_fade_gain=fade_gain,
+            preview_mode=self._preview_mode,
+            target_bbox=self._target_bbox_for_frame(idx),
+            has_track=(self.track_result is not None),
         )
         self.inspector.update_scope(self.preview.last_graded_bgr)
         self._last_hist_update_t = time.perf_counter()
@@ -2662,9 +3876,11 @@ class MainWindow(QMainWindow):
 
         src_is_hdr = bool(self.video_meta.is_hdr_source())
         resolved_span: ProxySpan | None = None
+        proxy_chain: list[ProxySpan] = []
         if self._preview_proxy_enabled:
             if self._preview_proxy_map is not None:
-                resolved_span = self._preview_proxy_map.resolve(start_pts)
+                proxy_chain = self._preview_proxy_map.contiguous_chain_from(start_pts)
+                resolved_span = proxy_chain[0] if proxy_chain else None
             elif self._preview_proxy_path and Path(self._preview_proxy_path).is_file():
                 resolved_span = ProxySpan(
                     src_start=float(getattr(self.video_meta, "video_start_time", 0.0) or 0.0),
@@ -2673,6 +3889,7 @@ class MainWindow(QMainWindow):
                     is_full=True,
                     baked_sdr=self._preview_proxy_baked_sdr,
                 )
+                proxy_chain = [resolved_span]
         span_baked_sdr = (
             resolved_span.baked_sdr if resolved_span is not None else self._preview_proxy_baked_sdr
         )
@@ -2702,6 +3919,8 @@ class MainWindow(QMainWindow):
             audio_backend_available=bool(self._audio_player.backend_available),
             proxy_max_dim=960,
             buffer_size=24,
+            is_proxy_stream=use_proxy_file,
+            proxy_spans=proxy_chain if use_proxy_file else None,
             parent=self,
         )
         worker.ready.connect(self._on_playback_start_ready)
@@ -2893,6 +4112,20 @@ class MainWindow(QMainWindow):
         fdata, _dropped = self._play_stream.pop_for_time(master_pts)
         if fdata is None:
             if self._play_stream.is_eof():
+                # If playing an incomplete 15s partial proxy span, seamlessly continue from next span / source
+                if self._play_stream.is_proxy_stream:
+                    eff_end = float(self.video_meta.duration or 0.0)
+                    if self._preview_stop_pts is not None:
+                        eff_end = min(eff_end, float(self._preview_stop_pts))
+                    elif self.segment_plan is not None and self.segment_plan.enabled_ranges():
+                        eff_end = min(eff_end, float(self.segment_plan.enabled_ranges()[-1][1]))
+                    if master_pts < eff_end - 0.25:
+                        next_pts = min(
+                            eff_end,
+                            master_pts + (1.0 / max(1.0, float(self.video_meta.fps or 30.0))),
+                        )
+                        self._jump_playback_to_pts(next_pts)
+                        return
                 self._stop_playback()
             return
         if fdata.bgr is None:
@@ -2926,11 +4159,15 @@ class MainWindow(QMainWindow):
             grade_params=self.inspector.get_color_params(),
             watermark_cfg=self.inspector.get_watermark_config(),
             frame_state=state,
+            proxy_max_dim_override=960 if self._preview_mode == "source" else None,
             is_playing=True,
             transition_effect=trans_eff,
             dissolve_from_bgr=diss_bgr,
             tracking_status=self._tracking_status_for_frame(idx),
             master_fade_gain=fade_gain,
+            preview_mode=self._preview_mode,
+            target_bbox=self._target_bbox_for_frame(idx),
+            has_track=(self.track_result is not None),
         )
         # Re-pump audio immediately after heavy LUT/warp rendering so 80ms sink stays fed
         self._audio_player.pump()
@@ -3013,7 +4250,9 @@ class MainWindow(QMainWindow):
 
     def _on_clear_exclusions(self) -> None:
         cleared = self._session_exclusions.clear()
+        self._sync_menu_action_states()
         if cleared > 0:
+            self._mark_dirty(True, non_undo=True)
             self.preview.show_warning_toast(
                 tr("toast.exclude_cleared", n=cleared),
                 duration_ms=2600,
@@ -3160,6 +4399,8 @@ class MainWindow(QMainWindow):
             self.track_result.video_meta.fps,
         )
         self._refresh_smart_cut_suggestion(show_toast=False)
+        self._sync_menu_action_states()
+        self._mark_dirty(True, non_undo=True)
         self._render_current_frame()
         if summary.get("early_stopped"):
             self.preview.show_warning_toast(
@@ -3199,6 +4440,8 @@ class MainWindow(QMainWindow):
             self.track_result.video_meta.fps,
         )
         self._refresh_smart_cut_suggestion(show_toast=False)
+        self._sync_menu_action_states()
+        self._mark_dirty(True, non_undo=True)
         self._render_current_frame()
         if summary.get("early_stopped"):
             self.preview.show_warning_toast(
@@ -3287,10 +4530,16 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
 
     def _refresh_undo_buttons(self) -> None:
-        self.btn_undo.setEnabled(self._undo_mgr.can_undo())
-        self.btn_redo.setEnabled(self._undo_mgr.can_redo())
+        can_u = self._undo_mgr.can_undo()
+        can_r = self._undo_mgr.can_redo()
+        self.btn_undo.setEnabled(can_u)
+        self.btn_redo.setEnabled(can_r)
         self.btn_undo.setToolTip(tip("top.undo"))
         self.btn_redo.setToolTip(tip("top.redo"))
+        if hasattr(self, "act_undo"):
+            self.act_undo.setEnabled(can_u)
+        if hasattr(self, "act_redo"):
+            self.act_redo.setEnabled(can_r)
 
     def _schedule_undo_snapshot(self, _label: str = "edit") -> None:
         if self._restoring_undo or self._applying_rec_res:
@@ -3321,12 +4570,14 @@ class MainWindow(QMainWindow):
             self._sync_segment_ui()
 
     def _commit_undo_snapshot(self, label: str = "edit") -> None:
-        if self._restoring_undo or self._applying_rec_res:
+        if self._restoring_undo or self._applying_rec_res or self._loading_video or self._loading_project:
             return
         if self._undo_debounce_timer.isActive():
             self._undo_debounce_timer.stop()
         if self._undo_mgr.push(self._capture_undo_state(), label=label):
             self._refresh_undo_buttons()
+            if self.video_meta is not None:
+                self._mark_dirty(True)
 
     def _on_shortcut_undo(self) -> None:
         focused = QApplication.focusWidget()
@@ -3353,6 +4604,17 @@ class MainWindow(QMainWindow):
         need_traj = StudioUndoManager.needs_trajectory_recompute(prev_state, target)
         self._restore_undo_state(target, recompute_traj=need_traj)
         self._refresh_undo_buttons()
+        if self.video_meta is not None:
+            cur_snap = self._undo_mgr.current_state()
+            if (
+                (not self._non_undo_dirty)
+                and self._saved_undo_state is not None
+                and cur_snap is not None
+                and _values_equal(cur_snap, self._saved_undo_state)
+            ):
+                self._mark_dirty(False)
+            else:
+                self._mark_dirty(True)
         return True
 
     def redo(self) -> bool:
@@ -3366,6 +4628,17 @@ class MainWindow(QMainWindow):
         need_traj = StudioUndoManager.needs_trajectory_recompute(prev_state, target)
         self._restore_undo_state(target, recompute_traj=need_traj)
         self._refresh_undo_buttons()
+        if self.video_meta is not None:
+            cur_snap = self._undo_mgr.current_state()
+            if (
+                (not self._non_undo_dirty)
+                and self._saved_undo_state is not None
+                and cur_snap is not None
+                and _values_equal(cur_snap, self._saved_undo_state)
+            ):
+                self._mark_dirty(False)
+            else:
+                self._mark_dirty(True)
         return True
 
     def apply_preset(
@@ -3503,6 +4776,535 @@ class MainWindow(QMainWindow):
         if record_undo:
             self._commit_undo_snapshot("apply_preset")
 
+    # ------------------------------------------------------------------
+    # Project Save / Load (.afproj), Relink, Recent Projects & Dirty Guard
+    # ------------------------------------------------------------------
+
+    def _rebuild_recent_projects_menu(self, settings: QSettings | None = None) -> None:
+        if not hasattr(self, "menu_recent_projects"):
+            return
+        self.menu_recent_projects.clear()
+        recent = load_recent_projects(settings=settings)
+        if not recent:
+            act_empty = QAction(tr("menu.file.recent_empty"), self)
+            act_empty.setEnabled(False)
+            self.menu_recent_projects.addAction(act_empty)
+            return
+
+        for idx, raw_path in enumerate(recent, start=1):
+            p = Path(raw_path)
+            parent_name = p.parent.name
+            label = f"{idx}. {p.name}" + (f"  ({parent_name})" if parent_name else "")
+            act = QAction(label, self)
+            act.setToolTip(raw_path)
+            act.setData(raw_path)
+            act.triggered.connect(
+                lambda _checked=False, rp=raw_path: self._on_open_recent_project(rp)
+            )
+            self.menu_recent_projects.addAction(act)
+
+        self.menu_recent_projects.addSeparator()
+        self.act_clear_recent = QAction(tr("menu.file.recent_clear"), self)
+        self.act_clear_recent.triggered.connect(self._on_clear_recent_projects)
+        self.menu_recent_projects.addAction(self.act_clear_recent)
+
+    def _on_clear_recent_projects(self) -> None:
+        clear_recent_projects()
+        self._rebuild_recent_projects_menu()
+
+    def _on_open_recent_project(self, raw_path: str) -> None:
+        p = Path(raw_path)
+        if not p.is_file():
+            QMessageBox.warning(
+                self,
+                tr("dialog.project_missing_title"),
+                tr("dialog.project_missing_body", path=raw_path),
+            )
+            remaining = [
+                item
+                for item in load_recent_projects()
+                if os.path.normcase(os.path.normpath(item))
+                != os.path.normcase(os.path.normpath(raw_path))
+            ]
+            save_recent_projects(remaining)
+            self._rebuild_recent_projects_menu()
+            return
+        self.open_project(str(p))
+
+    def _confirm_discard_unsaved_changes(
+        self,
+        prompt_callback: Callable[[], str] | None = None,
+    ) -> bool:
+        """Prompt user before discarding unsaved edits; auto-bypassed in offscreen/smoke tests."""
+        if not self._is_dirty or self.video_meta is None:
+            return True
+        if (
+            prompt_callback is None
+            and not self._force_unsaved_prompt
+            and should_suppress_unsaved_prompt()
+        ):
+            return True
+
+        if prompt_callback is not None:
+            choice = str(prompt_callback() or "cancel").strip().lower()
+        else:
+            proj_label = (
+                Path(self.project_path).name
+                if self.project_path
+                else (Path(self.video_path).name if self.video_path else APP_NAME)
+            )
+            box = QMessageBox(self)
+            box.setIcon(QMessageBox.Icon.Warning)
+            box.setWindowTitle(tr("dialog.unsaved_title"))
+            box.setText(tr("dialog.unsaved_body", name=proj_label))
+            btn_save = box.addButton(
+                tr("dialog.unsaved_save"), QMessageBox.ButtonRole.AcceptRole
+            )
+            btn_discard = box.addButton(
+                tr("dialog.unsaved_discard"), QMessageBox.ButtonRole.DestructiveRole
+            )
+            btn_cancel = box.addButton(
+                tr("dialog.unsaved_cancel"), QMessageBox.ButtonRole.RejectRole
+            )
+            box.setDefaultButton(btn_save)
+            box.exec()
+            clicked = box.clickedButton()
+            if clicked is btn_save:
+                choice = "save"
+            elif clicked is btn_discard:
+                choice = "discard"
+            else:
+                choice = "cancel"
+
+        if choice == "discard":
+            return True
+        if choice == "save":
+            return self.save_project()
+        return False
+
+    def build_studio_project(self) -> StudioProject:
+        """Snapshot the complete current workspace into a StudioProject instance."""
+        if not self.video_path or self.video_meta is None:
+            raise RuntimeError("No source video loaded.")
+        if self._traj_timer.isActive():
+            self._traj_timer.stop()
+            self._recompute_trajectory()
+
+        src_ref = SourceVideoRef.from_video_meta(
+            self.video_path,
+            self.video_meta,
+            project_dir=Path(self.project_path).parent if self.project_path else None,
+        )
+        ui_state: dict[str, Any] = {
+            "preview_mode": str(self._preview_mode),
+            "current_frame_idx": int(self._current_frame_idx),
+            "active_tab_idx": int(self.inspector.tabs.currentIndex()),
+            "scope_mode": str(self.inspector.color_scope.mode()),
+            "skin_roi": (
+                [round(float(v), 5) for v in self.preview.skin_roi]
+                if self.preview.skin_roi is not None
+                else None
+            ),
+            "smart_cut_min_gap": float(self.inspector.sl_sc_min_gap.value()),
+            "smart_cut_min_clip": float(self.inspector.sl_sc_min_clip.value()),
+            "smart_cut_padding": float(self.inspector.sl_sc_padding.value()),
+            "export_customized": True,
+        }
+        proj = StudioProject(
+            source=src_ref,
+            preset=self.get_current_preset().to_dict(),
+            segment_plan=self.segment_plan,
+            track_result=self.track_result,
+            identity_bank=self.identity_bank,
+            session_exclusions=self._session_exclusions,
+            ui_state=ui_state,
+            project_path=self.project_path,
+        )
+        if self._project_created_utc:
+            proj.created_utc = self._project_created_utc
+        return proj
+
+    def _default_project_save_path(self) -> str:
+        if self.project_path:
+            return self.project_path
+        if self.video_path:
+            vp = Path(self.video_path)
+            return str(vp.with_suffix(PROJECT_EXTENSION))
+        return str(get_presets_dir() / f"untitled{PROJECT_EXTENSION}")
+
+    def save_project(
+        self,
+        path: str | Path | None = None,
+        save_as: bool = False,
+        record_recent: bool = True,
+        compress: bool = True,
+    ) -> bool:
+        """Save the active workspace to a .afproj file (atomic gzip JSON)."""
+        if not self.video_path or self.video_meta is None:
+            return False
+
+        target: str | Path | None = path
+        if target is None:
+            if save_as or not self.project_path:
+                chosen, _ = QFileDialog.getSaveFileName(
+                    self,
+                    tr("dialog.save_project_title"),
+                    self._default_project_save_path(),
+                    tr("dialog.project_filter"),
+                )
+                if not chosen:
+                    return False
+                target = chosen
+            else:
+                target = self.project_path
+
+        try:
+            proj = self.build_studio_project()
+            saved_path = write_studio_project(proj, target, compress=compress)
+            self.project_path = str(saved_path)
+            self._project_created_utc = proj.created_utc
+            self._mark_dirty(False)
+            if record_recent:
+                add_recent_project(saved_path)
+                self._rebuild_recent_projects_menu()
+            self.statusBar().showMessage(
+                tr("status.project_saved", name=saved_path.name), 5000
+            )
+            self.preview.show_warning_toast(
+                tr("toast.project_saved", name=saved_path.name), duration_ms=2600
+            )
+            return True
+        except Exception as exc:
+            logger.exception("Failed to save project: %s", exc)
+            flush_app_logs()
+            QMessageBox.critical(
+                self,
+                tr("dialog.project_save_error_title"),
+                tr("dialog.project_save_error_body", err=exc),
+            )
+            return False
+
+    def _on_save_project_clicked(self) -> None:
+        self.save_project(save_as=False)
+
+    def _on_save_project_as_clicked(self) -> None:
+        self.save_project(save_as=True)
+
+    def _on_open_project_clicked(self) -> None:
+        if not self._confirm_discard_unsaved_changes():
+            return
+        start_dir = (
+            str(Path(self.project_path).parent)
+            if self.project_path
+            else (str(Path(self.video_path).parent) if self.video_path else "")
+        )
+        chosen, _ = QFileDialog.getOpenFileName(
+            self,
+            tr("dialog.open_project_title"),
+            start_dir,
+            tr("dialog.project_filter"),
+        )
+        if chosen:
+            self.open_project(chosen, _skip_unsaved_check=True)
+
+    def _prompt_relink_video(self, source_ref: SourceVideoRef) -> str | None:
+        """Show missing-source dialog and let the user browse for the moved video file."""
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setWindowTitle(tr("dialog.relink_title"))
+        box.setText(
+            tr(
+                "dialog.relink_body",
+                path=source_ref.abs_path or source_ref.file_name,
+                w=source_ref.width,
+                h=source_ref.height,
+                dur=source_ref.duration,
+            )
+        )
+        btn_locate = box.addButton(
+            tr("dialog.relink_locate"), QMessageBox.ButtonRole.AcceptRole
+        )
+        box.addButton(tr("dialog.relink_cancel"), QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(btn_locate)
+        box.exec()
+        if box.clickedButton() is not btn_locate:
+            return None
+
+        start_dir = (
+            str(Path(source_ref.abs_path).parent)
+            if source_ref.abs_path and Path(source_ref.abs_path).parent.is_dir()
+            else ""
+        )
+        chosen, _ = QFileDialog.getOpenFileName(
+            self,
+            tr("dialog.relink_browse_title"),
+            start_dir,
+            tr("dialog.video_filter"),
+        )
+        return chosen or None
+
+    def _prompt_source_mismatch(
+        self, report: SourceMismatchReport, candidate: Path
+    ) -> str:
+        """Warn user when a relinked video differs in resolution or duration."""
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setWindowTitle(tr("dialog.relink_mismatch_title"))
+        box.setText(
+            tr(
+                "dialog.relink_mismatch_body",
+                filename=candidate.name,
+                exp_w=report.expected_res[0],
+                exp_h=report.expected_res[1],
+                exp_dur=report.expected_duration,
+                act_w=report.actual_res[0],
+                act_h=report.actual_res[1],
+                act_dur=report.actual_duration,
+            )
+        )
+        btn_reselect = box.addButton(
+            tr("dialog.relink_reselect"), QMessageBox.ButtonRole.AcceptRole
+        )
+        btn_continue = box.addButton(
+            tr("dialog.relink_continue"), QMessageBox.ButtonRole.DestructiveRole
+        )
+        box.addButton(tr("dialog.relink_cancel"), QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(btn_reselect)
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked is btn_reselect:
+            return "reselect"
+        if clicked is btn_continue:
+            return "continue"
+        return "cancel"
+
+    def open_project(
+        self,
+        path: str | Path,
+        relink_callback: Callable[[SourceVideoRef], str | None] | None = None,
+        mismatch_callback: Callable[[SourceMismatchReport, Path], str] | None = None,
+        record_recent: bool = True,
+        _skip_unsaved_check: bool = False,
+        silent_errors: bool = False,
+    ) -> bool:
+        """Load a .afproj file, relinking source video if moved, without Smart Auto Export override."""
+        if not _skip_unsaved_check:
+            if not self._confirm_discard_unsaved_changes():
+                return False
+
+        proj_path = Path(path).resolve()
+        try:
+            proj = load_project(proj_path)
+        except Exception as exc:
+            logger.exception("Failed to load project %s: %s", proj_path, exc)
+            flush_app_logs()
+            if not silent_errors:
+                QMessageBox.critical(
+                    self,
+                    tr("dialog.project_load_error_title"),
+                    tr("dialog.project_load_error_body", err=exc),
+                )
+            return False
+
+        resolved = resolve_source_video_path(proj.source, proj_path)
+        relinked = False
+        orig_abs_norm = (
+            os.path.normcase(os.path.normpath(proj.source.abs_path))
+            if proj.source.abs_path
+            else ""
+        )
+
+        # Resolve / Relink + resolution & duration fingerprint verification loop
+        probed_meta: VideoMetadata | None = None
+        while True:
+            while resolved is None:
+                picked = (
+                    relink_callback(proj.source)
+                    if relink_callback is not None
+                    else self._prompt_relink_video(proj.source)
+                )
+                if not picked:
+                    return False
+                cand = Path(picked)
+                if not cand.is_file():
+                    continue
+                resolved = cand.resolve()
+                relinked = True
+
+            try:
+                probed_meta = VideoReader.probe(resolved)
+            except Exception as exc:
+                if not silent_errors and relink_callback is None:
+                    QMessageBox.warning(
+                        self,
+                        tr("dialog.video_open_error_title"),
+                        tr("dialog.video_open_error_body", err=exc),
+                    )
+                if relink_callback is not None:
+                    return False
+                resolved = None
+                continue
+
+            report = check_source_video_compatibility(proj.source, probed_meta)
+            if not report.is_compatible:
+                decision = (
+                    mismatch_callback(report, resolved)
+                    if mismatch_callback is not None
+                    else self._prompt_source_mismatch(report, resolved)
+                )
+                if decision == "reselect":
+                    resolved = None
+                    continue
+                if decision != "continue":
+                    return False
+            break
+
+        if resolved is None or probed_meta is None:
+            return False
+
+        if orig_abs_norm and os.path.normcase(os.path.normpath(str(resolved))) != orig_abs_norm:
+            relinked = True
+
+        self._loading_project = True
+        try:
+            # 1) Load source video with Smart Auto Export strictly disabled
+            self.load_video(
+                str(resolved),
+                auto_open_picker=False,
+                apply_smart_rec=False,
+                _skip_unsaved_check=True,
+                _from_project=True,
+            )
+            if self.video_meta is None:
+                return False
+
+            self.project_path = str(proj_path)
+            self._project_created_utc = proj.created_utc
+
+            # 2) Restore SegmentPlan
+            if proj.segment_plan is not None:
+                self.segment_plan = SegmentPlan.from_dict(
+                    proj.segment_plan.to_dict(),
+                    duration_fallback=self.video_meta.duration,
+                )
+
+            # 3) Restore IdentityBank & SessionImpostorExclusions (Re-Lock ready)
+            self.identity_bank = proj.identity_bank
+            self._session_exclusions = (
+                proj.session_exclusions
+                if proj.session_exclusions is not None
+                else SessionImpostorExclusions()
+            )
+
+            # 4) Apply full StudioPreset (including HDR->SDR, color, watermark, framing, export)
+            preset = StudioPreset.from_dict(proj.preset or {})
+            self.apply_preset(preset, record_undo=False, recompute_traj=False)
+
+            # Lock Export as customized so Smart Auto Export / EncoderProbeWorker NEVER overwrite it
+            self.inspector.mark_export_customized(True)
+            self._refresh_smart_recommendation(apply_now=False)
+
+            # 5) Restore TrackResult (0-second reopen without AI re-tracking)
+            if proj.track_result is not None:
+                proj.track_result.video_meta = self.video_meta
+                self.track_result = proj.track_result
+                self.onboarding_banner.hide()
+                self._recompute_trajectory()
+                self.timeline.set_track_result(
+                    self.track_result,
+                    len(self.track_result.frames),
+                    self.track_result.video_meta.fps,
+                )
+                self.btn_export.setEnabled(True)
+            else:
+                self.track_result = None
+                self.stabilization_states = []
+                self.btn_export.setEnabled(False)
+
+            # 6) Restore UI state (Smart Cut params, Scope, Skin ROI, Tab, Preview Mode, Frame)
+            ui_state = proj.ui_state or {}
+            if "smart_cut_min_gap" in ui_state:
+                self.inspector.sl_sc_min_gap.set_value(
+                    float(ui_state["smart_cut_min_gap"]), emit=False
+                )
+            if "smart_cut_min_clip" in ui_state:
+                self.inspector.sl_sc_min_clip.set_value(
+                    float(ui_state["smart_cut_min_clip"]), emit=False
+                )
+            if "smart_cut_padding" in ui_state:
+                self.inspector.sl_sc_padding.set_value(
+                    float(ui_state["smart_cut_padding"]), emit=False
+                )
+            self._refresh_smart_cut_suggestion(show_toast=False)
+
+            scope_mode = str(ui_state.get("scope_mode", "") or "").lower()
+            if scope_mode in ("histogram", "vectorscope"):
+                self.inspector.color_scope.set_mode(scope_mode)
+
+            raw_roi = ui_state.get("skin_roi")
+            restored_roi: tuple[float, float, float, float] | None = None
+            if isinstance(raw_roi, (list, tuple)) and len(raw_roi) >= 4:
+                restored_roi = (
+                    float(raw_roi[0]),
+                    float(raw_roi[1]),
+                    float(raw_roi[2]),
+                    float(raw_roi[3]),
+                )
+                self.preview.set_skin_roi(restored_roi, emit=False)
+            else:
+                self.preview.clear_skin_roi(emit=False)
+
+            raw_tab = ui_state.get("active_tab_idx")
+            if isinstance(raw_tab, int) and 0 <= raw_tab < self.inspector.tabs.count():
+                self.inspector.tabs.setCurrentIndex(raw_tab)
+
+            default_pm = "output" if self.track_result is not None else "source"
+            saved_pm = str(ui_state.get("preview_mode", default_pm) or default_pm).lower()
+            norm_pm = "source" if saved_pm == "source" else "output"
+            self.set_preview_mode(norm_pm, rerender=False)
+            if norm_pm == "source":
+                self.preview.set_skin_roi_mode(False)
+                self.preview.set_skin_roi_visible(False)
+                self.inspector.color_scope.set_skin_roi(None)
+            else:
+                self.inspector.color_scope.set_skin_roi(restored_roi)
+                is_vec = self.inspector.color_scope.mode() == "vectorscope"
+                self.preview.set_skin_roi_visible(is_vec and restored_roi is not None)
+
+            total_f = max(1, self._total_frames())
+            saved_idx = int(ui_state.get("current_frame_idx", 0) or 0)
+            self._current_frame_idx = max(0, min(total_f - 1, saved_idx))
+            cur_pts = self._pts_for_frame(self._current_frame_idx)
+            self.timeline.set_current_frame(self._current_frame_idx, pts=cur_pts)
+            self.timeline.ensure_time_visible(cur_pts, playing=False)
+
+            self._sync_segment_ui()
+            self._sync_export_context()
+            self._undo_mgr.reset(self._capture_undo_state())
+            self._refresh_undo_buttons()
+            self._sync_menu_action_states()
+        finally:
+            self._loading_project = False
+
+        if relinked:
+            self._mark_dirty(True, non_undo=True)
+        else:
+            self._mark_dirty(False)
+
+        if record_recent:
+            add_recent_project(proj_path)
+            self._rebuild_recent_projects_menu()
+
+        self._render_current_frame(sync_fallback=True)
+        toast_key = "toast.project_loaded_relinked" if relinked else "toast.project_loaded"
+        self.preview.show_warning_toast(
+            tr(toast_key, name=proj_path.name), duration_ms=3200
+        )
+        self.statusBar().showMessage(
+            tr("status.project_loaded", name=proj_path.name), 5000
+        )
+        return True
+
     def _on_save_preset(self) -> None:
         default_preset = str(get_presets_dir() / "autofancam_preset.json")
         path, _ = QFileDialog.getSaveFileName(
@@ -3622,6 +5424,7 @@ class MainWindow(QMainWindow):
         worker.failed.connect(self._on_export_fail)
         worker.finished.connect(worker.deleteLater)
         self._export_worker = worker
+        self._sync_menu_action_states()
         worker.start()
 
     def _on_export_progress(self, written: int, total: int, fps: float, eta: float) -> None:
@@ -3664,6 +5467,7 @@ class MainWindow(QMainWindow):
         self.btn_export.setEnabled(self.track_result is not None)
         self.btn_open.setEnabled(True)
         self.btn_pick_target.setEnabled(self.video_path is not None)
+        self._sync_menu_action_states()
 
     def _on_export_ok(self, res: object) -> None:
         self._reset_export_ui()
@@ -3671,9 +5475,15 @@ class MainWindow(QMainWindow):
             names = [Path(r.output_path).name for r in res.results[:6]]
             if len(res.results) > 6:
                 names.append(f"... (+{len(res.results) - 6})")
-            QMessageBox.information(
-                self,
-                tr("dialog.batch_export_complete_title"),
+            self._record_last_export(
+                res.output_dir,
+                is_dir=True,
+                summary=f"{res.total_segments} clips · {res.encoder_used}",
+            )
+            box = QMessageBox(self)
+            box.setIcon(QMessageBox.Icon.Information)
+            box.setWindowTitle(tr("dialog.batch_export_complete_title"))
+            box.setText(
                 tr(
                     "dialog.batch_export_complete_body",
                     count=res.total_segments,
@@ -3682,14 +5492,27 @@ class MainWindow(QMainWindow):
                     audio=res.audio_mode_used or "none",
                     elapsed=res.total_elapsed_sec,
                     files="\n".join(names),
-                ),
+                )
             )
+            btn_open_dir = box.addButton(
+                tr("dialog.open_output_folder"), QMessageBox.ButtonRole.ActionRole
+            )
+            box.addButton(QMessageBox.StandardButton.Ok)
+            box.exec()
+            if box.clickedButton() is btn_open_dir:
+                self._open_last_export_location()
             return
         assert isinstance(res, ExportResult)
         audio_desc = res.audio_mode_used or ("copy" if res.has_audio else "none")
-        QMessageBox.information(
-            self,
-            tr("dialog.export_complete_title"),
+        self._record_last_export(
+            res.output_path,
+            is_dir=False,
+            summary=f"{res.width}×{res.height} @ {res.target_fps:.2f}fps · {res.encoder_used}",
+        )
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Information)
+        box.setWindowTitle(tr("dialog.export_complete_title"))
+        box.setText(
             tr(
                 "dialog.export_complete_body",
                 path=res.output_path,
@@ -3700,8 +5523,15 @@ class MainWindow(QMainWindow):
                 frames=res.cfr_frames_written,
                 audio=audio_desc,
                 elapsed=res.elapsed_sec,
-            ),
+            )
         )
+        btn_open_dir = box.addButton(
+            tr("dialog.open_output_folder"), QMessageBox.ButtonRole.ActionRole
+        )
+        box.addButton(QMessageBox.StandardButton.Ok)
+        box.exec()
+        if box.clickedButton() is btn_open_dir:
+            self._open_last_export_location()
 
     def _on_export_cancelled(self) -> None:
         self._reset_export_ui()
@@ -3819,6 +5649,9 @@ class MainWindow(QMainWindow):
         release_cuda_cache()
 
     def closeEvent(self, event) -> None:
+        if not self._confirm_discard_unsaved_changes():
+            event.ignore()
+            return
         if getattr(self, "_tutorial_overlay", None) is not None and self._tutorial_overlay.is_active:
             self.removeEventFilter(self._tutorial_overlay)
             self._tutorial_overlay.hide()
@@ -3827,8 +5660,9 @@ class MainWindow(QMainWindow):
         self._stop_playback()
         self._stop_warmup_worker()
         self._stop_waveform_worker()
-        self._audio_player.stop()
+        self._audio_player.close()
         self._audio_scrub_player.stop()
+        clear_proxy_reader_pool()
         for w_pb in list(self._orphan_playback_workers):
             try:
                 w_pb.request_cancel()
@@ -3870,6 +5704,13 @@ class MainWindow(QMainWindow):
             self._probe_worker = None
             try:
                 w.wait(10000)
+            except RuntimeError:
+                pass
+        if self._update_worker is not None:
+            w_upd = self._update_worker
+            self._update_worker = None
+            try:
+                w_upd.wait(1500)
             except RuntimeError:
                 pass
         self._cleanup_preview_proxy()

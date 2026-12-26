@@ -677,6 +677,7 @@ class InspectorPanel(QFrame):
     export_changed = Signal()
     export_resolution_requested = Signal(str, int, int)  # aspect, width, height
     reapply_recommendation_requested = Signal()
+    open_last_export_requested = Signal()
     custom_resolution_changed = Signal(int, int)
     custom_ratio_apply_requested = Signal(float, float)
     custom_match_source_requested = Signal()
@@ -718,6 +719,9 @@ class InspectorPanel(QFrame):
         self._smart_rec: ExportRecommendation | None = None
         self._export_user_customized: bool = False
         self._applying_recommendation: bool = False
+        self._scope_visible: bool = True
+        self._last_export_path: str | None = None
+        self._last_export_summary: str = ""
         self._hdr_to_sdr_enabled: bool = True
         self._quick_preset_buttons: dict[str, QPushButton] = {}
         self._all_sliders: list[PrecisionSliderRow] = []
@@ -2288,6 +2292,25 @@ class InspectorPanel(QFrame):
         el.addWidget(self.lbl_est_note)
         lay.addWidget(self.gb_est)
 
+        # 6) Recent Export Completion shortcut card (placed ONLY in Export tab, never Color tab)
+        self.gb_last_export = QGroupBox()
+        self.gb_last_export.setStyleSheet(
+            "QGroupBox { border: 1px solid rgba(34, 197, 94, 0.55); background-color: #16221C; }"
+            "QGroupBox::title { color: #4ADE80; }"
+        )
+        lel = QVBoxLayout(self.gb_last_export)
+        lel.setSpacing(6)
+        self.lbl_last_export_file = QLabel("")
+        self.lbl_last_export_file.setWordWrap(True)
+        self.lbl_last_export_file.setStyleSheet("color: #E2E8F0; font-size: 11px;")
+        lel.addWidget(self.lbl_last_export_file)
+        self.btn_export_open_folder = QPushButton()
+        self.btn_export_open_folder.setObjectName("OutputFolderButton")
+        self.btn_export_open_folder.clicked.connect(self.open_last_export_requested)
+        lel.addWidget(self.btn_export_open_folder)
+        self.gb_last_export.hide()
+        lay.addWidget(self.gb_last_export)
+
         self._refresh_export_ui()
         lay.addStretch(1)
         return w
@@ -2460,10 +2483,33 @@ class InspectorPanel(QFrame):
             self.btn_color_compare.setChecked(active_b)
             self.btn_color_compare.blockSignals(False)
 
+    def set_scope_visible(self, visible: bool) -> None:
+        self._scope_visible = bool(visible)
+        self.color_scope.setVisible(self._scope_visible)
+
+    def is_scope_visible(self) -> bool:
+        return bool(self._scope_visible)
+
+    def set_last_export_info(self, path: str | None, summary: str = "") -> None:
+        """Show or hide the compact recent-export folder shortcut inside the Export tab."""
+        self._last_export_path = str(path) if path else None
+        self._last_export_summary = str(summary or "")
+        if not self._last_export_path:
+            self.gb_last_export.hide()
+            return
+        name = Path(self._last_export_path).name or self._last_export_path
+        detail = f"{name}\n{self._last_export_summary}" if self._last_export_summary else name
+        self.lbl_last_export_file.setText(detail)
+        self.gb_last_export.show()
+
     def update_histogram(self, frame_bgr) -> None:
+        if not self._scope_visible:
+            return
         self.color_scope.update_from_bgr(frame_bgr)
 
     def update_scope(self, frame_bgr) -> None:
+        if not self._scope_visible:
+            return
         self.color_scope.update_from_bgr(frame_bgr)
 
     # ------------------------------------------------------------------
@@ -3953,5 +3999,8 @@ class InspectorPanel(QFrame):
         self.lbl_export_filename_preview.setToolTip(tip("export.filename_preview"))
 
         self.gb_est.setTitle(tr("export.group_est"))
+        self.gb_last_export.setTitle(tr("export.group_last_export"))
+        self.btn_export_open_folder.setText(tr("export.open_output_folder_btn"))
+        self.btn_export_open_folder.setToolTip(tip("export.open_output_folder"))
         self._refresh_smart_rec_card()
         self._refresh_export_ui()

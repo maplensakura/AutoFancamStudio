@@ -1013,9 +1013,10 @@ def run_i18n_tests() -> None:
                 assert abs(stab.deadzone_width_ratio - baseline_stab.deadzone_width_ratio) < 1e-9
 
                 # Verify hover tooltips attached to both labels & controls
+                assert win._lang_actions[lang].isChecked() is True
                 for widget in (
-                    win.lbl_language,
-                    win.combo_language,
+                    win.btn_open_output,
+                    win.btn_version_badge,
                     win.inspector.sl_zoom.lbl,
                     win.inspector.sl_zoom.slider,
                     win.inspector.chk_stationary_lock,
@@ -1619,7 +1620,7 @@ def run_phase_cd_tests() -> None:
 
         # Bidirectional WB patch & Before/After sync + histogram update
         win.inspector.combo_wb_patch.setCurrentIndex(1)  # 5x5
-        assert int(win.preview.combo_wb_patch.currentData()) == 5
+        assert win.preview.wb_patch_size == 5 and win.preview.display._wb_patch_size == 5
         win.preview.render_frame(
             chart, 256, 256, (128.0, 128.0),
             TransformParams(output_width=256, output_height=256, zoom=1.0),
@@ -4680,6 +4681,7 @@ def run_self_test() -> int:
     run_v311_tests()
     run_v320_tests()
     run_v330_tests()
+    run_v340_tests()
     exporter = VideoExporter(ffmpeg_path=ffmpeg_path)
     export_transform = TransformParams.from_aspect(
         "9:16", zoom=1.10, rotation_deg=8.5, headroom_y=0.08
@@ -6153,13 +6155,11 @@ def run_v30_polish_tests() -> None:
     win = MainWindow()
     try:
         for ghost_btn in (
-            win.btn_save_preset,
-            win.btn_load_preset,
             win.btn_undo,
             win.btn_redo,
-            win.btn_about,
         ):
             assert ghost_btn.objectName() == "GhostButton", f"Expected GhostButton on {ghost_btn.text()}"
+        assert not hasattr(win, "btn_save_preset") and not hasattr(win, "btn_about")
         assert win.btn_open.objectName() == "PrimaryButton"
         assert win.btn_export.objectName() == "SuccessButton"
 
@@ -8154,6 +8154,9 @@ def run_v310_tests() -> None:
         def reset(self) -> None:
             calls.append(("reset", None))
 
+        def suspend(self) -> None:
+            calls.append(("suspend", None))
+
         def stop(self) -> None:
             calls.append(("stop", None))
 
@@ -8166,10 +8169,20 @@ def run_v310_tests() -> None:
     ap.stop()
     assert not ap.is_active
     call_names = [c[0] for c in calls]
-    assert call_names == ["setVolume", "reset", "stop", "deleteLater"], (
-        f"Expected immediate silence+reset stop sequence, got {calls}"
+    assert call_names == ["setVolume", "reset", "suspend"], (
+        f"Expected persistent-sink silence+reset+suspend stop sequence, got {calls}"
     )
     assert calls[0][1] == 0.0, f"Expected volume muted to 0.0 before reset, got {calls[0]}"
+    assert ap._sink is not None, "stop() must retain persistent QAudioSink for instant replay"
+
+    # Full shutdown via close() must silence, reset, stop, and deleteLater the sink
+    calls.clear()
+    ap.close()
+    assert ap._sink is None
+    close_names = [c[0] for c in calls]
+    assert close_names[-4:] == ["setVolume", "reset", "stop", "deleteLater"], (
+        f"Expected close() to dispose persistent sink cleanly, got {calls}"
+    )
 
     # 1a-2) PySide6 6.7+ QtAudio.State != QAudio.State enum compatibility & output latency compensation
     from enum import Enum as _Enum
@@ -8209,7 +8222,7 @@ def run_v310_tests() -> None:
     ap._sink = _MockClockSink(_FakeQtAudioState.ActiveState, 500_000)
     ap._active = True
     ap.stop(async_cleanup=True)
-    assert not ap.is_active and [c[0] for c in calls] == ["setVolume", "reset", "stop", "deleteLater"]
+    assert not ap.is_active and [c[0] for c in calls] == ["setVolume", "reset", "suspend"]
 
     # 1b) Audio Pending master clock discipline (wall clock must not race ahead during WASAPI startup)
     fake_now = [10.0]
@@ -10724,6 +10737,1059 @@ def run_v330_tests() -> None:
     )
 
 
+def run_v340_tests() -> None:
+    """v3.4.0 Phase 1 + Phase 2 verification: 5-column Menu Bar, de-duplication, 6 View toggles,
+    Output Folder UX (Export tab only, Color tab untouched), GitHub Update Checker,
+    PyInstaller native Splash PNG, Single-Instance Guard, and Source <-> Output smart preview."""
+    import io
+    import json
+    import os
+    import tempfile
+    import time
+    import uuid
+
+    import numpy as np
+    from PIL import Image
+    from PySide6.QtCore import QSettings
+    from PySide6.QtWidgets import QApplication
+
+    from core.paths import (
+        APP_NAME,
+        APP_VERSION,
+        SingleInstanceGuard,
+        build_reveal_in_explorer_cmd,
+        should_bypass_single_instance,
+    )
+    from core.update_checker import (
+        UpdateCheckResult,
+        check_github_latest_release,
+        is_newer_version,
+        parse_version_tuple,
+        should_suppress_auto_update_check,
+    )
+    from scripts.generate_splash import SPLASH_HEIGHT, SPLASH_WIDTH, generate_splash_image
+    from ui.i18n import LANG_EN, LANG_JA, LANG_KO, LANG_ZH_TW, get_language, set_language
+    from ui.main_window import (
+        MainWindow,
+        ShortcutsDialog,
+        UpdateAvailableDialog,
+        load_view_setting,
+        save_view_setting,
+    )
+    from ui.theme import DARK_STUDIO_QSS
+
+    print(
+        "[Test-v340] Running v3.4.0 Phase 1+2+3 (Menu Bar, View Toggles, Output Folder, Update Checker, Splash, Mutex, Source<->Output & .afproj Project IO)...",
+        flush=True,
+    )
+
+    # 1) Explorer reveal command builder
+    with tempfile.TemporaryDirectory(prefix="af_v340_") as td:
+        td_path = Path(td)
+        fake_mp4 = td_path / "sakura fancam.mp4"
+        fake_mp4.write_bytes(b"fake")
+        cmd_file = build_reveal_in_explorer_cmd(fake_mp4)
+        cmd_dir = build_reveal_in_explorer_cmd(td_path)
+        if os.name == "nt":
+            assert cmd_file[0].lower() == "explorer.exe"
+            assert cmd_file[1].startswith("/select,") and "sakura fancam.mp4" in cmd_file[1]
+            assert cmd_dir[0].lower() == "explorer.exe"
+            assert not cmd_dir[1].startswith("/select,")
+
+        # 2) GitHub Update Checker version parsing & offline/mock API handling
+        assert parse_version_tuple("v3.4.0") == (3, 4, 0)
+        assert parse_version_tuple("3.10.2-beta.1") == (3, 10, 2)
+        assert is_newer_version("3.4.0", "3.3.0") is True
+        assert is_newer_version("v3.10.0", "3.4.0") is True
+        assert is_newer_version("v3.3.0", "3.3.0") is False
+        assert is_newer_version("3.2.9", "3.3.0") is False
+
+        assert should_suppress_auto_update_check(argv=["--smoke-test"], environ={}) is True
+        assert should_suppress_auto_update_check(argv=["--test-v340"], environ={}) is True
+        assert should_suppress_auto_update_check(argv=[], environ={"QT_QPA_PLATFORM": "offscreen"}) is True
+        assert should_suppress_auto_update_check(argv=[], environ={"AUTOFANCAM_SKIP_UPDATE_CHECK": "1"}) is True
+        assert should_suppress_auto_update_check(argv=[], environ={}) is False
+
+        class _MockResp(io.BytesIO):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                self.close()
+                return False
+
+        def _mock_newer(req, timeout=3.5):
+            assert timeout <= 5.0
+            payload = {
+                "tag_name": "v9.9.0",
+                "name": "AutoFancam Studio v9.9.0",
+                "body": "- Standard 5-column Menu Bar\n- Better performance",
+                "html_url": "https://github.com/maplensakura/AutoFancamStudio/releases/tag/v9.9.0",
+                "published_at": "2026-12-26T00:00:00Z",
+            }
+            return _MockResp(json.dumps(payload).encode("utf-8"))
+
+        def _mock_same(req, timeout=3.5):
+            payload = {"tag_name": f"v{APP_VERSION}", "name": f"v{APP_VERSION}", "body": ""}
+            return _MockResp(json.dumps(payload).encode("utf-8"))
+
+        def _mock_offline(req, timeout=3.5):
+            raise OSError("Network unreachable")
+
+        res_new = check_github_latest_release(current_version="3.3.0", urlopen_fn=_mock_newer)
+        assert res_new.status == "update_available" and res_new.has_update is True
+        assert res_new.latest_version == "9.9.0" and "Menu Bar" in res_new.release_notes
+
+        res_same = check_github_latest_release(current_version=APP_VERSION, urlopen_fn=_mock_same)
+        assert res_same.status == "up_to_date" and res_same.has_update is False
+
+        res_err = check_github_latest_release(current_version=APP_VERSION, urlopen_fn=_mock_offline)
+        assert res_err.status == "error" and res_err.has_update is False and "OSError" in res_err.error_message
+
+        # 3) Splash Screen PNG generator & PyInstaller spec integration
+        splash_out = td_path / "test_splash.png"
+        generate_splash_image(
+            output_path=splash_out,
+            app_name=APP_NAME,
+            version="9.8.7",
+            icon_path=Path(__file__).resolve().parent / "assets" / "app_icon.ico",
+        )
+        assert splash_out.is_file()
+        with Image.open(splash_out) as simg:
+            assert simg.size == (SPLASH_WIDTH, SPLASH_HEIGHT)
+            arr = np.asarray(simg.convert("RGB"))
+            # Ensure no #FF00FF Windows transparent magenta key leaks into splash artwork
+            mag = (arr[:, :, 0] == 255) & (arr[:, :, 1] == 0) & (arr[:, :, 2] == 255)
+            assert not np.any(mag), "Splash image must not contain #FF00FF magenta pixels"
+            assert float(arr.std()) > 10.0
+
+        root_dir = Path(__file__).resolve().parent
+        assert (root_dir / "assets" / "splash.png").is_file(), "assets/splash.png must exist"
+        spec_txt = (root_dir / "AutoFancamStudio.spec").read_text(encoding="utf-8")
+        assert "Splash(" in spec_txt and "splash.binaries" in spec_txt
+        assert "core.update_checker" in spec_txt
+
+        # 4) Single-Instance Guard + bypass rules
+        assert should_bypass_single_instance(argv=["--smoke-test"], environ={}) is True
+        assert should_bypass_single_instance(argv=["--probe-ort-cuda"], environ={}) is True
+        assert should_bypass_single_instance(argv=["--allow-multi-instance"], environ={}) is True
+        assert should_bypass_single_instance(argv=["--test-v340"], environ={}) is True
+        assert should_bypass_single_instance(argv=[], environ={"QT_QPA_PLATFORM": "offscreen"}) is True
+        assert should_bypass_single_instance(argv=[], environ={}) is False
+
+        mutex_name = f"Local\\AutoFancamStudio_TestMutex_{uuid.uuid4().hex}"
+        g1 = SingleInstanceGuard(name=mutex_name)
+        g2 = SingleInstanceGuard(name=mutex_name)
+        try:
+            assert g1.acquire() is True and g1.acquired is True
+            assert g2.acquire() is False and g2.acquired is False
+            g1.release()
+            assert g1.acquired is False
+            assert g2.acquire() is True and g2.acquired is True
+        finally:
+            g1.release()
+            g2.release()
+
+        # 5) QSettings View Toggle round-trip (isolated temp INI)
+        ini_path = str(td_path / "view_settings.ini")
+        st = QSettings(ini_path, QSettings.Format.IniFormat)
+        assert load_view_setting("view/inspector", settings=st) is True
+        assert load_view_setting("view/thirds", settings=st) is False
+        save_view_setting("view/inspector", False, settings=st)
+        save_view_setting("view/thirds", True, settings=st)
+        assert load_view_setting("view/inspector", settings=st) is False
+        assert load_view_setting("view/thirds", settings=st) is True
+
+        # 6) Headless MainWindow UI verification: 5-column Menu Bar, De-duplication,
+        #    6 View Toggles, Output Folder UX (Adjustment #1: Color tab untouched),
+        #    ShortcutsDialog & UpdateAvailableDialog
+        for tok in ("QMenuBar", "QMenu::item", "OutputFolderButton", "StatusLinkButton", "VersionBadgeButton"):
+            assert tok in DARK_STUDIO_QSS, f"Missing QSS rule {tok} in DARK_STUDIO_QSS"
+
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        app = QApplication.instance() or QApplication([])
+        orig_lang = get_language()
+        win = MainWindow(suppress_tutorial=True, suppress_model_setup=True)
+        try:
+            # Verify exactly 5 top-level menus
+            top_menus = [a.menu() for a in win.menuBar().actions() if a.menu() is not None]
+            assert len(top_menus) == 5, f"Expected 5 top-level menus, got {len(top_menus)}"
+            assert top_menus == [
+                win.menu_file,
+                win.menu_edit,
+                win.menu_view,
+                win.menu_tools,
+                win.menu_help,
+            ]
+
+            # Verify Top Bar & Preview Toolbar de-duplication
+            for removed_top in (
+                "btn_save_preset",
+                "btn_load_preset",
+                "btn_about",
+                "btn_tutorial",
+                "lbl_language",
+                "combo_language",
+            ):
+                assert not hasattr(win, removed_top), f"{removed_top} should have been moved to Menu Bar"
+            for removed_prev in ("btn_thirds", "btn_safe", "btn_eyedropper", "combo_wb_patch"):
+                assert not hasattr(win.preview, removed_prev), (
+                    f"preview.{removed_prev} should have been removed/deduped"
+                )
+            # Color tab keeps its sole WB Eyedropper & 3x3/5x5 patch selector intact
+            assert hasattr(win.inspector, "btn_wb_eyedropper") and hasattr(win.inspector, "combo_wb_patch")
+
+            # Verify all 6 View toggles drive real widget/display state (without polluting user QSettings)
+            win.set_inspector_visible(False, persist=False)
+            assert win.inspector.isHidden() and not win.act_view_inspector.isChecked()
+            win.set_inspector_visible(True, persist=False)
+            assert not win.inspector.isHidden() and win.act_view_inspector.isChecked()
+
+            win.set_scope_visible(False, persist=False)
+            assert not win.inspector.is_scope_visible() and win.inspector.color_scope.isHidden()
+            win.set_scope_visible(True, persist=False)
+            assert win.inspector.is_scope_visible() and not win.inspector.color_scope.isHidden()
+
+            win.set_tracking_overlay_visible(False, persist=False)
+            assert win.preview.is_tracking_overlay_visible() is False
+            win.set_tracking_overlay_visible(True, persist=False)
+            assert win.preview.is_tracking_overlay_visible() is True
+
+            win.set_thirds_visible(True, persist=False)
+            assert win.preview.is_thirds_visible() is True
+            win.set_thirds_visible(False, persist=False)
+            assert win.preview.is_thirds_visible() is False
+
+            win.set_safe_zone_visible(True, persist=False)
+            assert win.preview.is_safe_zone_visible() is True
+            win.set_safe_zone_visible(False, persist=False)
+            assert win.preview.is_safe_zone_visible() is False
+
+            win.set_waveform_visible(False, persist=False)
+            assert win.timeline.is_waveform_visible() is False
+            win.set_waveform_visible(True, persist=False)
+            assert win.timeline.is_waveform_visible() is True
+
+            # Verify Output Folder UX (Adjustment #1: Top Bar + Status Bar + Export tab ONLY; Color tab untouched)
+            assert win.btn_open_output.isHidden()
+            assert win.btn_status_open_output.isHidden()
+            assert not win.act_open_output_dir.isEnabled()
+            assert win.inspector.gb_last_export.isHidden()
+
+            win._record_last_export(str(fake_mp4), is_dir=False, summary="1440x2560 · hevc_nvenc")
+            assert not win.btn_open_output.isHidden()
+            assert not win.btn_status_open_output.isHidden()
+            assert win.act_open_output_dir.isEnabled()
+            assert not win.inspector.gb_last_export.isHidden()
+            # Ensure gb_last_export is inside Export tab (index 4), NOT inside Color tab (index 2)
+            color_tab_w = win.inspector.tabs.widget(2)
+            export_tab_w = win.inspector.tabs.widget(4)
+            assert win.inspector.gb_last_export.isAncestorOf(win.inspector.btn_export_open_folder)
+            assert export_tab_w.isAncestorOf(win.inspector.gb_last_export)
+            assert not color_tab_w.isAncestorOf(win.inspector.gb_last_export)
+
+            # Verify 4-language Menu Bar retranslation
+            seen_file_titles: set[str] = set()
+            for lc in (LANG_ZH_TW, LANG_EN, LANG_JA, LANG_KO):
+                win.set_language_code(lc, persist=False)
+                app.processEvents()
+                seen_file_titles.add(win.menu_file.title())
+                assert win._lang_actions[lc].isChecked() is True
+                assert win.act_check_updates.text().strip()
+            assert len(seen_file_titles) == 4, f"Expected 4 localized File menu titles, got {seen_file_titles}"
+
+            # Verify ShortcutsDialog & UpdateAvailableDialog instantiate cleanly
+            dlg_sc = ShortcutsDialog(parent=win)
+            dlg_sc.close()
+            dlg_upd = UpdateAvailableDialog(res_new, parent=win)
+            assert "models/" in dlg_upd.findChildren(type(win.lbl_hw_mode))[3].text() or any(
+                "models/" in lb.text() for lb in dlg_upd.findChildren(type(win.lbl_hw_mode))
+            )
+            dlg_upd._on_skip()
+            assert dlg_upd.skipped_chosen is True
+            dlg_upd.close()
+
+            # Verify version badge reacts cleanly to update available & silent offline error
+            win._on_update_check_finished(res_err, is_manual=False)
+            assert win.btn_version_badge.property("updateAvailable") is False
+            win._latest_update_result = res_new
+            win._refresh_version_badge_ui()
+            assert win.btn_version_badge.property("updateAvailable") is True
+            assert "9.9.0" in win.btn_version_badge.text()
+
+            # ------------------------------------------------------------------
+            # 7) v3.4.0 Phase 2: Source <-> Output Smart Preview Switching,
+            #    Aspect Parity, WB Eyedropper Precision, Overlays & Anti-False-Trigger
+            # ------------------------------------------------------------------
+            from core.color_grade import ColorGradeParams
+            from core.tracker import TrackFrame, TrackResult, TrackerConfig
+            from core.transform import TransformParams
+            from core.video_io import VideoReader
+            from core.watermark import WatermarkConfig
+            from ui.preview_canvas import compute_source_crop_quad_norm
+
+            assert "PreviewModeSwitch" in DARK_STUDIO_QSS
+            assert win.act_view_source_mode.shortcut().toString() == "F3"
+            # Verify segmented switch sits at leftmost position (index 0) of PreviewToolbar
+            tb_bar = win.preview.mode_switch_frame.parentWidget()
+            assert tb_bar is not None and tb_bar.layout().indexOf(win.preview.mode_switch_frame) == 0
+
+            # 4-language retranslation of Source / Output buttons & View menu action
+            seen_src_labels: set[str] = set()
+            seen_out_labels: set[str] = set()
+            for lc in (LANG_ZH_TW, LANG_EN, LANG_JA, LANG_KO):
+                win.set_language_code(lc, persist=False)
+                app.processEvents()
+                seen_src_labels.add(win.preview.btn_mode_source.text())
+                seen_out_labels.add(win.preview.btn_mode_output.text())
+                assert win.act_view_source_mode.text().strip()
+            assert len(seen_src_labels) == 4 and len(seen_out_labels) == 4
+            win.set_language_code(LANG_ZH_TW, persist=False)
+
+            # Synthesize a real 1280x720 (16:9) video with warm left / neutral mid / cool right bands
+            wide_mp4 = td_path / "phase2_wide_16x9.mp4"
+            ff_bin = find_ffmpeg()
+            assert ff_bin is not None
+            w_src, h_src, fps_src, n_src = 1280, 720, 30, 30
+            frame_rgb = np.zeros((h_src, w_src, 3), dtype=np.uint8)
+            frame_rgb[:, :360] = (210, 120, 60)       # Left band: warm orange (R=210, G=120, B=60)
+            frame_rgb[:, 360:920] = (128, 128, 128)   # Center band: neutral gray
+            frame_rgb[:, 920:] = (60, 120, 210)       # Right band: cool blue (R=60, G=120, B=210)
+            enc_cmd = [
+                ff_bin, "-y", "-hide_banner", "-loglevel", "error",
+                "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{w_src}x{h_src}", "-r", str(fps_src),
+                "-i", "pipe:0",
+                "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "12", "-preset", "ultrafast",
+                str(wide_mp4),
+            ]
+            proc = subprocess.Popen(enc_cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
+            assert proc.stdin is not None
+            raw_bytes = frame_rgb.tobytes()
+            for _ in range(n_src):
+                proc.stdin.write(raw_bytes)
+            proc.stdin.close()
+            assert proc.wait(timeout=30) == 0, f"FFmpeg synth failed: {proc.stderr.read().decode('utf-8', 'ignore')}"
+
+            # Enable Smart Auto Export before load_video() to verify anti-false-trigger guard
+            win.inspector.chk_auto_apply_rec.setChecked(True)
+            win.set_preview_mode("output", rerender=False)
+            win.load_video(str(wide_mp4), auto_open_picker=False)
+            app.processEvents()
+            assert win.preview_mode == "source", (
+                f"load_video() must default to Source mode without Smart Auto Export hijacking (got {win.preview_mode!r})"
+            )
+            assert win.preview.btn_mode_source.isChecked() is True
+            assert win.preview.btn_mode_output.isChecked() is False
+            assert win.act_view_source_mode.isChecked() is True
+            assert win.preview.last_rendered_bgr is not None
+            rh, rw = win.preview.last_rendered_bgr.shape[:2]
+            assert rw > rh and abs((rw / float(rh)) - (16.0 / 9.0)) < 0.03, (
+                f"Source preview must preserve 16:9 aspect ratio, got {rw}x{rh}"
+            )
+            assert win.preview.display._crop_quad_norm is None
+            assert win.preview.display._target_bbox_norm is None
+
+            # Watermark hidden & drag-locked in Source mode
+            win.inspector.set_watermark_config(
+                WatermarkConfig(enabled=True, mode="text", text="LOCKED_WM")
+            )
+            win._render_current_frame(sync_fallback=True)
+            assert win.preview.display.watermark_draggable is False
+            src_with_wm_cfg = win.preview.last_rendered_bgr.copy()
+            win.inspector.set_watermark_config(WatermarkConfig(enabled=False))
+            win._render_current_frame(sync_fallback=True)
+            src_without_wm_cfg = win.preview.last_rendered_bgr.copy()
+            assert float(np.max(np.abs(src_with_wm_cfg.astype(np.int16) - src_without_wm_cfg.astype(np.int16)))) == 0.0, (
+                "Watermark must be completely hidden in Source mode"
+            )
+
+            # Color grading + B/A compare + Stage 5 master fade work in Source mode without switching away
+            base_luma = float(win.preview.last_rendered_bgr.mean())
+            win.inspector.sl_exposure.set_value(1.5, emit=True)
+            app.processEvents()
+            assert win.preview_mode == "source", "Color adjustment must stay in Source mode"
+            graded_luma = float(win.preview.last_rendered_bgr.mean())
+            assert graded_luma > base_luma + 20.0, f"LUT grading must apply in Source mode ({base_luma:.1f} -> {graded_luma:.1f})"
+            win.preview.set_compare_toggle(True)
+            app.processEvents()
+            assert abs(float(win.preview.last_rendered_bgr.mean()) - base_luma) < 3.0, "B/A compare must bypass LUT in Source mode"
+            win.preview.set_compare_toggle(False)
+            win.inspector.sl_exposure.set_value(0.0, emit=True)
+            app.processEvents()
+
+            # Stage 5 Intro Fade at t=0 -> pure black in Source mode
+            win.inspector.chk_intro_fade.setChecked(True)
+            win.inspector.spin_intro_fade.setValue(0.5)
+            win._render_current_frame(sync_fallback=True)
+            assert int(win.preview.last_rendered_bgr.max()) == 0, "Stage 5 Intro fade must fade Source frame to pure black at t=0"
+            win.inspector.chk_intro_fade.setChecked(False)
+            win._render_current_frame(sync_fallback=True)
+
+            # WB Eyedropper coordinate accuracy on Source full-frame (sampling outer left & right strips outside 9:16 crop)
+            picked_results: list[object] = []
+            win.preview.white_balance_picked.connect(picked_results.append)
+            ungraded_src = win.preview._last_ungraded_bgr
+            assert ungraded_src is not None
+            uh, uw = ungraded_src.shape[:2]
+            win.preview._on_canvas_eyedropper_click(int(uw * 0.12), int(uh * 0.50))  # Warm orange left strip
+            win.preview._on_canvas_eyedropper_click(int(uw * 0.88), int(uh * 0.50))  # Cool blue right strip
+            assert len(picked_results) == 2
+            res_warm, res_cool = picked_results[0], picked_results[1]
+            assert res_warm.temperature < -10.0, f"Warm left strip must yield negative temperature, got {res_warm.temperature}"
+            assert res_cool.temperature > 10.0, f"Cool right strip must yield positive temperature, got {res_cool.temperature}"
+            win.inspector.reset_color()
+            app.processEvents()
+
+            # Zoom auto-reset & Skin ROI isolation across Source <-> Output switch
+            win.preview.display.set_view_zoom(2.5)
+            assert win.preview.display.view_zoom > 2.0
+            win.act_view_source_mode.trigger()  # F3 / View menu -> switch to Output
+            app.processEvents()
+            assert win.preview_mode == "output"
+            assert abs(win.preview.display.view_zoom - 1.0) < 1e-4, "Switching mode must auto reset_view()"
+            win.inspector.color_scope.set_mode("vectorscope")
+            win.preview.set_skin_roi((0.35, 0.25, 0.20, 0.20), emit=True)
+            assert win.inspector.color_scope._skin_roi is not None
+            assert win.preview.display._skin_roi_visible is True
+            win.preview.btn_mode_source.click()  # Toolbar -> switch back to Source
+            app.processEvents()
+            assert win.preview_mode == "source"
+            assert win.act_view_source_mode.isChecked() is True
+            assert win.preview.display._skin_roi_visible is False
+            assert win.inspector.color_scope._skin_roi is None
+            win.toggle_preview_mode()  # Back to Output -> Skin ROI restored
+            app.processEvents()
+            assert win.preview_mode == "output"
+            assert win.inspector.color_scope._skin_roi is not None
+            assert win.preview.display._skin_roi_visible is True
+
+            # AI tracking completion (apply_track_result) -> auto-switch Source -> Output
+            win.set_preview_mode("source")
+            assert win.preview_mode == "source"
+            meta_w = VideoReader.probe(wide_mp4)
+            tr_frames = [
+                TrackFrame(
+                    frame_index=fi,
+                    pts=fi / float(fps_src),
+                    raw_center=(640.0, 360.0),
+                    smoothed_center=(640.0, 360.0),
+                    bbox=(500.0, 100.0, 780.0, 620.0),
+                    confidence=0.95,
+                    face_similarity=0.80,
+                    body_similarity=0.88,
+                    state="locked_face",
+                )
+                for fi in range(n_src)
+            ]
+            tr_p2 = TrackResult(video_meta=meta_w, config=TrackerConfig(), frames=tr_frames, warnings=[])
+            win.apply_track_result(tr_p2)
+            app.processEvents()
+            assert win.preview_mode == "output", "apply_track_result() must auto-switch to Output mode"
+            assert win.preview.btn_mode_output.isChecked() is True
+            assert win.act_view_source_mode.isChecked() is False
+            oh, ow = win.preview.last_rendered_bgr.shape[:2]
+            assert oh > ow and abs((ow / float(oh)) - (9.0 / 16.0)) < 0.03, (
+                f"Output preview must render 9:16 portrait crop, got {ow}x{oh}"
+            )
+
+            # Tracked Source-mode overlay: projected crop quad (including rotation) & target bbox
+            win.set_preview_mode("source")
+            app.processEvents()
+            quad = win.preview.display._crop_quad_norm
+            bbox_n = win.preview.display._target_bbox_norm
+            assert quad is not None and len(quad) == 4
+            xs_q = [pt[0] for pt in quad]
+            ys_q = [pt[1] for pt in quad]
+            assert 0.0 <= min(xs_q) and max(xs_q) <= 1.0 and 0.0 <= min(ys_q) and max(ys_q) <= 1.0
+            assert abs((max(xs_q) - min(xs_q)) - ((9.0 / 16.0) / (16.0 / 9.0))) < 0.03
+            assert bbox_n is not None
+            assert abs(bbox_n[0] - (500.0 / 1280.0)) < 1e-3 and abs(bbox_n[2] - (280.0 / 1280.0)) < 1e-3
+            # Verify rotated crop quad stays inside [0, 1] bounds & canvas paints cleanly
+            rot_quad = compute_source_crop_quad_norm(
+                1280, 720, (640.0, 360.0), TransformParams.from_aspect("9:16", zoom=1.2, rotation_deg=8.0)
+            )
+            assert all(-0.01 <= px <= 1.01 and -0.01 <= py <= 1.01 for px, py in rot_quad)
+            _ = win.preview.display.grab()
+            win.set_tracking_overlay_visible(False, persist=False)
+            _ = win.preview.display.grab()
+            win.set_tracking_overlay_visible(True, persist=False)
+
+            # Manual framing / aspect / stabilization edits in Source mode -> auto-switch to Output
+            win.set_preview_mode("source")
+            assert win.preview_mode == "source"
+            win.inspector.sl_zoom.set_value(1.30, emit=True)
+            app.processEvents()
+            assert win.preview_mode == "output", "Manual Zoom edit in Source mode must auto-switch to Output"
+
+            win.set_preview_mode("source")
+            assert win.preview_mode == "source"
+            idx_23 = win.combo_aspect.findData("2:3")
+            assert idx_23 >= 0
+            win.combo_aspect.setCurrentIndex(idx_23)
+            app.processEvents()
+            assert win.preview_mode == "output", "Manual Aspect Ratio change in Source mode must auto-switch to Output"
+
+            win.set_preview_mode("source")
+            assert win.preview_mode == "source"
+            win.inspector.chk_stationary_lock.setChecked(not win.inspector.chk_stationary_lock.isChecked())
+            app.processEvents()
+            assert win.preview_mode == "output", "Manual Stabilization toggle in Source mode must auto-switch to Output"
+
+            # ------------------------------------------------------------------
+            # 8) v3.4.0 Phase 3: .afproj Save / Load, Compact TrackResult,
+            #    Base64 float32 IdentityBank & Exclusions (Re-Lock Ready),
+            #    Large-Frame Compression Benchmark, Relink + Mismatch Guard,
+            #    Recent Projects, Dirty '*' Prompt & Anti-Smart-Auto-Export Override
+            # ------------------------------------------------------------------
+            import shutil
+            from core.exporter import ExportCodec, RateControlMode
+            from core.project_io import (
+                PROJECT_EXTENSION,
+                PROJECT_SCHEMA_VERSION,
+                ProjectFormatError,
+                SourceVideoRef,
+                StudioProject,
+                check_source_video_compatibility,
+                load_project,
+                resolve_source_video_path,
+                save_project,
+            )
+            from core.reid import BodyFeature, _l2_normalize
+            from core.sampler import IdentityBank, IdentitySampleRecord
+            from core.segments import ExportMode, SegmentPlan, TransitionType
+            from core.tracker import ExcludedImpostorEntry, SessionImpostorExclusions, WarningMarker
+            from main import resolve_launch_targets
+            from ui.main_window import (
+                MAX_RECENT_PROJECTS,
+                add_recent_project,
+                clear_recent_projects,
+                load_recent_projects,
+                should_suppress_unsaved_prompt,
+            )
+
+            # 8a) Spec hiddenimports & zero-Qt / zero-pickle static guards
+            assert "core.project_io" in spec_txt, "AutoFancamStudio.spec must include core.project_io"
+            proj_io_src = (root_dir / "core" / "project_io.py").read_text(encoding="utf-8")
+            assert "PySide6" not in proj_io_src, "core/project_io.py must have zero Qt dependencies"
+            assert "import pickle" not in proj_io_src, "core/project_io.py must not use pickle"
+
+            # 8b) CLI --project & positional double-click launch target resolution
+            lv, lp, lqt = resolve_launch_targets(None, None, ["C:\\tmp\\demo.afproj", "--style", "Fusion"])
+            assert lv is None and lp == "C:\\tmp\\demo.afproj" and lqt == ["--style", "Fusion"]
+            lv2, lp2, lqt2 = resolve_launch_targets("a.mp4", "b.afproj", ["--foo"])
+            assert lv2 is None and lp2 == "b.afproj" and lqt2 == ["--foo"]
+            lv3, lp3, lqt3 = resolve_launch_targets(None, None, ["clip.mp4"])
+            assert lv3 == "clip.mp4" and lp3 is None and lqt3 == []
+
+            # 8c) Core StudioProject round-trip: gzip + plaintext + IdentityBank/Exclusions exact f32 + Re-Lock match
+            rng = np.random.default_rng(340)
+            f_pos = _l2_normalize(rng.standard_normal(512).astype(np.float32))
+            f_neg = _l2_normalize(rng.standard_normal(512).astype(np.float32))
+            b_pos = _l2_normalize(rng.standard_normal(960).astype(np.float32))
+            c_pos = _l2_normalize(rng.standard_normal(176).astype(np.float32))
+            b_neg = _l2_normalize(rng.standard_normal(960).astype(np.float32))
+            c_neg = _l2_normalize(rng.standard_normal(176).astype(np.float32))
+
+            bank_rt = IdentityBank()
+            bank_rt.face_embeddings = [f_pos.copy()]
+            bank_rt.negative_face_embeddings = [f_neg.copy()]
+            bank_rt.body_embeddings = [b_pos.copy()]
+            bank_rt.color_descriptors = [c_pos.copy()]
+            bank_rt.negative_body_embeddings = [b_neg.copy()]
+            bank_rt.negative_color_descriptors = [c_neg.copy()]
+            bank_rt.samples = [
+                IdentitySampleRecord(
+                    timestamp=0.2,
+                    bbox=(500.0, 100.0, 780.0, 620.0),
+                    angle_label="front",
+                    has_face=True,
+                    has_body=True,
+                    face_bbox=(580.0, 130.0, 690.0, 240.0),
+                )
+            ]
+
+            excl_rt = SessionImpostorExclusions()
+            excl_rt.add_entry(
+                ExcludedImpostorEntry(
+                    frame_index=10,
+                    pts=10.0 / float(fps_src),
+                    bbox=(100.0, 120.0, 280.0, 600.0),
+                    face_embedding=f_neg.copy(),
+                    body_feature=BodyFeature(deep_embedding=b_neg.copy(), color_descriptor=c_neg.copy()),
+                    label="dancer_left",
+                )
+            )
+
+            # Large-frame benchmark (18,000 frames = 5 min @ 60fps)
+            n_bench = 18000
+            bench_frames = [
+                TrackFrame(
+                    frame_index=fi,
+                    pts=fi / 60.0,
+                    raw_center=(640.0 + 40.0 * np.sin(fi * 0.01), 360.0),
+                    smoothed_center=(640.0 + 35.0 * np.sin(fi * 0.01), 360.0),
+                    bbox=(500.0, 100.0, 780.0, 620.0) if (fi % 50) != 0 else None,
+                    state="locked_face" if (fi % 50) != 0 else "bridged",
+                    confidence=0.92 if (fi % 50) != 0 else 0.15,
+                    face_similarity=0.81 if (fi % 50) != 0 else 0.0,
+                    body_similarity=0.87,
+                    face_bbox=(580.0, 130.0, 690.0, 240.0) if (fi % 10) == 0 else None,
+                )
+                for fi in range(n_bench)
+            ]
+            bench_track = TrackResult(
+                video_meta=meta_w,
+                frames=bench_frames,
+                warnings=[WarningMarker(50, 52, 50 / 60.0, 52 / 60.0, 2 / 60.0, "occlusion", 0.15, "low")],
+                config=TrackerConfig(),
+                tracked_ranges=[(0.0, 300.0)],
+            )
+            bench_proj = StudioProject(
+                source=SourceVideoRef.from_video_meta(wide_mp4, meta_w),
+                preset=win.get_current_preset().to_dict(),
+                segment_plan=SegmentPlan.full_video(meta_w.duration),
+                track_result=bench_track,
+                identity_bank=bank_rt,
+                session_exclusions=excl_rt,
+                ui_state={"preview_mode": "source", "current_frame_idx": 120},
+            )
+            bench_path = td_path / "bench_18k.afproj"
+            t_b0 = time.perf_counter()
+            save_project(bench_proj, bench_path, compress=True)
+            t_bsave = time.perf_counter() - t_b0
+            assert bench_path.read_bytes()[:2] == b"\x1f\x8b", "Compressed .afproj must have gzip magic header"
+            assert not list(td_path.glob("*.tmp")), "Atomic write must leave zero .tmp files"
+            bench_size_kb = bench_path.stat().st_size / 1024.0
+            assert bench_size_kb < 1536.0, f"18,000-frame gzipped .afproj too large: {bench_size_kb:.1f} KB"
+
+            t_l0 = time.perf_counter()
+            bench_loaded = load_project(bench_path)
+            t_bload = time.perf_counter() - t_l0
+            assert (t_bsave + t_bload) < 5.0, f"18k-frame round-trip too slow: save={t_bsave:.2f}s load={t_bload:.2f}s"
+            assert bench_loaded.schema_version == PROJECT_SCHEMA_VERSION
+            assert bench_loaded.track_result is not None and len(bench_loaded.track_result.frames) == n_bench
+            assert bench_loaded.track_result.tracked_ranges == [(0.0, 300.0)]
+            assert bench_loaded.identity_bank is not None
+            assert np.array_equal(bench_loaded.identity_bank.face_embeddings[0], f_pos)
+            assert np.array_equal(bench_loaded.identity_bank.negative_face_embeddings[0], f_neg)
+            assert np.array_equal(bench_loaded.identity_bank.body_embeddings[0], b_pos)
+            assert np.array_equal(bench_loaded.identity_bank.color_descriptors[0], c_pos)
+            assert bench_loaded.identity_bank.match_face(f_pos) > 0.999
+            assert bench_loaded.identity_bank.match_negative_face(f_neg) > 0.999
+            pos_bf = BodyFeature(deep_embedding=b_pos.copy(), color_descriptor=c_pos.copy())
+            neg_bf = BodyFeature(deep_embedding=b_neg.copy(), color_descriptor=c_neg.copy())
+            assert bench_loaded.identity_bank.match_body(pos_bf) > 0.999
+            assert bench_loaded.identity_bank.match_negative_body(neg_bf) > 0.999
+            assert bench_loaded.session_exclusions is not None and bench_loaded.session_exclusions.count == 1
+            assert np.array_equal(bench_loaded.session_exclusions.entries[0].face_embedding, f_neg)
+            assert bench_loaded.session_exclusions.match_face(f_neg) > 0.999
+            assert bench_loaded.session_exclusions.match_body(neg_bf) > 0.999
+
+            # Plaintext JSON auto-compatibility + future schema rejection
+            plain_path = td_path / "plain_compat.afproj"
+            save_project(bench_proj, plain_path, compress=False)
+            assert plain_path.read_bytes()[:1] == b"{"
+            plain_loaded = load_project(plain_path)
+            assert plain_loaded.track_result is not None and len(plain_loaded.track_result.frames) == n_bench
+
+            bad_schema_path = td_path / "future_schema.afproj"
+            bad_schema_path.write_text(
+                '{"magic":"autofancam_studio_project","schema_version":99,"source":{}}',
+                encoding="utf-8",
+            )
+            try:
+                load_project(bad_schema_path)
+                raise AssertionError("Future schema_version=99 must raise ProjectFormatError")
+            except ProjectFormatError:
+                pass
+
+            # 8d) Recent projects QSettings persistence (isolated temp INI, dedup, cap=10, clear)
+            recent_ini = QSettings(str(td_path / "recent_projects.ini"), QSettings.Format.IniFormat)
+            clear_recent_projects(settings=recent_ini)
+            assert load_recent_projects(settings=recent_ini) == []
+            for k_r in range(12):
+                add_recent_project(td_path / f"proj_{k_r:02d}.afproj", settings=recent_ini)
+            rec_list = load_recent_projects(settings=recent_ini)
+            assert len(rec_list) == MAX_RECENT_PROJECTS == 10
+            assert Path(rec_list[0]).name == "proj_11.afproj"
+            add_recent_project(td_path / "proj_05.afproj", settings=recent_ini)
+            rec_list2 = load_recent_projects(settings=recent_ini)
+            assert len(rec_list2) == 10 and Path(rec_list2[0]).name == "proj_05.afproj"
+            clear_recent_projects(settings=recent_ini)
+            assert load_recent_projects(settings=recent_ini) == []
+
+            # 8e) Unsaved prompt bypass rules
+            assert should_suppress_unsaved_prompt(argv=[], environ={"QT_QPA_PLATFORM": "offscreen"}) is True
+            assert should_suppress_unsaved_prompt(argv=["--smoke-test"], environ={}) is True
+            assert should_suppress_unsaved_prompt(argv=["--test-v340"], environ={}) is True
+            assert should_suppress_unsaved_prompt(argv=[], environ={}) is False
+
+            # 8f) Full MainWindow Save / Dirty '*' / Undo / Prompt / Open / Anti-Smart-Auto-Export / Relink
+            assert win.act_open_project.shortcut().toString() == "Ctrl+O"
+            assert win.act_save_project.shortcut().toString() == "Ctrl+S"
+            assert win.act_save_project_as.shortcut().toString() == "Ctrl+Shift+S"
+
+            # Prepare custom workspace state on win
+            win.identity_bank = bank_rt
+            win._session_exclusions = excl_rt
+            win.segment_plan = SegmentPlan.full_video(meta_w.duration)
+            win.segment_plan.split_at(0.45)
+            win.segment_plan.set_segment_label(0, "verse1")
+            win.segment_plan.set_transition(TransitionType.CROSS_DISSOLVE, 0.30)
+            win.segment_plan.set_master_fade(True, 0.40, True, 0.35)
+            win.inspector.set_master_fade_settings(True, 0.40, True, 0.35, emit=False)
+            win.inspector.sl_zoom.set_value(1.38, emit=True)
+            win.inspector.sl_exposure.set_value(0.55, emit=True)
+            win.inspector.set_export_settings(
+                codec=ExportCodec.HEVC_10BIT,
+                rate_control=RateControlMode.CUSTOM_VBR,
+                target_bitrate_mbps=77.0,
+                cq_value=17,
+                hdr_to_sdr=False,
+                emit=False,
+            )
+            win._hdr_to_sdr_enabled = False
+            win.set_preview_mode("source", rerender=False)
+            win._current_frame_idx = 12
+            app.processEvents()
+
+            saved_afproj = td_path / "studio_session.afproj"
+            assert win.save_project(saved_afproj, record_recent=False) is True
+            assert win.is_dirty is False
+            assert saved_afproj.name in win.windowTitle() and "*" not in win.windowTitle()
+
+            # Dirty '*' marker & Undo clean restoration + Cancel/Discard guard
+            win.inspector.sl_zoom.set_value(1.60, emit=True)
+            win._commit_undo_snapshot("test_zoom")
+            assert win.is_dirty is True and "*" in win.windowTitle()
+            assert win._confirm_discard_unsaved_changes(prompt_callback=lambda: "cancel") is False
+            assert win._confirm_discard_unsaved_changes(prompt_callback=lambda: "discard") is True
+            assert win.undo() is True
+            assert win.is_dirty is False and "*" not in win.windowTitle()
+
+            # Open saved project in a brand-new MainWindow with Smart Auto Export checked ON
+            win2 = MainWindow(suppress_tutorial=True, suppress_model_setup=True)
+            try:
+                win2.inspector.chk_auto_apply_rec.setChecked(True)
+                assert win2.open_project(saved_afproj, record_recent=False) is True
+                app.processEvents()
+                assert win2.is_dirty is False
+                assert saved_afproj.name in win2.windowTitle() and "*" not in win2.windowTitle()
+                assert win2.track_result is not None and len(win2.track_result.frames) == n_src
+                assert win2.identity_bank is not None and win2.identity_bank.match_face(f_pos) > 0.999
+                assert win2._session_exclusions.count == 1
+                assert win2.preview_mode == "source"
+                assert win2._current_frame_idx == 12
+                assert win2.combo_aspect.currentData() == "2:3"
+                assert abs(win2.inspector.sl_zoom.value() - 1.38) < 1e-2
+                assert abs(win2.inspector.sl_exposure.value() - 0.55) < 1e-2
+                assert win2.segment_plan is not None and len(win2.segment_plan.segments) == 2
+                assert win2.segment_plan.segments[0].label == "verse1"
+                assert win2.segment_plan.transition_type == TransitionType.CROSS_DISSOLVE
+                assert win2.segment_plan.intro_fade_enabled is True
+                exp_loaded = win2.inspector.get_export_config()
+                assert exp_loaded.effective_codec() == ExportCodec.HEVC_10BIT
+                assert exp_loaded.rate_control == RateControlMode.CUSTOM_VBR
+                assert abs(exp_loaded.target_bitrate_mbps - 77.0) < 0.1
+                assert exp_loaded.hdr_to_sdr is False and win2._hdr_to_sdr_enabled is False
+
+                # Background EncoderProbeWorker finishing AFTER project load must NEVER overwrite settings
+                win2._on_encoder_probe_done(
+                    {"hevc_nvenc": True, "hevc_nvenc_10bit": True, "h264_nvenc": True, "av1_nvenc": False}
+                )
+                exp_after_probe = win2.inspector.get_export_config()
+                assert exp_after_probe.effective_codec() == ExportCodec.HEVC_10BIT
+                assert exp_after_probe.rate_control == RateControlMode.CUSTOM_VBR
+                assert abs(exp_after_probe.target_bitrate_mbps - 77.0) < 0.1
+                assert exp_after_probe.hdr_to_sdr is False
+                assert win2.combo_aspect.currentData() == "2:3"
+
+                # Relink flow: move original video, verify mismatch guard rejects wrong clip & accepts moved genuine copy
+                moved_dir = td_path / "moved_footage"
+                moved_dir.mkdir(exist_ok=True)
+                moved_mp4 = moved_dir / "phase2_wide_16x9_moved.mp4"
+                shutil.copy2(wide_mp4, moved_mp4)
+
+                # Create a mismatched-resolution (640x360) decoy video
+                wrong_mp4 = moved_dir / "wrong_clip_640x360.mp4"
+                enc_wrong = [
+                    ff_bin, "-y", "-hide_banner", "-loglevel", "error",
+                    "-f", "lavfi", "-i", "color=c=gray:s=640x360:r=30:d=1.0",
+                    "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "ultrafast",
+                    str(wrong_mp4),
+                ]
+                assert subprocess.run(enc_wrong, capture_output=True, check=False).returncode == 0
+                wrong_meta = VideoReader.probe(wrong_mp4)
+                rep_bad = check_source_video_compatibility(SourceVideoRef.from_video_meta(wide_mp4, meta_w), wrong_meta)
+                assert rep_bad.is_compatible is False and rep_bad.resolution_mismatch is True
+
+                # Build a relink project pointing to a moved/missing source path (zero Windows lock race)
+                relink_afproj = td_path / "studio_session_relink.afproj"
+                relink_proj_obj = load_project(saved_afproj)
+                relink_proj_obj.source.abs_path = str(td_path / "deleted_dir" / "missing_source.mp4")
+                relink_proj_obj.source.rel_path = "deleted_dir/missing_source.mp4"
+                relink_proj_obj.source.file_name = "missing_source.mp4"
+                save_project(relink_proj_obj, relink_afproj, compress=True)
+                assert resolve_source_video_path(load_project(relink_afproj).source, relink_afproj) is None
+
+                relink_attempts: list[str] = []
+                mismatch_seen: list[bool] = []
+
+                def _mock_relink(_src_ref: SourceVideoRef) -> str:
+                    if not relink_attempts:
+                        relink_attempts.append("wrong")
+                        return str(wrong_mp4)
+                    relink_attempts.append("right")
+                    return str(moved_mp4)
+
+                def _mock_mismatch(rep, _cand: Path) -> str:
+                    mismatch_seen.append(rep.resolution_mismatch)
+                    return "reselect"
+
+                assert win2.open_project(
+                    relink_afproj,
+                    relink_callback=_mock_relink,
+                    mismatch_callback=_mock_mismatch,
+                    record_recent=False,
+                ) is True
+                assert relink_attempts == ["wrong", "right"], f"Unexpected relink attempts: {relink_attempts}"
+                assert mismatch_seen == [True], "Mismatch guard must catch 640x360 vs 1280x720"
+                assert Path(win2.video_path or "").resolve() == moved_mp4.resolve()
+                assert win2.is_dirty is True and "*" in win2.windowTitle()
+
+                # Re-save to update relative path & verify sibling/relative auto-resolution + dragEnterEvent(.afproj)
+                assert win2.save_project(record_recent=False) is True
+                assert win2.is_dirty is False
+                reloaded_ref = load_project(relink_afproj).source
+                assert reloaded_ref.rel_path is not None
+                assert resolve_source_video_path(reloaded_ref, relink_afproj) == moved_mp4.resolve()
+
+                from PySide6.QtCore import QMimeData, QPointF, QUrl, Qt as _Qt
+                from PySide6.QtGui import QDragEnterEvent
+
+                mime = QMimeData()
+                mime.setUrls([QUrl.fromLocalFile(str(saved_afproj))])
+                drag_ev = QDragEnterEvent(
+                    QPointF(10.0, 10.0).toPoint(),
+                    _Qt.DropAction.CopyAction,
+                    mime,
+                    _Qt.MouseButton.LeftButton,
+                    _Qt.KeyboardModifier.NoModifier,
+                )
+                win2.dragEnterEvent(drag_ev)
+                assert drag_ev.isAccepted(), "dragEnterEvent must accept .afproj files"
+            finally:
+                if win2._probe_worker is not None:
+                    win2._probe_worker.wait(5000)
+                win2.close()
+                app.processEvents()
+
+            # ------------------------------------------------------------------
+            # 12) v3.4.0 Pre-Release Speedup: <100ms PyAV Proxy Play + Scheme 1A Audio,
+            #     Vulkan libplacebo HDR Shader Parity, 15s Chunking & Non-Blocking Pause/Resume
+            # ------------------------------------------------------------------
+            import inspect
+            from core.env_check import probe_vulkan_placebo_device
+            from core.hdr_tonemap import (
+                build_ffmpeg_hdr_libplacebo_vf,
+                build_libplacebo_hdr_shader_source,
+                write_libplacebo_hdr_shader,
+            )
+            from core.preview_player import (
+                PreparedAudioPipe,
+                PreviewAudioPlayer,
+                PreviewVideoStream,
+                ProxyCoverageMap,
+                ProxyProcessController,
+                ProxySpan,
+                cleanup_preview_proxy,
+                clear_proxy_reader_pool,
+                generate_preview_proxy,
+                generate_segmented_preview_proxy,
+                split_proxy_ranges_into_chunks,
+            )
+            from core.video_io import ColorMetadata
+
+            # 12a) 15s chunk splitting & ProxyCoverageMap contiguous chain / multi-chunk coverage
+            assert split_proxy_ranges_into_chunks([(0.0, 18.0)]) == [(0.0, 18.0)]
+            ch50 = split_proxy_ranges_into_chunks([(37.5, 87.5)], chunk_sec=15.0, split_threshold_sec=20.0)
+            assert len(ch50) == 3 and abs(ch50[0][0] - 37.5) < 1e-3 and abs(ch50[-1][1] - 87.5) < 1e-3
+            for i in range(len(ch50) - 1):
+                assert abs(ch50[i][1] - ch50[i + 1][0]) < 1e-3
+
+            # 12b) Scheme 1A audio muxing (non-AAC PCM/Opus -> aac 192k, AAC -> copy) + PyAV proxy play
+            # Create a 4.0s clip with PCM S16LE audio (non-AAC) to test aac 192k transcode + 2-chunk chain
+            pcm_src = td_path / "src_pcm_4s.mkv"
+            r_pcm = subprocess.run(
+                [
+                    ff_bin, "-y", "-hide_banner", "-loglevel", "error",
+                    "-f", "lavfi", "-i", "testsrc2=s=640x360:r=30:d=4.0",
+                    "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=4.0",
+                    "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+                    "-c:a", "pcm_s16le",
+                    str(pcm_src),
+                ],
+                capture_output=True,
+                check=False,
+            )
+            assert r_pcm.returncode == 0 and pcm_src.is_file()
+            pcm_meta = VideoReader.probe(pcm_src)
+            assert pcm_meta.has_audio and (pcm_meta.audio_codec or "").startswith("pcm")
+
+            emitted_spans: list[ProxySpan] = []
+            pmap_2 = generate_segmented_preview_proxy(
+                source_path=pcm_src,
+                meta=pcm_meta,
+                target_ranges=[(0.0, 2.0), (2.0, 4.0)],
+                proxy_max_dim=320,
+                prefer_nvenc=False,
+                hdr_tonemap=False,
+                low_priority=True,
+                include_audio=True,
+                span_completed_callback=lambda sp: emitted_spans.append(sp),
+            )
+            try:
+                assert len(pmap_2.spans) == 2 and len(emitted_spans) == 2
+                assert pmap_2.covers_ranges([(0.0, 4.0)])
+                for sp in pmap_2.spans:
+                    assert sp.has_audio is True
+                    sp_m = VideoReader.probe(sp.proxy_path)
+                    assert sp_m.has_audio and (sp_m.audio_codec or "").lower() == "aac"
+
+                chain = pmap_2.contiguous_chain_from(1.2)
+                assert len(chain) == 2
+
+                # Persistent PyAV video stream across chunk boundary (1.2s -> >2.2s)
+                t_play0 = time.perf_counter()
+                pvs_fast = PreviewVideoStream(
+                    path=chain[0].proxy_path,
+                    meta=pcm_meta,
+                    start_time=1.2,
+                    proxy_max_dim=320,
+                    source_rotation_override=0,
+                    source_start_offset=chain[0].src_start,
+                    hdr_tonemap=False,
+                    is_proxy_stream=True,
+                    proxy_spans=chain,
+                )
+                assert pvs_fast.start() is True
+                t_play_ms = (time.perf_counter() - t_play0) * 1000.0
+                assert pvs_fast.backend == "pyav_proxy", f"Expected pyav_proxy, got {pvs_fast.backend}"
+                assert t_play_ms < 500.0, f"PyAV proxy start unexpectedly slow: {t_play_ms:.1f}ms"
+                try:
+                    # Verify frames flow seamlessly past the 2.0s chunk boundary into chunk 1
+                    max_pts = 0.0
+                    deadline = time.perf_counter() + 3.0
+                    cur_t = 1.2
+                    while time.perf_counter() < deadline and max_pts < 2.4:
+                        fr, _ = pvs_fast.pop_for_time(cur_t)
+                        if fr is not None:
+                            max_pts = max(max_pts, fr.pts)
+                            cur_t = max(cur_t, fr.pts + 0.04)
+                        else:
+                            if pvs_fast.is_eof():
+                                break
+                            time.sleep(0.005)
+                    assert max_pts >= 2.3, f"Chunk chaining stopped prematurely at {max_pts:.2f}s"
+                finally:
+                    pvs_fast.close()
+
+                # Persistent PyAV audio pipe across chunk boundary
+                a_pipe = PreparedAudioPipe.start_pyav(spans=chain, start_time=1.2, prebuffer_timeout=0.5)
+                assert a_pipe is not None and a_pipe.backend == "pyav_proxy"
+                try:
+                    with a_pipe.buf_lock:
+                        assert len(a_pipe.buf) >= PreviewAudioPlayer.PREBUFFER_BYTES
+                finally:
+                    a_pipe.close()
+
+                # Verify FFmpeg non-proxy PreparedAudioPipe default prebuffer_timeout >= 0.15
+                sig_start = inspect.signature(PreparedAudioPipe.start)
+                assert float(sig_start.parameters["prebuffer_timeout"].default) >= 0.15
+
+                # Verify cleanup_preview_proxy evicts pooled handles cleanly on Windows
+                first_chunk_p = Path(pmap_2.spans[0].proxy_path)
+                cleanup_preview_proxy(first_chunk_p)
+                assert not first_chunk_p.exists(), "cleanup_preview_proxy must evict PyAV handles before unlink"
+            finally:
+                pmap_2.cleanup()
+                clear_proxy_reader_pool()
+
+            # 12c) Vulkan libplacebo HDR GLSL shader generation & PQ/HLG parity
+            for hdr_fmt, trc_tag in (("pq", "smpte2084"), ("hlg", "arib-std-b67")):
+                cm = ColorMetadata(primaries="bt2020", trc=trc_tag, colorspace="bt2020nc", color_range="tv")
+                glsl = build_libplacebo_hdr_shader_source(cm)
+                assert "//!HOOK MAIN" in glsl and "HOOKED_texOff" in glsl
+                sh_p = write_libplacebo_hdr_shader(cm, output_dir=td_path / "shaders")
+                assert sh_p.is_file()
+                vf_lp = build_ffmpeg_hdr_libplacebo_vf(cm, 640, 360, shader_path=sh_p)
+                assert "libplacebo=" in vf_lp and "peak_detect=false" in vf_lp and "format=nv12" in vf_lp
+            vk_dev = probe_vulkan_placebo_device(ff_bin)
+            assert vk_dev is None or isinstance(vk_dev, str)
+
+            # 12d) ProxyProcessController non-blocking pause/resume & MainWindow _yield_proxy_for_playback
+            ctrl = ProxyProcessController()
+            assert ctrl.is_paused is False
+            tp0 = time.perf_counter()
+            ctrl.pause()
+            tp_ms = (time.perf_counter() - tp0) * 1000.0
+            assert ctrl.is_paused is True and tp_ms < 20.0
+            tr0 = time.perf_counter()
+            ctrl.resume()
+            tr_ms = (time.perf_counter() - tr0) * 1000.0
+            assert ctrl.is_paused is False and tr_ms < 20.0
+
+            # Verify MainWindow._yield_proxy_for_playback freezes active worker without cancelling it
+            class _FakeProxyWorker:
+                def __init__(self) -> None:
+                    self.paused = False
+                    self.resumed = False
+                    self.cancelled = False
+
+                def isRunning(self) -> bool:
+                    return True
+
+                def pause(self) -> bool:
+                    self.paused = True
+                    return True
+
+                def resume(self) -> bool:
+                    self.resumed = True
+                    self.paused = False
+                    return True
+
+                def request_cancel(self) -> None:
+                    self.cancelled = True
+
+                def wait(self, _ms: int = 0) -> bool:
+                    return True
+
+            fake_pw = _FakeProxyWorker()
+            win._proxy_worker = fake_pw  # type: ignore[assignment]
+            win._yield_proxy_for_playback()
+            assert fake_pw.paused is True and fake_pw.cancelled is False
+            assert win._proxy_worker is fake_pw and win._proxy_paused_for_playback is True
+            win._is_playing = False
+            win._is_starting_playback = False
+            win._on_proxy_resume_timeout()
+            assert fake_pw.resumed is True and win._proxy_paused_for_playback is False
+            win._proxy_worker = None
+        finally:
+            set_language(orig_lang, persist=False)
+            if win._probe_worker is not None:
+                win._probe_worker.wait(5000)
+            win.close()
+            app.processEvents()
+
+    print(
+        f"    OK [v3.4.0 Phase 1+2+3+Speedup]: Menu/View/Output/Update/Splash/Mutex, Source<->Output, "
+        f".afproj 18k-frame gzip={bench_size_kb:.1f}KB ({t_bsave:.2f}s/{t_bload:.2f}s), "
+        f"IdentityBank+Exclusions f32, Relink+Mismatch, Recent10, Dirty'*', Anti-Override, "
+        f"PyAV Proxy Play/Audio(1A) ({t_play_ms:.1f}ms), Vulkan HDR Shader & Pause/Resume passed.",
+        flush=True,
+    )
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="AutoFancam Studio Phase 1 Pipeline CLI")
     p.add_argument("--self-test", action="store_true", help="Run full automated self-test suite")
@@ -10841,6 +11907,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--test-v330",
         action="store_true",
         help="Run v3.3.0 tests (HDR->SDR 4-path PQ/HLG parity, Intro/Outro master fade, background warmup, async playback <50ms & Auto Proxy)",
+    )
+    p.add_argument(
+        "--test-v340",
+        action="store_true",
+        help="Run v3.4.0 tests (Phase 1 Menu/View/Output/Update/Splash/Mutex + Phase 2 Source<->Output + Phase 3 .afproj/Relink/Recent/Dirty)",
     )
     p.add_argument("--video", type=str, help="Input video path")
     p.add_argument("--output", type=str, help="Output video path")
@@ -10981,6 +12052,10 @@ def main() -> int:
     if args.test_v330:
         run_v330_tests()
         print("\nV3.3.0 HDR->SDR, MASTER FADE, ZERO-FREEZE & AUTO PROXY TESTS PASSED.")
+        return 0
+    if args.test_v340:
+        run_v340_tests()
+        print("\nV3.4.0 PHASE 1+2+3 TESTS PASSED.")
         return 0
     if args.self_test:
         return run_self_test()

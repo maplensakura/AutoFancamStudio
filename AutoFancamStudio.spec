@@ -1,7 +1,8 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""PyInstaller --onedir --windowed spec for AutoFancam Studio v3.3.0."""
+"""PyInstaller --onedir --windowed spec for AutoFancam Studio v3.4.0."""
 
 from pathlib import Path
+import sys
 from PyInstaller.utils.hooks import (
     collect_all,
     collect_data_files,
@@ -10,6 +11,19 @@ from PyInstaller.utils.hooks import (
 )
 
 ROOT = Path(SPECPATH).resolve()
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from core.paths import APP_NAME, APP_VERSION
+from scripts.generate_splash import SPLASH_TEXT_POS, generate_splash_image
+
+SPLASH_PNG = ROOT / "assets" / "splash.png"
+generate_splash_image(
+    output_path=SPLASH_PNG,
+    app_name=APP_NAME,
+    version=APP_VERSION,
+    icon_path=ROOT / "assets" / "app_icon.ico",
+)
 
 binaries = []
 datas = [
@@ -18,6 +32,8 @@ datas = [
 hiddenimports = [
     "core",
     "core.paths",
+    "core.project_io",
+    "core.update_checker",
     "core.env_check",
     "core.model_downloader",
     "core.video_io",
@@ -137,9 +153,22 @@ a = Analysis(
 
 pyz = PYZ(a.pure)
 
+splash = Splash(
+    str(SPLASH_PNG),
+    binaries=a.binaries,
+    datas=a.datas,
+    text_pos=SPLASH_TEXT_POS,
+    text_size=10,
+    text_font="Segoe UI",
+    text_color="#CBD5E1",
+    text_default=f"Starting {APP_NAME}...",
+    always_on_top=True,
+)
+
 exe = EXE(
     pyz,
     a.scripts,
+    splash,
     [],
     exclude_binaries=True,
     name="AutoFancamStudio",
@@ -159,9 +188,10 @@ exe = EXE(
 coll = COLLECT(
     exe,
     a.binaries,
+    splash.binaries,
     a.datas,
     strip=False,
     upx=False,
     upx_exclude=[],
-    name="AutoFancamStudio_v3.3.0",
+    name="AutoFancamStudio_v3.4.0",
 )

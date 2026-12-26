@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any
 
 APP_NAME = "AutoFancam Studio"
-APP_VERSION = "3.3.0"
+APP_VERSION = "3.4.0"
 
 _CUDA_PROBE_RESULT: tuple[bool, str] | None = None
 _FP16_PROBE_RESULT: tuple[bool, str] | None = None
@@ -267,6 +267,201 @@ def subprocess_no_window_kwargs() -> dict[str, Any]:
         flag = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
         return {"creationflags": flag}
     return {}
+
+
+def build_reveal_in_explorer_cmd(target_path: str | Path) -> list[str]:
+    """Build an OS file-manager command that reveals/selects `target_path`."""
+    p = Path(target_path).expanduser().resolve()
+    norm = os.path.normpath(str(p))
+    if os.name == "nt":
+        if p.is_file():
+            return ["explorer.exe", f"/select,{norm}"]
+        target_dir = p if p.is_dir() else p.parent
+        return ["explorer.exe", os.path.normpath(str(target_dir))]
+    if sys.platform == "darwin":
+        if p.is_file():
+            return ["open", "-R", norm]
+        target_dir = p if p.is_dir() else p.parent
+        return ["open", str(target_dir)]
+    target_dir = p if p.is_dir() else p.parent
+    return ["xdg-open", str(target_dir)]
+
+
+def reveal_in_explorer(target_path: str | Path) -> bool:
+    """Open the OS file manager and highlight `target_path` (or open its directory)."""
+    try:
+        p = Path(target_path).expanduser().resolve()
+        if not p.exists():
+            if not p.parent.is_dir():
+                return False
+            return open_directory_in_explorer(p.parent)
+        if os.name == "nt":
+            norm = os.path.normpath(str(p))
+            if p.is_file():
+                # Windows explorer.exe expects `/select,"C:\path with spaces\file.mp4"` without outer quotes around /select,
+                subprocess.Popen(f'explorer.exe /select,"{norm}"')
+            else:
+                os.startfile(norm)  # type: ignore[attr-defined]
+            return True
+        cmd = build_reveal_in_explorer_cmd(p)
+        subprocess.Popen(cmd)
+        return True
+    except Exception:
+        return False
+
+
+def open_directory_in_explorer(dir_path: str | Path) -> bool:
+    """Open `dir_path` in the system file manager (creates nothing; returns False if missing)."""
+    try:
+        p = Path(dir_path).expanduser().resolve()
+        if not p.is_dir():
+            return False
+        if os.name == "nt":
+            os.startfile(os.path.normpath(str(p)))  # type: ignore[attr-defined]
+            return True
+        cmd = build_reveal_in_explorer_cmd(p)
+        subprocess.Popen(cmd)
+        return True
+    except Exception:
+        return False
+
+
+def should_bypass_single_instance(
+    argv: list[str] | tuple[str, ...] | None = None,
+    environ: dict[str, str] | os._Environ[str] | None = None,
+) -> bool:
+    """Bypass single-instance mutex for smoke tests, probes, offscreen/test runs, or explicit opt-out."""
+    args = list(sys.argv[1:] if argv is None else argv)
+    env = os.environ if environ is None else environ
+    if str(env.get("QT_QPA_PLATFORM", "")).strip().lower() == "offscreen":
+        return True
+    if str(env.get("AUTOFANCAM_ALLOW_MULTI_INSTANCE", "")).strip().lower() in {"1", "true", "yes"}:
+        return True
+    for tok in args:
+        s = str(tok).strip().lower()
+        if (
+            s in ("--smoke-test", "--probe-ort-cuda", "--allow-multi-instance", "--self-test")
+            or s.startswith("--test-")
+        ):
+            return True
+    return False
+
+
+class SingleInstanceGuard:
+    """Lightweight cross-process single-instance lock using a Windows Named Mutex."""
+
+    DEFAULT_MUTEX_NAME = "Local\\AutoFancamStudio_SingleInstance_v1"
+
+    def __init__(self, name: str | None = None) -> None:
+        self.name = str(name or self.DEFAULT_MUTEX_NAME)
+        self._handle: int | None = None
+        self._lock_fp: Any = None
+        self._acquired: bool = False
+
+    @property
+    def acquired(self) -> bool:
+        return self._acquired
+
+    def acquire(self) -> bool:
+        """Attempt to acquire the single-instance lock. Returns False if another instance holds it."""
+        if self._acquired:
+            return True
+        if os.name == "nt":
+            try:
+                kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+                kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_bool, ctypes.c_wchar_p]
+                kernel32.CreateMutexW.restype = ctypes.c_void_p
+                handle = kernel32.CreateMutexW(None, False, self.name)
+                err = ctypes.get_last_error()
+                if not handle:
+                    return True  # Fail-open if OS mutex creation unexpectedly fails
+                if err == 183:  # ERROR_ALREADY_EXISTS
+                    kernel32.CloseHandle(ctypes.c_void_p(handle))
+                    self._handle = None
+                    self._acquired = False
+                    return False
+                self._handle = int(handle)
+                self._acquired = True
+                return True
+            except Exception:
+                return True
+        # POSIX fallback (best-effort)
+        try:
+            import fcntl  # type: ignore[import-not-found]
+
+            safe_name = re.sub(r"[^A-Za-z0-9_.-]+", "_", self.name)
+            lock_path = Path(tempfile.gettempdir()) / f"{safe_name}.lock"
+            fp = open(lock_path, "w", encoding="utf-8")
+            try:
+                fcntl.flock(fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                fp.close()
+                return False
+            self._lock_fp = fp
+            self._acquired = True
+            return True
+        except Exception:
+            return True
+
+    def release(self) -> None:
+        """Release the acquired mutex/lock safely."""
+        if os.name == "nt":
+            if self._handle:
+                try:
+                    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+                    kernel32.CloseHandle(ctypes.c_void_p(self._handle))
+                except Exception:
+                    pass
+                self._handle = None
+        elif self._lock_fp is not None:
+            try:
+                self._lock_fp.close()
+            except Exception:
+                pass
+            self._lock_fp = None
+        self._acquired = False
+
+    @staticmethod
+    def focus_existing_window(title_prefix: str = APP_NAME) -> bool:
+        """Best-effort attempt to restore and focus an already running AutoFancam Studio window."""
+        if os.name != "nt":
+            return False
+        try:
+            user32 = ctypes.windll.user32
+            found_hwnd: list[int] = []
+            WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+
+            def _cb(hwnd, _lparam) -> bool:
+                if not user32.IsWindowVisible(hwnd):
+                    return True
+                length = user32.GetWindowTextLengthW(hwnd)
+                if length <= 0:
+                    return True
+                buf = ctypes.create_unicode_buffer(length + 1)
+                user32.GetWindowTextW(hwnd, buf, length + 1)
+                if buf.value.startswith(title_prefix):
+                    found_hwnd.append(int(hwnd))
+                    return False
+                return True
+
+            user32.EnumWindows(WNDENUMPROC(_cb), 0)
+            if not found_hwnd:
+                return False
+            hwnd = found_hwnd[0]
+            SW_RESTORE = 9
+            if user32.IsIconic(hwnd):
+                user32.ShowWindow(hwnd, SW_RESTORE)
+            user32.SetForegroundWindow(hwnd)
+            return True
+        except Exception:
+            return False
+
+    def __enter__(self) -> "SingleInstanceGuard":
+        self.acquire()
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        self.release()
 
 
 def is_force_cpu() -> bool:

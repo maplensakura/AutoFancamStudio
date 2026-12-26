@@ -24,6 +24,116 @@ QStatusBar {
     border-top: 1px solid #1E2433;
 }
 
+QMenuBar {
+    background-color: #12151D;
+    color: #E2E8F0;
+    border-bottom: 1px solid #222836;
+    padding: 2px 6px;
+    spacing: 2px;
+}
+
+QMenuBar::item {
+    background-color: transparent;
+    color: #E2E8F0;
+    padding: 4px 10px;
+    border-radius: 4px;
+}
+
+QMenuBar::item:selected, QMenuBar::item:pressed {
+    background-color: rgba(59, 130, 246, 0.24);
+    color: #FFFFFF;
+}
+
+QMenu {
+    background-color: #1A1F2B;
+    color: #E2E8F0;
+    border: 1px solid #334155;
+    border-radius: 7px;
+    padding: 5px 0px;
+}
+
+QMenu::item {
+    padding: 6px 26px 6px 28px;
+    background-color: transparent;
+    color: #E2E8F0;
+}
+
+QMenu::item:selected {
+    background-color: #2563EB;
+    color: #FFFFFF;
+}
+
+QMenu::item:disabled {
+    color: #526075;
+    background-color: transparent;
+}
+
+QMenu::separator {
+    height: 1px;
+    background-color: #293040;
+    margin: 4px 10px;
+}
+
+QMenu::indicator {
+    width: 14px;
+    height: 14px;
+    left: 8px;
+}
+
+QPushButton#OutputFolderButton {
+    background-color: rgba(34, 197, 94, 0.16);
+    border: 1px solid #4ADE80;
+    color: #DCFCE7;
+    border-radius: 6px;
+    padding: 5px 11px;
+    font-weight: 600;
+}
+
+QPushButton#OutputFolderButton:hover {
+    background-color: rgba(34, 197, 94, 0.28);
+    color: #FFFFFF;
+}
+
+QPushButton#StatusLinkButton {
+    background-color: transparent;
+    border: none;
+    color: #4ADE80;
+    font-size: 11px;
+    font-weight: 600;
+    padding: 1px 6px;
+    text-decoration: underline;
+}
+
+QPushButton#StatusLinkButton:hover {
+    color: #86EFAC;
+}
+
+QPushButton#VersionBadgeButton {
+    background-color: transparent;
+    border: 1px solid transparent;
+    border-radius: 4px;
+    color: #94A3B8;
+    font-size: 11px;
+    padding: 1px 8px;
+}
+
+QPushButton#VersionBadgeButton:hover {
+    background-color: rgba(148, 163, 184, 0.12);
+    color: #E2E8F0;
+}
+
+QPushButton#VersionBadgeButton[updateAvailable="true"] {
+    background-color: rgba(37, 99, 235, 0.22);
+    border: 1px solid #60A5FA;
+    color: #DBEAFE;
+    font-weight: 600;
+}
+
+QPushButton#VersionBadgeButton[updateAvailable="true"]:hover {
+    background-color: rgba(37, 99, 235, 0.36);
+    color: #FFFFFF;
+}
+
 QFrame#TopBar, QFrame#InspectorPanel, QFrame#TimelineBar, QFrame#PanelCard, QFrame#PreviewToolbar {
     background-color: #151820;
     border: 1px solid #242A38;
@@ -130,6 +240,34 @@ QFrame#PreviewToolbar QPushButton:checked {
     border: 1px solid #60A5FA;
     color: #EFF6FF;
     font-weight: 600;
+}
+
+QFrame#PreviewModeSwitch {
+    background-color: #11141B;
+    border: 1px solid #2C3446;
+    border-radius: 6px;
+}
+
+QFrame#PreviewModeSwitch QPushButton {
+    background-color: transparent;
+    border: 1px solid transparent;
+    border-radius: 4px;
+    color: #94A3B8;
+    padding: 3px 10px;
+    font-weight: 600;
+    font-size: 11.5px;
+}
+
+QFrame#PreviewModeSwitch QPushButton:hover:!checked {
+    background-color: rgba(148, 163, 184, 0.14);
+    color: #E2E8F0;
+}
+
+QFrame#PreviewModeSwitch QPushButton:checked {
+    background-color: rgba(59, 130, 246, 0.30);
+    border: 1px solid #60A5FA;
+    color: #EFF6FF;
+    font-weight: 700;
 }
 
 QPushButton#PrimaryButton {

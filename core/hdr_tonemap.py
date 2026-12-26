@@ -11,13 +11,15 @@ Zero Qt dependencies. Zero overhead for ordinary SDR clips (including non-PQ/HLG
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import threading
+from pathlib import Path
 from typing import Any
 
 import numpy as np
 
-from .paths import safe_cuda_available
+from .paths import get_preview_proxy_dir, safe_cuda_available
 
 logger = logging.getLogger("autofancam.hdr")
 
@@ -436,6 +438,141 @@ def build_ffmpeg_hdr_tonemap_vf(
         f"tonemap=hable:desat=0:peak={pk},"
         f"zscale=t=bt709:m=bt709:r=tv,"
         f"format=yuv420p,"
+        f"setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv"
+    )
+    if for_bgr24_pipe:
+        chain += ",scale=in_color_matrix=bt709:in_range=tv"
+    return chain
+
+
+def _escape_ffmpeg_filter_path(path: str | Path) -> str:
+    """Escape a filesystem path for FFmpeg filtergraph single-quoted option syntax."""
+    posix = Path(path).resolve().as_posix()
+    return posix.replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
+
+
+def build_libplacebo_hdr_shader_source(
+    color_meta: Any,
+    peak: float = DEFAULT_TONEMAP_PEAK,
+) -> str:
+    """Generate an mpv/libplacebo GLSL hook matching tonemap_bgr01_tensor() mathematically.
+
+    Supports both SMPTE ST 2084 (PQ) and ARIB STD-B67 (HLG) with static Hable (desat=0, peak=10)
+    so 4K -> 720p GPU downscaling runs before tone-mapping with zero dynamic peak pumping.
+    """
+    hdr_fmt = get_hdr_format(color_meta) or "pq"
+    gamut_2020 = _needs_bt2020_gamut_map(color_meta)
+    pk = max(1.0, float(peak))
+    inv_peak = 1.0 / max(1e-6, _hable_scalar(pk))
+
+    if hdr_fmt == "hlg":
+        to_linear_glsl = """    vec3 x = clamp(color.rgb, 0.0, 1.0);
+    float a = 0.17883277;
+    float b = 1.0 - 4.0 * a;
+    float c = 0.5 - a * log(4.0 * a);
+    vec3 lo = (x * x) / 3.0;
+    vec3 hi = (exp((x - vec3(c)) / a) + vec3(b)) / 12.0;
+    vec3 scene = clamp(mix(lo, hi, step(vec3(0.5), x)), 0.0, 1.0);
+    float ys = clamp(dot(scene, vec3(0.2627, 0.6780, 0.0593)), 0.0, 1.0);
+    float gain = ys > 0.0 ? 10.0 * pow(ys, 0.2) : 0.0;
+    vec3 lin = scene * gain;"""
+    else:
+        to_linear_glsl = """    vec3 x = clamp(color.rgb, 0.0, 1.0);
+    float m1 = 2610.0 / 16384.0;
+    float m2 = (2523.0 / 4096.0) * 128.0;
+    float c1 = 3424.0 / 4096.0;
+    float c2 = (2413.0 / 4096.0) * 32.0;
+    float c3 = (2392.0 / 4096.0) * 32.0;
+    vec3 ep = pow(x, vec3(1.0 / m2));
+    vec3 num = max(ep - vec3(c1), vec3(0.0));
+    vec3 den = max(vec3(c2) - vec3(c3) * ep, vec3(1e-12));
+    vec3 lin = pow(num / den, vec3(1.0 / m1)) * 100.0;"""
+
+    if gamut_2020:
+        # GLSL mat3 is column-major; columns below match _BT2020_TO_BT709_RGB rows.
+        gamut_glsl = """    mat3 m2020_709 = mat3(
+        1.66049100, -0.12455047, -0.01815076,
+       -0.58764114,  1.13289990, -0.10057890,
+       -0.07284986, -0.00834942,  1.11872966
+    );
+    lin = max(m2020_709 * lin, vec3(0.0));"""
+    else:
+        gamut_glsl = "    lin = max(lin, vec3(0.0));"
+
+    return (
+        f"//!HOOK MAIN\n"
+        f"//!BIND HOOKED\n"
+        f"//!DESC AutoFancam HDR ({hdr_fmt}) to SDR BT.709 static Hable (peak={pk:g})\n\n"
+        f"vec4 hook() {{\n"
+        f"    vec4 color = HOOKED_texOff(0);\n"
+        f"{to_linear_glsl}\n"
+        f"{gamut_glsl}\n"
+        f"    float sig = max(lin.r, max(lin.g, lin.b));\n"
+        f"    float h_num = sig * ({_HABLE_A:.6f} * sig + {_HABLE_C * _HABLE_B:.6f}) + {_HABLE_D * _HABLE_E:.6f};\n"
+        f"    float h_den = sig * ({_HABLE_A:.6f} * sig + {_HABLE_B:.6f}) + {_HABLE_D * _HABLE_F:.6f};\n"
+        f"    float sig_new = max(h_num / h_den - {_HABLE_EF:.10f}, 0.0) * {inv_peak:.10f};\n"
+        f"    float scale = sig > 1e-6 ? (sig_new / max(sig, 1e-6)) : 0.0;\n"
+        f"    vec3 tm = clamp(lin * scale, 0.0, 1.0);\n"
+        f"    color.rgb = clamp(pow(tm, vec3(1.0 / 2.4)), 0.0, 1.0);\n"
+        f"    return color;\n"
+        f"}}\n"
+    )
+
+
+def write_libplacebo_hdr_shader(
+    color_meta: Any,
+    peak: float = DEFAULT_TONEMAP_PEAK,
+    output_dir: str | Path | None = None,
+) -> Path:
+    """Write (or reuse) the deterministic libplacebo GLSL shader for this HDR transfer/gamut."""
+    hdr_fmt = get_hdr_format(color_meta) or "pq"
+    gamut_tag = "2020" if _needs_bt2020_gamut_map(color_meta) else "709"
+    src = build_libplacebo_hdr_shader_source(color_meta, peak=peak)
+    digest = hashlib.sha1(src.encode("utf-8")).hexdigest()[:8]
+    shader_dir = Path(output_dir) if output_dir is not None else (get_preview_proxy_dir() / "_shaders")
+    shader_dir.mkdir(parents=True, exist_ok=True)
+    shader_path = shader_dir / f"hdr_tm_{hdr_fmt}_{gamut_tag}_{digest}.glsl"
+    with _LUT_LOCK:
+        if not shader_path.is_file():
+            tmp_path = shader_path.with_suffix(".tmp.glsl")
+            tmp_path.write_text(src, encoding="utf-8", newline="\n")
+            tmp_path.replace(shader_path)
+    return shader_path
+
+
+def build_ffmpeg_hdr_libplacebo_vf(
+    color_meta: Any,
+    target_w: int,
+    target_h: int,
+    shader_path: str | Path | None = None,
+    peak: float = DEFAULT_TONEMAP_PEAK,
+    for_bgr24_pipe: bool = False,
+) -> str:
+    """Build Vulkan libplacebo filter chain for GPU-scaled HDR -> SDR BT.709 proxy encoding.
+
+    Tags input primaries/trc as bt709 while preserving source BT.2020 YUV matrix & range so
+    libplacebo decodes YUV -> non-linear RGB and GPU-downscales to (target_w, target_h) without
+    applying dynamic tone-mapping, then executes our exact static-peak Hable OUTPUT GLSL hook.
+    """
+    w = max(2, int(target_w))
+    h = max(2, int(target_h))
+    colorspace = getattr(color_meta, "colorspace", None) or "bt2020nc"
+    if colorspace == "rgb":
+        colorspace = "bt2020nc"
+    color_range = getattr(color_meta, "color_range", None) or "tv"
+
+    sp_path = (
+        Path(shader_path)
+        if shader_path is not None
+        else write_libplacebo_hdr_shader(color_meta, peak=peak)
+    )
+    sp_escaped = _escape_ffmpeg_filter_path(sp_path)
+    chain = (
+        f"setparams=color_primaries=bt709:color_trc=bt709:colorspace={colorspace}:range={color_range},"
+        f"libplacebo=w={w}:h={h}:format=nv12:colorspace=bt709:color_primaries=bt709:"
+        f"color_trc=bt709:range=tv:downscaler=bilinear:upscaler=bilinear:"
+        f"peak_detect=false:dithering=none:deband=false:apply_filmgrain=false:"
+        f"custom_shader_path='{sp_escaped}',"
         f"setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv"
     )
     if for_bgr24_pipe:

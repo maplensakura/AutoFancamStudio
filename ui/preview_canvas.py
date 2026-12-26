@@ -8,8 +8,21 @@ import math
 import cv2
 import numpy as np
 from PySide6.QtCore import QEvent, QPointF, QRectF, QTimer, Qt, Signal
-from PySide6.QtGui import QAction, QColor, QFont, QImage, QMouseEvent, QPainter, QPen, QPixmap, QWheelEvent
+from PySide6.QtGui import (
+    QAction,
+    QColor,
+    QFont,
+    QImage,
+    QMouseEvent,
+    QPainter,
+    QPainterPath,
+    QPen,
+    QPixmap,
+    QPolygonF,
+    QWheelEvent,
+)
 from PySide6.QtWidgets import (
+    QButtonGroup,
     QComboBox,
     QFrame,
     QHBoxLayout,
@@ -160,6 +173,35 @@ def snap_watermark_position(
     return (x, y, snap_x, snap_y)
 
 
+def compute_source_crop_quad_norm(
+    src_full_w: int,
+    src_full_h: int,
+    center_full_xy: tuple[float, float],
+    transform_params: TransformParams,
+) -> list[tuple[float, float]]:
+    """Project the output frame corners back into normalized [0, 1] full-source coordinates."""
+    fw = max(3, int(src_full_w))
+    fh = max(3, int(src_full_h))
+    out_w = max(2, int(transform_params.output_width))
+    out_h = max(2, int(transform_params.output_height))
+    m_full, _ = compute_clamped_affine(fw, fh, center_full_xy, transform_params)
+    m_inv = cv2.invertAffineTransform(m_full)
+    corners = np.array(
+        [
+            [0.0, 0.0, 1.0],
+            [float(out_w - 1), 0.0, 1.0],
+            [float(out_w - 1), float(out_h - 1), 1.0],
+            [0.0, float(out_h - 1), 1.0],
+        ],
+        dtype=np.float64,
+    )
+    src_pts = corners @ m_inv.T
+    return [
+        (float(pt[0]) / float(fw), float(pt[1]) / float(fh))
+        for pt in src_pts
+    ]
+
+
 class _CanvasDisplay(QWidget):
     """Paints the proxy preview pixmap with cursor-centered zoom, pan, guides, and mouse modes."""
 
@@ -178,6 +220,7 @@ class _CanvasDisplay(QWidget):
         self._preview_h = 0
         self.show_thirds = False
         self.show_safe_zone = False
+        self.show_tracking_overlay = True
         self.eyedropper_active = False
         self.skin_roi_active = False
         self.watermark_draggable = False
@@ -206,9 +249,39 @@ class _CanvasDisplay(QWidget):
         self._wb_patch_size: int = 3
         self._tracking_status: str = ""  # "" | "locked" | "following" | "lost"
         self._status_pill_rect = QRectF()
+        self._preview_mode: str = "output"  # "source" | "output"
+        self._crop_quad_norm: list[tuple[float, float]] | None = None
+        self._target_bbox_norm: tuple[float, float, float, float] | None = None
 
         self.setMinimumSize(360, 420)
         self.setMouseTracking(True)
+
+    def set_preview_mode(self, mode: str) -> None:
+        norm = "source" if str(mode).lower() == "source" else "output"
+        if norm != self._preview_mode:
+            self._preview_mode = norm
+            if norm == "source":
+                self._dragging_wm = False
+                self._wm_snap_x = False
+                self._wm_snap_y = False
+                self._roi_press_pos = None
+                self._roi_start_norm = None
+                self._roi_cur_norm = None
+                self._roi_dragging = False
+            else:
+                self._crop_quad_norm = None
+                self._target_bbox_norm = None
+            self._update_cursor()
+            self.update()
+
+    def set_source_overlays(
+        self,
+        crop_quad_norm: list[tuple[float, float]] | None,
+        target_bbox_norm: tuple[float, float, float, float] | None,
+    ) -> None:
+        self._crop_quad_norm = crop_quad_norm
+        self._target_bbox_norm = target_bbox_norm
+        self.update()
 
     def set_tracking_status(self, status: str) -> None:
         norm = status if status in ("locked", "following", "lost") else ""
@@ -219,7 +292,12 @@ class _CanvasDisplay(QWidget):
             self.update()
 
     def event(self, evt: QEvent) -> bool:
-        if evt.type() == QEvent.Type.ToolTip and self._tracking_status and not self._status_pill_rect.isNull():
+        if (
+            evt.type() == QEvent.Type.ToolTip
+            and self.show_tracking_overlay
+            and self._tracking_status
+            and not self._status_pill_rect.isNull()
+        ):
             pos = evt.pos()  # type: ignore[attr-defined]
             if self._status_pill_rect.contains(QPointF(pos)):
                 QToolTip.showText(evt.globalPos(), tip("preview.status_pill"), self)  # type: ignore[attr-defined]
@@ -448,14 +526,14 @@ class _CanvasDisplay(QWidget):
             return
 
         norm = self._widget_to_preview_norm(pos.x(), pos.y())
-        if self.skin_roi_active and norm is not None:
+        if self._preview_mode == "output" and self.skin_roi_active and norm is not None:
             self._roi_press_pos = pos
             self._roi_start_norm = norm
             self._roi_cur_norm = norm
             self._roi_dragging = False
             return
 
-        if self.watermark_draggable and norm is not None:
+        if self._preview_mode == "output" and self.watermark_draggable and norm is not None:
             self._dragging_wm = True
             sx, sy, self._wm_snap_x, self._wm_snap_y = snap_watermark_position(norm[0], norm[1])
             self.watermark_dragged.emit(sx, sy)
@@ -600,11 +678,62 @@ class _CanvasDisplay(QWidget):
             "following": QColor(56, 189, 248, 150),
             "lost": QColor(239, 68, 68, 190),
         }
-        border_col = status_border_map.get(self._tracking_status, QColor("#293040"))
-        p.setPen(QPen(border_col, 1.2 if self._tracking_status else 1.0))
+        active_status = self._tracking_status if self.show_tracking_overlay else ""
+        border_col = status_border_map.get(active_status, QColor("#293040"))
+        p.setPen(QPen(border_col, 1.2 if active_status else 1.0))
         p.drawRect(r)
 
-        if self.show_thirds:
+        if self._preview_mode == "source" and self.show_tracking_overlay:
+            # Source full-frame overlay: projected output crop quad + target tracking bounding box
+            if self._crop_quad_norm and len(self._crop_quad_norm) == 4:
+                poly = QPolygonF(
+                    [
+                        QPointF(r.left() + nx * r.width(), r.top() + ny * r.height())
+                        for nx, ny in self._crop_quad_norm
+                    ]
+                )
+                p.save()
+                p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+                # Gently dim area outside the projected output crop region
+                outer_path = QPainterPath()
+                outer_path.addRect(r)
+                inner_path = QPainterPath()
+                inner_path.addPolygon(poly)
+                inner_path.closeSubpath()
+                dim_path = outer_path.subtracted(inner_path)
+                p.fillPath(dim_path, QColor(0, 0, 0, 72))
+
+                crop_color_map = {
+                    "locked": QColor("#22C55E"),
+                    "following": QColor("#38BDF8"),
+                    "lost": QColor("#EF4444"),
+                }
+                crop_col = crop_color_map.get(self._tracking_status, QColor("#38BDF8"))
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.setPen(QPen(QColor(0, 0, 0, 175), 3.2))
+                p.drawPolygon(poly)
+                p.setPen(QPen(crop_col, 1.8))
+                p.drawPolygon(poly)
+                p.restore()
+
+            if self._target_bbox_norm is not None:
+                bx, by, bw, bh = self._target_bbox_norm
+                bbox_rect = QRectF(
+                    r.left() + bx * r.width(),
+                    r.top() + by * r.height(),
+                    bw * r.width(),
+                    bh * r.height(),
+                )
+                p.save()
+                p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.setPen(QPen(QColor(0, 0, 0, 165), 2.8, Qt.PenStyle.DashLine))
+                p.drawRect(bbox_rect)
+                p.setPen(QPen(QColor("#FACC15"), 1.5, Qt.PenStyle.DashLine))
+                p.drawRect(bbox_rect)
+                p.restore()
+
+        if self._preview_mode == "output" and self.show_thirds:
             p.setPen(QPen(QColor(255, 255, 255, 110), 1, Qt.PenStyle.DashLine))
             for k in (1, 2):
                 vx = r.left() + r.width() * (k / 3.0)
@@ -612,7 +741,7 @@ class _CanvasDisplay(QWidget):
                 p.drawLine(QPointF(vx, r.top()), QPointF(vx, r.bottom()))
                 p.drawLine(QPointF(r.left(), hy), QPointF(r.right(), hy))
 
-        if self.show_safe_zone:
+        if self._preview_mode == "output" and self.show_safe_zone:
             p.setPen(QPen(QColor(59, 130, 246, 175), 1.4, Qt.PenStyle.DashDotLine))
             mx5 = r.width() * 0.05
             my5 = r.height() * 0.05
@@ -624,8 +753,8 @@ class _CanvasDisplay(QWidget):
             my_bot = r.height() * 0.18
             p.drawRect(r.adjusted(mx10, my12, -mx10, -my_bot))
 
-        # Smart Snap centerlines shown only while dragging watermark
-        if self._dragging_wm:
+        # Smart Snap centerlines shown only while dragging watermark in Output mode
+        if self._preview_mode == "output" and self._dragging_wm:
             cx_line = r.left() + r.width() * 0.5
             cy_line = r.top() + r.height() * 0.5
             if self._wm_snap_x:
@@ -640,14 +769,15 @@ class _CanvasDisplay(QWidget):
                 p.setPen(QPen(QColor(255, 255, 255, 115), 1.0, Qt.PenStyle.DashLine))
             p.drawLine(QPointF(r.left(), cy_line), QPointF(r.right(), cy_line))
 
-        # Skin Scope ROI dashed sampling box (active while dragging or in Vectorscope mode)
+        # Skin Scope ROI dashed sampling box (Output mode only; active while dragging or in Vectorscope mode)
         roi_to_draw: tuple[float, float, float, float] | None = None
-        if self._roi_dragging and self._roi_start_norm is not None and self._roi_cur_norm is not None:
-            sx, sy = self._roi_start_norm
-            cx, cy = self._roi_cur_norm
-            roi_to_draw = (min(sx, cx), min(sy, cy), max(0.005, abs(cx - sx)), max(0.005, abs(cy - sy)))
-        elif self._skin_roi_visible and self._skin_roi_norm is not None:
-            roi_to_draw = self._skin_roi_norm
+        if self._preview_mode == "output":
+            if self._roi_dragging and self._roi_start_norm is not None and self._roi_cur_norm is not None:
+                sx, sy = self._roi_start_norm
+                cx, cy = self._roi_cur_norm
+                roi_to_draw = (min(sx, cx), min(sy, cy), max(0.005, abs(cx - sx)), max(0.005, abs(cy - sy)))
+            elif self._skin_roi_visible and self._skin_roi_norm is not None:
+                roi_to_draw = self._skin_roi_norm
         if roi_to_draw is not None:
             rx, ry, rw, rh = roi_to_draw
             roi_rect = QRectF(
@@ -697,7 +827,7 @@ class _CanvasDisplay(QWidget):
             p.drawText(QRectF(36, 10, tw - 38, th), Qt.AlignmentFlag.AlignVCenter, hud_txt)
 
         # Minimal tracking status pill in top-right corner of preview frame
-        if self._tracking_status in ("locked", "following", "lost"):
+        if self.show_tracking_overlay and self._tracking_status in ("locked", "following", "lost"):
             pill_styles = {
                 "locked": (tr("preview.status_locked"), QColor("#22C55E"), QColor(34, 197, 94, 135), QColor("#DCFCE7")),
                 "following": (tr("preview.status_following"), QColor("#38BDF8"), QColor(56, 189, 248, 135), QColor("#E0F2FE")),
@@ -757,6 +887,7 @@ class PreviewCanvas(QWidget):
     proxy_rebuild_segments_requested = Signal()
     auto_proxy_toggled = Signal(bool)
     hdr_tonemap_toggled = Signal(bool)
+    preview_mode_changed = Signal(str)  # "source" | "output"
 
     def __init__(self, proxy_max_dim: int = 720, parent=None) -> None:
         super().__init__(parent)
@@ -766,6 +897,7 @@ class PreviewCanvas(QWidget):
         self._last_clean_graded_bgr: np.ndarray | None = None
         self._last_graded_bgr: np.ndarray | None = None
         self._last_rendered_bgr: np.ndarray | None = None
+        self._preview_mode: str = "source"
         self._compare_hold = False
         self._compare_toggle = False
         self._last_high_res_needed = False
@@ -781,6 +913,7 @@ class PreviewCanvas(QWidget):
         self._is_hdr_source: bool = False
         self._hdr_format: str | None = None
         self._hdr_tonemap_enabled: bool = True
+        self._wb_patch_size: int = 3
 
         self._toast_timer = QTimer(self)
         self._toast_timer.setSingleShot(True)
@@ -800,27 +933,35 @@ class PreviewCanvas(QWidget):
         bl.setContentsMargins(10, 6, 10, 6)
         bl.setSpacing(6)
 
-        self.btn_thirds = QPushButton()
-        self.btn_thirds.setCheckable(True)
-        self.btn_thirds.toggled.connect(self._on_thirds_toggled)
-        bl.addWidget(self.btn_thirds)
+        # Leftmost segmented toggle: [ Source | Output ]
+        self.mode_switch_frame = QFrame()
+        self.mode_switch_frame.setObjectName("PreviewModeSwitch")
+        msl = QHBoxLayout(self.mode_switch_frame)
+        msl.setContentsMargins(2, 2, 2, 2)
+        msl.setSpacing(2)
 
-        self.btn_safe = QPushButton()
-        self.btn_safe.setCheckable(True)
-        self.btn_safe.toggled.connect(self._on_safe_toggled)
-        bl.addWidget(self.btn_safe)
+        self.btn_mode_source = QPushButton()
+        self.btn_mode_source.setCheckable(True)
+        self.btn_mode_source.setChecked(self._preview_mode == "source")
+        self.btn_mode_source.clicked.connect(lambda: self._on_mode_btn_clicked("source"))
+        msl.addWidget(self.btn_mode_source)
 
-        self.btn_eyedropper = QPushButton()
-        self.btn_eyedropper.setCheckable(True)
-        self.btn_eyedropper.toggled.connect(self.set_eyedropper_mode)
-        bl.addWidget(self.btn_eyedropper)
+        self.btn_mode_output = QPushButton()
+        self.btn_mode_output.setCheckable(True)
+        self.btn_mode_output.setChecked(self._preview_mode == "output")
+        self.btn_mode_output.clicked.connect(lambda: self._on_mode_btn_clicked("output"))
+        msl.addWidget(self.btn_mode_output)
 
-        self.combo_wb_patch = QComboBox()
-        self.combo_wb_patch.setFixedWidth(60)
-        self.combo_wb_patch.addItem("3×3", 3)
-        self.combo_wb_patch.addItem("5×5", 5)
-        self.combo_wb_patch.currentIndexChanged.connect(self._on_wb_patch_changed)
-        bl.addWidget(self.combo_wb_patch)
+        self._mode_btn_group = QButtonGroup(self)
+        self._mode_btn_group.setExclusive(True)
+        self._mode_btn_group.addButton(self.btn_mode_source)
+        self._mode_btn_group.addButton(self.btn_mode_output)
+        bl.addWidget(self.mode_switch_frame)
+
+        mode_div = QFrame()
+        mode_div.setObjectName("TopBarDivider")
+        mode_div.setFixedSize(1, 18)
+        bl.addWidget(mode_div)
 
         self.btn_compare = QPushButton()
         self.btn_compare.setCheckable(True)
@@ -908,16 +1049,10 @@ class PreviewCanvas(QWidget):
         root.addWidget(self.lbl_toast)
 
     def retranslate_ui(self) -> None:
-        self.btn_thirds.setText(tr("preview.thirds"))
-        self.btn_safe.setText(tr("preview.safe_zone"))
-        self.btn_eyedropper.setText(tr("preview.eyedropper"))
-        self.btn_eyedropper.setToolTip(tip("color.wb_eyedropper"))
-        self.combo_wb_patch.setToolTip(tip("preview.wb_patch"))
-        self.combo_wb_patch.blockSignals(True)
-        for i in range(self.combo_wb_patch.count()):
-            sz = int(self.combo_wb_patch.itemData(i) or 3)
-            self.combo_wb_patch.setItemText(i, tr("preview.wb_patch_5" if sz >= 5 else "preview.wb_patch_3"))
-        self.combo_wb_patch.blockSignals(False)
+        self.btn_mode_source.setText(tr("preview.mode_source"))
+        self.btn_mode_source.setToolTip(tip("preview.mode_source"))
+        self.btn_mode_output.setText(tr("preview.mode_output"))
+        self.btn_mode_output.setToolTip(tip("preview.mode_output"))
         self.btn_compare.setText(tr("preview.compare"))
         self.btn_zoom_out.setToolTip(tip("preview.zoom_out"))
         self.btn_zoom_reset.setToolTip(tip("preview.zoom_reset"))
@@ -1131,18 +1266,13 @@ class PreviewCanvas(QWidget):
     def reset_view(self) -> None:
         self.display.reset_view()
 
-    def _on_wb_patch_changed(self) -> None:
-        patch_size = int(self.combo_wb_patch.currentData() or 3)
-        self.display.set_wb_patch_size(patch_size)
-        self.wb_patch_size_changed.emit(patch_size)
+    @property
+    def wb_patch_size(self) -> int:
+        return self._wb_patch_size
 
     def set_wb_patch_size(self, patch_size: int) -> None:
         sz = 5 if int(patch_size) >= 5 else 3
-        idx = self.combo_wb_patch.findData(sz)
-        if idx >= 0 and self.combo_wb_patch.currentIndex() != idx:
-            self.combo_wb_patch.blockSignals(True)
-            self.combo_wb_patch.setCurrentIndex(idx)
-            self.combo_wb_patch.blockSignals(False)
+        self._wb_patch_size = sz
         self.display.set_wb_patch_size(sz)
 
     def set_compare_toggle(self, active: bool) -> None:
@@ -1166,30 +1296,72 @@ class PreviewCanvas(QWidget):
     def last_rendered_bgr(self) -> np.ndarray | None:
         return self._last_rendered_bgr
 
+    @property
+    def preview_mode(self) -> str:
+        return self._preview_mode
+
+    def _on_mode_btn_clicked(self, mode: str) -> None:
+        self.set_preview_mode(mode, emit=True)
+
+    def set_preview_mode(self, mode: str, emit: bool = False) -> None:
+        """Switch segmented toolbar toggle & display mode between 'source' and 'output'."""
+        norm = "source" if str(mode).lower() == "source" else "output"
+        changed = norm != self._preview_mode
+        self._preview_mode = norm
+        self.btn_mode_source.blockSignals(True)
+        self.btn_mode_output.blockSignals(True)
+        self.btn_mode_source.setChecked(norm == "source")
+        self.btn_mode_output.setChecked(norm == "output")
+        self.btn_mode_source.blockSignals(False)
+        self.btn_mode_output.blockSignals(False)
+        self.display.set_preview_mode(norm)
+        if changed:
+            self.reset_view()
+            if norm == "source":
+                self._last_wm_draggable = False
+                self.display.set_watermark_draggable(False)
+                if self.display.skin_roi_active:
+                    self.set_skin_roi_mode(False)
+                self.display.set_skin_roi_visible(False)
+            if emit:
+                self.preview_mode_changed.emit(norm)
+
     def clear_cached_frames(self) -> None:
         """Release retained preview numpy frame buffers when switching videos."""
         self._last_ungraded_bgr = None
         self._last_clean_graded_bgr = None
         self._last_graded_bgr = None
         self._last_rendered_bgr = None
+        self.display.set_source_overlays(None, None)
+        self.display.set_tracking_status("")
 
-    def _on_thirds_toggled(self, checked: bool) -> None:
-        self.display.show_thirds = checked
+    def set_thirds_visible(self, visible: bool) -> None:
+        self.display.show_thirds = bool(visible)
         self.display.update()
 
-    def _on_safe_toggled(self, checked: bool) -> None:
-        self.display.show_safe_zone = checked
+    def is_thirds_visible(self) -> bool:
+        return bool(self.display.show_thirds)
+
+    def set_safe_zone_visible(self, visible: bool) -> None:
+        self.display.show_safe_zone = bool(visible)
         self.display.update()
+
+    def is_safe_zone_visible(self) -> bool:
+        return bool(self.display.show_safe_zone)
+
+    def set_tracking_overlay_visible(self, visible: bool) -> None:
+        self.display.show_tracking_overlay = bool(visible)
+        self.display.update()
+
+    def is_tracking_overlay_visible(self) -> bool:
+        return bool(self.display.show_tracking_overlay)
 
     def set_eyedropper_mode(self, active: bool) -> None:
-        if active and self.display.skin_roi_active:
+        active_b = bool(active)
+        if active_b and self.display.skin_roi_active:
             self.set_skin_roi_mode(False)
-        if self.btn_eyedropper.isChecked() != active:
-            self.btn_eyedropper.blockSignals(True)
-            self.btn_eyedropper.setChecked(active)
-            self.btn_eyedropper.blockSignals(False)
-        self.display.set_eyedropper_active(active)
-        self.eyedropper_mode_changed.emit(active)
+        self.display.set_eyedropper_active(active_b)
+        self.eyedropper_mode_changed.emit(active_b)
         self._emit_high_res_if_changed()
 
     def set_skin_roi_mode(self, active: bool) -> None:
@@ -1258,7 +1430,7 @@ class PreviewCanvas(QWidget):
     def _on_canvas_eyedropper_hover(self, px: int, py: int) -> None:
         if self._last_ungraded_bgr is None:
             return
-        patch_size = int(self.combo_wb_patch.currentData() or 3)
+        patch_size = int(self._wb_patch_size or 3)
         rgb = sample_patch_rgb(
             self._last_ungraded_bgr, px, py, patch_size=patch_size, method="median"
         )
@@ -1267,7 +1439,7 @@ class PreviewCanvas(QWidget):
     def _on_canvas_eyedropper_click(self, px: int, py: int) -> None:
         if self._last_ungraded_bgr is None:
             return
-        patch_size = int(self.combo_wb_patch.currentData() or 3)
+        patch_size = int(self._wb_patch_size or 3)
         res: WhiteBalancePickResult = pick_white_balance(
             self._last_ungraded_bgr, px, py, patch_size=patch_size, method="median"
         )
@@ -1292,16 +1464,100 @@ class PreviewCanvas(QWidget):
         dissolve_from_bgr: np.ndarray | None = None,
         tracking_status: str = "",
         master_fade_gain: float = 1.0,
+        preview_mode: str = "output",
+        target_bbox: tuple[float, float, float, float] | None = None,
+        has_track: bool = False,
     ) -> None:
-        """Render proxy preview using exact full-space affine geometry for zero-jump proxy switching."""
+        """Render proxy preview in 'output' (cropped/stabilized) or 'source' (full-frame) mode."""
         sh, sw = source_bgr.shape[:2]
+        mode = "source" if str(preview_mode).lower() == "source" else "output"
         eff_max_dim = (
             int(proxy_max_dim_override)
             if proxy_max_dim_override is not None
             else self.proxy_max_dim
         )
+        full_w = max(2, int(src_full_w))
+        full_h = max(2, int(src_full_h))
         out_w = max(2, int(transform_params.output_width))
         out_h = max(2, int(transform_params.output_height))
+
+        if self.display._preview_mode != mode:
+            self.display.set_preview_mode(mode)
+
+        if mode == "source":
+            # Full-frame Source preview preserving exact original aspect ratio
+            src_max = max(full_w, full_h)
+            if src_max > eff_max_dim:
+                s_scale = eff_max_dim / float(src_max)
+                prev_w = max(2, int(round(full_w * s_scale)))
+                prev_h = max(2, int(round(full_h * s_scale)))
+            else:
+                prev_w, prev_h = full_w, full_h
+
+            # Avoid upscaling beyond already-decoded proxy resolution when aspect matches
+            if max(sw, sh) <= eff_max_dim and abs((sw / float(max(1, sh))) - (full_w / float(full_h))) < 0.02:
+                prev_w, prev_h = sw, sh
+                ungraded = source_bgr
+            elif sw == prev_w and sh == prev_h:
+                ungraded = source_bgr
+            else:
+                interp = (
+                    cv2.INTER_LINEAR
+                    if is_playing
+                    else (cv2.INTER_AREA if (prev_w < sw or prev_h < sh) else cv2.INTER_CUBIC)
+                )
+                ungraded = cv2.resize(source_bgr, (prev_w, prev_h), interpolation=interp)
+
+            self._last_ungraded_bgr = ungraded
+            if self.bypass_grade:
+                graded = ungraded
+            else:
+                graded = apply_grade(ungraded, grade_params, use_gpu=True)
+            self._last_clean_graded_bgr = graded
+            self._last_graded_bgr = graded
+
+            # Real-time segment transitions still work in Source mode
+            display_bgr = apply_preview_transition(graded, transition_effect, dissolve_from_bgr)
+
+            # Hide & lock output watermark in Source mode to prevent accidental drag in wrong space
+            if self._last_wm_draggable is not False:
+                self._last_wm_draggable = False
+                self.display.set_watermark_draggable(False)
+
+            # Stage 5: Intro/Outro master fade to black
+            display_bgr = apply_master_fade(display_bgr, master_fade_gain)
+
+            # Compute inverse-mapped output crop quad & target bbox overlays when tracked
+            crop_quad: list[tuple[float, float]] | None = None
+            bbox_norm: tuple[float, float, float, float] | None = None
+            if has_track and frame_state != "untracked_disabled":
+                try:
+                    crop_quad = compute_source_crop_quad_norm(
+                        full_w, full_h, center_full_xy, transform_params
+                    )
+                except Exception:
+                    crop_quad = None
+                if target_bbox is not None and len(target_bbox) == 4:
+                    x1, y1, x2, y2 = [float(v) for v in target_bbox]
+                    nx1 = max(0.0, min(1.0, x1 / float(full_w)))
+                    ny1 = max(0.0, min(1.0, y1 / float(full_h)))
+                    nx2 = max(nx1, min(1.0, x2 / float(full_w)))
+                    ny2 = max(ny1, min(1.0, y2 / float(full_h)))
+                    if (nx2 - nx1) > 1e-4 and (ny2 - ny1) > 1e-4:
+                        bbox_norm = (nx1, ny1, nx2 - nx1, ny2 - ny1)
+
+            self._last_rendered_bgr = display_bgr
+            self.display.set_source_overlays(crop_quad, bbox_norm)
+            self.display.set_tracking_status(tracking_status)
+            self.display.set_preview_bgr(display_bgr)
+            state_txt = f" | {frame_state}" if frame_state else ""
+            info_txt = f"Source: {full_w}x{full_h}  |  Preview: {prev_w}x{prev_h}{state_txt}"
+            if info_txt != self._last_info_text:
+                self._last_info_text = info_txt
+                self.lbl_info.setText(info_txt)
+            return
+
+        # Output mode: exact full-space affine geometry for zero-jump proxy switching
         max_dim = max(out_w, out_h)
         if max_dim > eff_max_dim:
             p_scale = eff_max_dim / float(max_dim)
@@ -1363,6 +1619,7 @@ class PreviewCanvas(QWidget):
         display_bgr = apply_master_fade(display_bgr, master_fade_gain)
 
         self._last_rendered_bgr = display_bgr
+        self.display.set_source_overlays(None, None)
         self.display.set_tracking_status(tracking_status)
         self.display.set_preview_bgr(display_bgr)
         state_txt = f" | {frame_state}" if frame_state else ""
