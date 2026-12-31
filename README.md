@@ -31,11 +31,9 @@
 
 ## Quick Start
 
-> **Early Public Release Notice / 早期公開版本提示**
+> **Early Public Release Notice**
 >
 > `v1.0.0` is the first public release and has so far been tested on a limited set of Windows + NVIDIA hardware configurations. Please keep a backup of your original footage before processing. If you encounter any bugs or compatibility issues, please report them via [GitHub Issues](https://github.com/maplensakura/AutoFancamStudio/issues).
->
-> `v1.0.0` 為首個公開版本，目前僅在少數 Windows + NVIDIA 硬體環境完成實測，建議處理前保留原片備份；若遇到任何錯誤或相容性問題，歡迎透過 [GitHub Issues](https://github.com/maplensakura/AutoFancamStudio/issues) 回報。
 
 ### Option A: Windows Portable Release
 
@@ -76,11 +74,8 @@ Built and maintained by [@maplensakura](https://x.com/maplensakura). If this too
 
 [![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-maplensakura-FFDD00?style=for-the-badge&logo=buy-me-a-coffee&logoColor=000000)](https://buymeacoffee.com/maplensakura)
 
-## Disclaimer / 免責聲明
+## Disclaimer 
 
 - **Independent Open-Source Tool**: AutoFancam Studio is an independent open-source project. It is not affiliated with, endorsed by, or sponsored by any artist, group, or entertainment agency, and it does not include any copyrighted video or image assets.
-  - 本工具為獨立開源工具，不隸屬任何藝人、團體或經紀公司，亦不附帶任何受版權保護的影片或圖片素材。
-- **User Responsibility**: Users are solely responsible for all videos, photos, and optional Face DB reference materials processed with this tool, including compliance with applicable copyright laws, venue recording policies, portrait rights, and local privacy or biometric data regulations.
-  - 用戶須自行承擔使用本工具處理的影片、相片及 Face DB 參考資料之責任，包括遵守版權法、場地拍攝規定、肖像權及當地私隱／生物特徵相關法規。
+ - **User Responsibility**: Users are solely responsible for all videos, photos, and optional Face DB reference materials processed with this tool, including compliance with applicable copyright laws, venue recording policies, portrait rights, and local privacy or biometric data regulations.
 - **No Warranty (AS IS)**: In accordance with the **GNU AGPL-3.0** license, this software is provided **"AS IS"**, without warranty of any kind, express or implied. See [LICENSE](LICENSE) for full terms.
-  - 依 **GNU AGPL-3.0** 條款按「現狀（AS IS）」提供，不附任何明示或默示擔保。完整條款請參閱 [LICENSE](LICENSE)。
