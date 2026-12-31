@@ -1,14 +1,14 @@
-# AutoFancam Studio v1.0.0 — Release Notes / 正式發佈說明
+# AutoFancam Studio v1.0.0
 
-> 🎉 **AutoFancam Studio `v1.0.0`** is the first public milestone release!
-> **AutoFancam Studio `v1.0.0`** 是首個公開正式里程碑版本！
->
-> *Note: Previous internal `v3.x` tags/releases have been removed for the fresh `v1.0.0` public versioning so the in-app Update Checker accurately tracks public releases.*
-> *註：為配合 `v1.0.0` 全新公開版本號，舊有內部開發版本（`v3.x`）的 Git Tags 與 Releases 已清理，避免應用程式內的自動更新檢查器誤報舊版。*
+[English](#english) · [繁體中文](#繁體中文)
 
 ---
 
 ## English
+
+> 🎉 **AutoFancam Studio `v1.0.0`** is the first public milestone release!
+>
+> **Early Public Release Notice:** `v1.0.0` has so far been tested on a limited set of Windows + NVIDIA hardware configurations. Please keep a backup of your original footage before processing. If you encounter any bugs or compatibility issues, please report them via [GitHub Issues](https://github.com/maplensakura/AutoFancamStudio/issues).
 
 ### Highlights
 
@@ -47,7 +47,7 @@
 - **`.afproj` Fast Reopen, NVENC Export & Native Dark Splash**
   - Atomic gzip JSON **`.afproj`** project archives (`schema_version=1`, zero `pickle`, zero Qt) reopen 18k-frame projects in **`<0.1 s`**.
   - **NVIDIA NVENC** hardware export (**H.265 10-bit / H.264**, plus ProRes 422, DNxHR, AV1 — 10 codecs total) with **GTX 16xx / Pascal FP32 & NaN fallback** and lossless `-c:a copy` when compatible.
-  - Custom **`0.4 s` native PySide6 dark splash screen** (`ui/splash_screen.py`) and Windows single-instance mutex.
+  - Custom **`0.4 s` native PySide6 dark splash screen** and Windows single-instance mutex.
 
 - **Full 4-Language UI**
   - Exact parity across **English / 繁體中文 / 日本語 / 한국어** (`670` UI strings, `166` tooltips).
@@ -67,26 +67,25 @@
 2. Launch `AutoFancamStudio.exe` (if Windows SmartScreen appears, click **More info** → **Run anyway**).
 3. Confirm the first-launch AI model download dialog to fetch official upstream weights into `models/`.
 
-### Licensing & Model Notices
+### Licensing & Disclaimer
 
-- Source Code: **GNU Affero General Public License v3.0 (GNU AGPL-3.0)** — see [LICENSE](LICENSE).
-- Third-Party Notices: see [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).
-- **InsightFace `buffalo_l` weights** (`det_10g.onnx`, `w600k_r50.onnx`) are licensed **strictly for non-commercial research purposes** and are never stored in this repo or bundled in public releases. Users download them directly from official InsightFace releases after explicit confirmation on first launch.
-
-### Verification
-
-- `scripts/verify.py --full`: **24/24 offline suites + E2E self-test** passing.
-- `ui/i18n.py`: **670 UI strings / 166 tooltips** across 4 languages.
-- Frozen build (`dist/AutoFancamStudio_v1.0.0_Public/`): verified `SMOKE_TEST_OK` & `FROZEN_E2E_OK`.
+- **Source Code**: **GNU Affero General Public License v3.0 (GNU AGPL-3.0)** — see [LICENSE](https://www.google.com/search?q=LICENSE).
+- **Third-Party Notices**: See [THIRD\_PARTY\_LICENSES.md](https://www.google.com/search?q=THIRD_PARTY_LICENSES.md) (including bundled Gyan.dev FFmpeg 9.1 under GNU GPL v3+).
+- **InsightFace `buffalo_l` Weights**: Licensed **strictly for non-commercial research purposes** and never bundled in public releases; downloaded directly from official InsightFace releases after user confirmation on first launch.
+- **Disclaimer**: AutoFancam Studio is an independent open-source tool not affiliated with any artist, group, or entertainment agency, and includes no copyrighted assets. Users are solely responsible for all processed media and Face DB data (copyright, venue policies, portrait rights, and local privacy/biometric laws). Provided **"AS IS"** without warranty under GNU AGPL-3.0.
 
 ### Support
 
 Built and maintained by [@maplensakura](https://x.com/maplensakura).
-[![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-maplensakura-FFDD00?style=flat-square&logo=buy-me-a-coffee&logoColor=000000)](https://buymeacoffee.com/maplensakura)
+[](https://buymeacoffee.com/maplensakura)
 
 ---
 
 ## 繁體中文
+
+> 🎉 **AutoFancam Studio `v1.0.0`** 是首個公開正式里程碑版本！
+>
+> **早期公開版本提示：** `v1.0.0` 目前僅在少數 Windows + NVIDIA 硬體環境完成實測，建議處理前先保留原片備份。若遇到任何錯誤或相容性問題，歡迎透過 [GitHub Issues](https://github.com/maplensakura/AutoFancamStudio/issues) 回報。
 
 ### 核心亮點
 
@@ -125,7 +124,7 @@ Built and maintained by [@maplensakura](https://x.com/maplensakura).
 - **`.afproj` 輕量秒開專案・NVENC 硬體匯出・原生深色啟動畫面**
   - **`.afproj`** 採用原子寫入 gzip JSON（`schema_version=1`，零 `pickle`、零 Qt），18,000 幀專案 **`<0.1s` 秒開續剪**。
   - 支援 **NVIDIA NVENC** 硬體匯出（**H.265 10-bit / H.264**，連同 ProRes 422、DNxHR、AV1 共 10 種編碼），保留 **GTX 16xx / Pascal 安全 FP32 與 NaN fallback** 並於相容時無損複製音軌（`-c:a copy`）。
-  - 全新 **PySide6 `0.4s` 原生深色啟動畫面**（`ui/splash_screen.py`）與 Windows 單一實例鎖定。
+  - 全新 **PySide6 `0.4s` 原生深色啟動畫面**與 Windows 單一實例鎖定。
 
 - **完整四語系介面**
   - 100% 同步對齊 **English / 繁體中文 / 日本語 / 한국어**（`670` 條介面文字、`166` 條提示說明）。
@@ -145,13 +144,14 @@ Built and maintained by [@maplensakura](https://x.com/maplensakura).
 2. 執行 `AutoFancamStudio.exe`（若出現 Windows SmartScreen，請按「其他資訊」→「仍要執行」）。
 3. 首次啟動確認下載官方 AI 模型即可離線使用。
 
-### 授權與模型聲明
+### 授權與免責聲明
 
-- 原始碼：**GNU Affero General Public License v3.0 (GNU AGPL-3.0)**（見 [LICENSE](LICENSE)）。
-- 第三方套件聲明：見 [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md)。
-- **InsightFace `buffalo_l` 預訓練權重**（`det_10g.onnx`、`w600k_r50.onnx`）**僅限非商業研究用途**，本專案及公開發佈包**絕不包含或重新分發**該權重；用戶於首次啟動確認後直接從 InsightFace 官方發佈頁下載。
+- **原始碼**：**GNU Affero General Public License v3.0 (GNU AGPL-3.0)**（見 [LICENSE](https://www.google.com/search?q=LICENSE)）。
+- **第三方套件聲明**：見 [THIRD\_PARTY\_LICENSES.md](https://www.google.com/search?q=THIRD_PARTY_LICENSES.md)（包含隨附之 Gyan.dev FFmpeg 9.1，依 GNU GPL v3+ 授權）。
+- **InsightFace `buffalo_l` 預訓練權重**：**僅限非商業研究用途**，本專案及公開發佈包絕不包含或重新分發該權重；用戶於首次啟動確認後直接從 InsightFace 官方發佈頁下載。
+- **免責聲明**：本工具為獨立開源軟件，不隸屬任何藝人、團體或經紀公司，亦不附帶任何受版權保護素材。用戶須自行承擔所處理影片、相片及 Face DB 參考資料之責任（包括版權法、場地規定、肖像權及當地私隱／生物特徵法規）。本軟件依 GNU AGPL-3.0 按「現狀（AS IS）」提供，不附任何擔保。
 
 ### 贊助與聯絡
 
 由 [@maplensakura](https://x.com/maplensakura) 開發維護。
-[![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-maplensakura-FFDD00?style=flat-square&logo=buy-me-a-coffee&logoColor=000000)](https://buymeacoffee.com/maplensakura)
+[](https://buymeacoffee.com/maplensakura)
