@@ -1,0 +1,63 @@
+# Python environments & caches
+.venv/
+venv/
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# IDE / Editor settings
+.vscode/
+.idea/
+
+# Build, packaging & deployment artifacts (avoid multi-GB uploads)
+dist/
+build/
+deploy/
+*.spec.bak
+
+# AI model weights & caches (downloaded on first launch from official upstreams)
+models/
+weights/
+*.pt
+*.pth
+*.onnx
+*.bin
+*.safetensors
+
+# Private test footage, temporary caches, outputs & diagnostic logs
+sample/
+scripts/diagnose_sample.py
+error/
+Test_diff/
+Test_video/
+test_outputs/
+output/
+temp/
+logs/
+face_db/
+.input_cache/
+*.log
+*.mp4
+*.mov
+*.mkv
+*.avi
+*.webm
+*.m4v
+*.ts
+*.mts
+*.wav
+*.mp3
+*.flac
+*.zip
+*.7z
+path/
+*.afproj
+
+# Local AI/agent workflow docs (kept locally, excluded from public repo)
+AGENTS.md
+TODO.md
+.antigravityignore
